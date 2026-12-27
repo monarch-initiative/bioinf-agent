@@ -1,0 +1,113 @@
+// pipeline mapped_reads, generated from its description (.pipeline/pipeline.yaml) — edit params.yaml / samples.csv, not this file
+// 4 stage(s), 3 per-sample stage(s) run once per samples.csv row and 1 cohort stage(s) run once over every row; every process runs its command as the description states it, with the placeholders bound.
+
+nextflow.enable.dsl = 2
+
+// index — a prefix naming a family of files; used by ALIGN.
+// The default is the value the pipeline was proven with.
+params.index = '<resources>/core_test_data_hg38/genome/chr22.fa'
+// min_mapq — a value; used by COUNT.
+// The default is the value the pipeline was proven with.
+params.min_mapq = 10
+// combine — a path; a script, bin/combine.sh beside this file — edit it there; used by TABLE.
+// The default is the script the pipeline was proven with, copied beside this file.
+params.combine = 'bin/combine.sh'
+// The samplesheet: one row per sample, columns sample, r1, r2, assay.
+params.samplesheet = 'samples.csv'
+// Where published outputs land, one directory per sample, shared by every stage; a cohort stage publishes flat into it.
+params.outdir = 'results'
+// How outputs are published: copy, or link (a hard link, so no second copy on disk; results/ and work/ must share a filesystem).
+params.publish_dir_mode = 'copy'
+
+// stage 1 of 4 · bwa · image sha256:c5d0c7ca366aa58f479e01f50cc99c35b6707c7e6d87fb919e7cd03a21ff4e89
+process ALIGN {
+    tag { meta.sample }
+
+    input:
+    tuple val(meta), path(r1), path(r2)
+    path index_files
+
+    output:
+    tuple val(meta), path("${meta.sample}.sam"), emit: sam
+
+    script:
+    """
+    bwa mem -t ${task.cpus} ${file(params.index).name} ${r1} ${r2} > ${meta.sample}.sam
+    """
+}
+
+// stage 2 of 4 · samtools · image sha256:d1585753f42f3b89a3c64bcb4bf8f5553befd15c1b388d954a8b995e21ecf9a1
+process SORT {
+    tag { meta.sample }
+    publishDir { "${params.outdir}/${meta.sample}" }, mode: params.publish_dir_mode, overwrite: true
+
+    input:
+    tuple val(meta), path("${meta.sample}.sam")
+
+    output:
+    tuple val(meta), path("${meta.sample}.bam"), emit: bam
+    tuple val(meta), path("${meta.sample}.bam.bai"), emit: bam_bai
+
+    script:
+    """
+    samtools sort -o ${meta.sample}.bam ${meta.sample}.sam && samtools index ${meta.sample}.bam
+    """
+}
+
+// stage 3 of 4 · samtools · image sha256:d1585753f42f3b89a3c64bcb4bf8f5553befd15c1b388d954a8b995e21ecf9a1
+process COUNT {
+    tag { meta.sample }
+    publishDir { "${params.outdir}/${meta.sample}" }, mode: params.publish_dir_mode, overwrite: true
+
+    input:
+    tuple val(meta), path("${meta.sample}.bam"), path("${meta.sample}.bam.bai")
+
+    output:
+    tuple val(meta), path("${meta.sample}.mapped.txt"), emit: mapped_txt
+
+    script:
+    """
+    samtools view -c -q ${params.min_mapq} ${meta.sample}.bam > ${meta.sample}.mapped.txt
+    """
+}
+
+// stage 4 of 4 · bash combine.sh · image sha256:d1585753f42f3b89a3c64bcb4bf8f5553befd15c1b388d954a8b995e21ecf9a1
+// A cohort stage: runs ONCE, over every row, after COUNT has finished for every sample.
+process TABLE {
+    publishDir { "${params.outdir}" }, mode: params.publish_dir_mode, overwrite: true
+
+    input:
+    path 'count_mapped/*'       // every row's <sample>.mapped.txt, from COUNT, in one directory
+    path samplesheet            // the samplesheet itself, as this run read it
+    path combine
+
+    output:
+    path('mapped_reads.tsv'), emit: mapped_reads_tsv
+
+    script:
+    """
+    bash ${combine} count_mapped ${samplesheet} > mapped_reads.tsv
+    """
+}
+
+workflow {
+    if (workflow.profile.tokenize(',').contains('slurm') && !(workflow.container instanceof Map ? ['ALIGN', 'SORT', 'COUNT', 'TABLE'].every { workflow.container[it] } : workflow.container))
+        error "nextflow.config, profile slurm: process.container is empty; set it to the .sif built from image sha256:c5d0c7ca366aa58f479e01f50cc99c35b6707c7e6d87fb919e7cd03a21ff4e89, sha256:d1585753f42f3b89a3c64bcb4bf8f5553befd15c1b388d954a8b995e21ecf9a1"
+    // runs/<stamp>/: every param as resolved and the samplesheet as read, written before
+    // any task runs; nextflow.config writes trace.txt, report.html and timeline.html there.
+    // The stamp is left out of params.json so the file re-runs as -params-file.
+    run_dir = file("runs/${params.run_stamp}")
+    run_dir.mkdirs()
+    file(params.samplesheet, checkIfExists: true).copyTo(run_dir.resolve('samples.csv'))
+    run_dir.resolve('params.json').text = groovy.json.JsonOutput.prettyPrint(groovy.json.JsonOutput.toJson(params.findAll { k, v -> k != 'run_stamp' }))
+    log.info "run records: runs/${params.run_stamp}/\n"
+
+    rows = channel.fromPath(params.samplesheet, checkIfExists: true)
+        .splitCsv(header: true)
+        .map { r -> tuple([sample: r.sample], file(r.r1, checkIfExists: true), file(r.r2, checkIfExists: true)) }   // one (meta, r1, r2) per samples.csv row
+
+    ALIGN(rows, files("${params.index}*"))
+    SORT(ALIGN.out.sam)
+    COUNT(SORT.out.bam.join(SORT.out.bam_bai))   // .join() on meta: (meta, {SAMPLE}.bam) + (meta, {SAMPLE}.bam.bai) -> (meta, {SAMPLE}.bam, {SAMPLE}.bam.bai)
+    TABLE(COUNT.out.mapped_txt.map { meta, f -> f }.collect(), file(params.samplesheet, checkIfExists: true), file(params.combine))   // runs once, after every row's <sample>.mapped.txt from COUNT
+}
