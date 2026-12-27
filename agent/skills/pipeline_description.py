@@ -65,6 +65,7 @@ from typing import Any, Literal, Mapping, Optional, Union
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from agent.models.core_data import default_step_tool, sha256_text
+from agent.skills.cluster_jobs import _ABS_SAFE_PATH_RE
 from agent.skills.pipeline_record import (NEXTFLOW_QUEUE_SIZE, NEXTFLOW_SUBMIT_RATE, SCRIPT_DIR,
                                           SHEET_CELL_BREAKERS, BoundInput, IndexFile, LocalRuntime,
                                           PipelineDefault, PipelineParam, PipelineRecord, PipelineRefusal,
@@ -91,6 +92,10 @@ _REF_RE = re.compile(r"\{([a-z][a-z0-9_]*)(?:\.([a-z][a-z0-9_]*))?\}")
 _BRACED_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_.]*)\}")
 #: What Nextflow's script block rewrites in transit, and how the refusal names each.
 _NOT_EXPRESSIBLE = (('"""', 'three double quotes'), ("\\", "a backslash"), ("$", "a `$`"))
+#: What a file's path may be made of, in words: the rule a launch holds every path to.
+_PATH_RULE = "an absolute path of letters, digits and `._/+-`"
+#: Interpreters whose first argument is the script that names the stage.
+_INTERPRETERS = frozenset({"Rscript", "python", "python3", "bash", "sh", "perl", "julia"})
 #: A script's text is carried in the record; above this it is data, passed as a file.
 SCRIPT_CAP_BYTES = 64 * 1024
 
@@ -213,9 +218,11 @@ def _text(v: Any) -> Optional[str]:
     return str(v)
 
 
-def _companions(base: str, with_: list[Companion], where: str, problems: list[str]) -> list[IndexFile]:
+def _companions(base: str, with_: list[Companion], where: str, problems: list[str], *,
+                endings: bool = True) -> list[IndexFile]:
     """`with:` entries as index-file rules: `".fai"` is appended to the file's name,
-    `{".fa": ".dict"}` replaces its ending."""
+    `{".fa": ".dict"}` replaces its ending. `endings=False` reports only what depends on
+    `base`, for a caller that has already had the entries themselves checked."""
     out: list[IndexFile] = []
     for entry in with_:
         if isinstance(entry, str):
@@ -224,11 +231,13 @@ def _companions(base: str, with_: list[Companion], where: str, problems: list[st
             (old, new), = entry.items()
             rule = IndexFile(strip=old, add=new)
         else:
-            problems.append(f"{where}: `with` takes an ending to append (\".fai\") or one "
-                            f"{{old ending: new ending}} pair per entry, got {entry!r}")
+            if endings:
+                problems.append(f"{where}: `with` takes an ending to append (\".fai\") or one "
+                                f"{{old ending: new ending}} pair per entry, got {entry!r}")
             continue
         if not rule.add or "/" in rule.add or "/" in rule.strip or not VALUE_RE.match(rule.add + rule.strip):
-            problems.append(f"{where}: `with` entry {entry!r} is not a file-name ending")
+            if endings:
+                problems.append(f"{where}: `with` entry {entry!r} is not a file-name ending")
             continue
         if base and rule.strip and not base.endswith(rule.strip):
             problems.append(f"{where}: `with` replaces the ending {rule.strip!r}, which {base!r} does not have")
@@ -304,8 +313,11 @@ def check(desc: PipelineDescription) -> list[str]:
                 if cell in seen_samples:
                     problems.append(f"samples.rows[{n}].sample: {cell!r} names two rows")
                 seen_samples.add(cell)
-            elif key in columns and columns[key].kind == "file" and not cell.startswith("/"):
-                problems.append(f"samples.rows[{n}].{key}: {cell!r} is not an absolute path")
+            elif key in columns and columns[key].kind == "file":
+                if not _ABS_SAFE_PATH_RE.match(cell):
+                    problems.append(f"samples.rows[{n}].{key}: {cell!r} is not {_PATH_RULE}")
+                else:
+                    _companions(cell, columns[key].with_, f"samples.rows[{n}].{key}", problems, endings=False)
             elif key in columns and columns[key].kind == "value" and not VALUE_RE.match(cell):
                 problems.append(f"samples.rows[{n}].{key}: {cell!r} is pasted into a command; use letters, "
                                 f"digits and `_./+:,=@%-` only")
@@ -324,8 +336,8 @@ def check(desc: PipelineDescription) -> list[str]:
             problems.append(f"param {name}: `with` names files beside a `file`")
         if kind in ("file", "prefix"):
             path = getattr(p, kind)
-            if not path.startswith("/"):
-                problems.append(f"param {name}: {path!r} is not an absolute path")
+            if not _ABS_SAFE_PATH_RE.match(path):
+                problems.append(f"param {name}: {path!r} is not {_PATH_RULE}")
             _companions(path, p.with_, f"param {name}", problems)
         elif kind == "value":
             text = _text(p.value)
@@ -360,6 +372,13 @@ def check(desc: PipelineDescription) -> list[str]:
         problems.append("stages is empty: a pipeline has at least one")
     value_names = {n for n, c in columns.items() if c.kind == "value"} | \
                   {n for n, p in desc.params.items() if _param_kind(p) == "value"}
+
+    def values_of(name: str) -> list[str]:
+        """Every text the description gives the value `name`: a param's, or a column's cells."""
+        written = [desc.params[name].value] if name in desc.params else \
+                  [r[name] for r in desc.samples.rows if name in r]
+        return [t for t in map(_text, written) if t is not None]
+
     declared: dict[str, StageSpec] = {}
     files_seen: dict[str, str] = {}                 # output file name -> "stage.output" that writes it
     used: set[str] = set()
@@ -373,7 +392,7 @@ def check(desc: PipelineDescription) -> list[str]:
         run = st.run.strip()
         if not run:
             problems.append(f"{where}: run is empty")
-        if "\n" in run:
+        if "\n" in run or "\r" in run:
             problems.append(f"{where}: run is ONE command line (join commands with `&&` or a pipe; longer logic "
                             f"belongs in a script passed as a param)")
         for needle, what in _NOT_EXPRESSIBLE:
@@ -387,7 +406,10 @@ def check(desc: PipelineDescription) -> list[str]:
         for ref, output in _refs(run):
             if output is not None:
                 src = declared.get(ref)
-                if src is None:
+                if ref == sname:
+                    problems.append(f"{where}: {{{ref}.{output}}} is this stage's own output; its own command "
+                                    f"writes the file by name, and `{{stage.output}}` is how a later stage reads it")
+                elif src is None:
                     later = ref in desc.stages
                     problems.append(f"{where}: {{{ref}.{output}}} names " + (
                         f"stage {ref}, which comes later (a stage reads only the stages before it)" if later
@@ -447,6 +469,12 @@ def check(desc: PipelineDescription) -> list[str]:
                     elif cohort and (ref == "sample" or ref in columns):
                         problems.append(f"{where} output {oname}: a cohort stage writes once; {{{ref}}} has no "
                                         f"value there")
+                    else:
+                        bad = sorted({v for v in values_of(ref)
+                                      if "/" in v or f.replace("{" + ref + "}", v) in (".", "..")})
+                        if bad:
+                            problems.append(f"{where} output {oname}: {{{ref}}} is {bad[0]!r}, so {f!r} would not "
+                                            f"be a bare file name; a value used in a file name holds no `/`")
                 if f in files_seen:
                     problems.append(f"{where} output {oname}: {f!r} is also written by {files_seen[f]}; every "
                                     f"output file has its own name")
@@ -686,12 +714,19 @@ def build_record(desc: PipelineDescription, *, written: Mapping[str, Any],
                     if o.artifact == i.artifact and proc not in o.consumed_by:
                         o.consumed_by.append(proc)
         sized = any(v is not None for v in (st.cpus, st.mem, st.time, st.gpus))
+        tool = str(default_step_tool(command) or sname)
+        if tool in _INTERPRETERS:
+            # `Rscript {script} …`: the script, not the interpreter, is what the stage does
+            m = re.search(re.escape(tool) + r"\s+\{([A-Z][A-Z0-9_]*)\}", command)
+            run_script = next((sc for sc in script_recs if m and sc.param == m.group(1)), None)
+            if run_script is not None:
+                tool = f"{tool} {run_script.name}"
         stages.append(PipelineStage(
             name=proc, index=index, scope="cohort" if cohort else "per_sample", commands=[command],
-            tool=str(default_step_tool(command) or sname),
+            tool=tool,
             image=env.get("image"), image_digest=env.get("image_digest"),
             request_key=env.get("request_key"), env_name=env.get("name"),
-            sif_sha256=None, sif_path=(sif_paths or {}).get(str(env.get("request_key"))),
+            sif_path=(sif_paths or {}).get(str(env.get("request_key"))),
             inputs=inputs_ + artifacts, outputs=outputs,
             resources=StageResources(cpus=st.cpus, mem=st.mem, time=st.time, gpus=int(st.gpus or 0),
                                      requested_by="caller" if sized else "default",

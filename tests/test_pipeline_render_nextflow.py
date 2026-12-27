@@ -2,7 +2,7 @@
 file is pinned here as the literal text a human reads, copies and re-runs.
 
 The directory offers ONE way to run — Nextflow over samples.csv — so there is no
-second, by-hand form to keep in step with it. A one-trial seal is a one-row
+second, by-hand form to keep in step with it. A description with one row is a one-row
 samplesheet rendered exactly like a three-row one; per-sample inputs are columns,
 never params. params.yaml holds the pipeline's parameters and nothing about WHERE it
 runs: each profile in nextflow.config names its own image — the docker tag locally,
@@ -19,7 +19,8 @@ from pathlib import Path
 
 import pytest
 import yaml
-from pipeline_fixtures import DIGEST, GTF, INDEX, REQUEST_KEY, TEMPLATES, probe_spec, sealed_rnaseq_spec
+from pipeline_fixtures import (DIGEST, ENV_NAME, GTF, INDEX, REQUEST_KEY, probe_description, record_of,
+                               rnaseq_description, rnaseq_record)
 
 from agent.skills import pipeline_record as pr
 from agent.skills.pipeline_render_nextflow import (RUN_HPC, RUN_HPC_NEXTFLOW, RUN_LOCAL, RUN_RECORD_BLOCK,
@@ -32,8 +33,8 @@ from _nextflow import needs_nextflow, run_nextflow as _nextflow
 
 @pytest.fixture(autouse=True)
 def _proof_is_faked(monkeypatch):
-    """The render ends with a proof run (docker + nextflow); these tests pin the render
-    and the record, so the proof is stood in for."""
+    """A build ends with a proof run (docker + nextflow); these tests pin the generated
+    files and the record, so the proof is stood in for."""
     from pipeline_fixtures import fake_proof
     fake_proof(monkeypatch)
 
@@ -46,11 +47,12 @@ ENV = {
               "gpu": {"partition": "gpu", "qos": "gpu_access"}},
     "apptainer_module": "apptainer/1.5.0", "nextflow_module": "nextflow/25.04.7",
 }
-SIZED = {"HISAT2": {"cpus": 8, "mem": "32G", "time": "4:00:00"}}
-GPU = {"HISAT2": {"cpus": 8, "mem": "32G", "time": "4:00:00", "gpus": 1}}
-ALL_SIZED = {"HISAT2": {"cpus": 8, "mem": "32G", "time": "1-12:30:00"},
-             "SAMTOOLS": {"cpus": 1, "mem": "12000M", "time": "0:20:00"},
-             "HTSEQ_COUNT": {"cpus": 2, "mem": "4G", "time": "0:00:45"}}
+#: A stage's request as the description writes it, by the description's stage name.
+SIZED = {"hisat2": {"cpus": 8, "mem": "32G", "time": "4:00:00"}}
+GPU = {"hisat2": {"cpus": 8, "mem": "32G", "time": "4:00:00", "gpus": 1}}
+ALL_SIZED = {"hisat2": {"cpus": 8, "mem": "32G", "time": "1-12:30:00"},
+             "samtools": {"cpus": 1, "mem": "12000M", "time": "0:20:00"},
+             "htseq_count": {"cpus": 2, "mem": "4G", "time": "0:00:45"}}
 
 #: The one file set, whatever the record: no shape has a fourth or a sixth file.
 FILES = {"main.nf", "nextflow.config", "params.yaml", "samples.csv", "launcher.sh"}
@@ -83,7 +85,7 @@ def _guard_error(*digests: str) -> str:
 def _set_me(digest: str, indent: int) -> str:
     """The slurm profile's container lines for an image whose .sif is not known."""
     pad = " " * indent
-    return (f"{pad}// SET ME: the .sif built from image {digest}. Render with env= naming the cluster,\n"
+    return (f"{pad}// SET ME: the .sif built from image {digest}. Build with compute_env= naming the cluster,\n"
             f"{pad}// or paste the path stage_apptainer_image reports.\n"
             f"{pad}container = ''\n")
 
@@ -93,37 +95,62 @@ def _sif_set(digest: str, sif: str, indent: int, where: str = "") -> str:
     carries but which nothing has staged yet: the path is a prediction, said so."""
     pad = " " * indent
     return (f"{pad}// the .sif built from image {digest}: the path stage_apptainer_image writes{where}.\n"
-            f"{pad}// Not staged yet — run stage_apptainer_image before sbatch launcher.sh.\n"
-            f"{pad}container = '{sif}'\n")
-
-
-def _sif_staged(digest: str, sif: str, sha: str, indent: int, where: str = "") -> str:
-    """The slurm profile's container lines for an image whose .sif WAS staged: the
-    record carries the staged file's sha256, so the comment states it as a fact."""
-    pad = " " * indent
-    return (f"{pad}// the .sif built from image {digest}, staged{where} by stage_apptainer_image (sha256 {sha})\n"
+            f"{pad}// Staging is not recorded here: run stage_apptainer_image before sbatch launcher.sh unless it is there.\n"
             f"{pad}container = '{sif}'\n")
 
 
 def _record(**kw):
-    return pr.derive_pipeline_record(sealed_rnaseq_spec(), name="rnaseq_counts", **kw)
+    return rnaseq_record(**kw)
 
 
 def _one_row(**kw):
-    """A seal that proved ONE trial: a one-row samplesheet, not a different pipeline."""
-    return pr.derive_pipeline_record(sealed_rnaseq_spec(["SRR1039508"]), name="one", **kw)
+    """A description with ONE row: a one-row samplesheet, not a different pipeline."""
+    return rnaseq_record(["SRR1039508"], name="one", **kw)
 
 
 def _threads(**kw):
-    """The how-to with its aligner's thread count declared as a slot (`format: threads`)."""
-    return pr.derive_pipeline_record(sealed_rnaseq_spec(threads=True), name="rnaseq_counts", **kw)
+    """The chain with its aligner's thread count written as `{cpus}`."""
+    return rnaseq_record(threads=True, **kw)
 
 
 def _two_images(rec):
-    """The fixture's chain with its last stage in a second image — the shape a
-    how-to that spans two frozen envs renders as."""
+    """The fixture's chain with its last stage in a second image — the shape of a
+    description whose stages name two frozen environments."""
     rec.stages[2].image, rec.stages[2].image_digest = OTHER_IMAGE, OTHER
     return rec
+
+
+#: The whole chain as ONE stage: one command line that writes the BAM, its index and the
+#: counts table.
+ALL_RUN = ("hisat2 -p 4 -x {hisat2_index} -U {reads} | samtools sort -o aligned.bam && samtools index aligned.bam "
+           "&& htseq-count -s {stranded} -f bam aligned.bam {gtf} > {sample}.counts.tsv")
+
+
+def _all_in_one(**kw):
+    """One stage, ALL, writing three files of which `results` lists two: the BAM and
+    the counts table, not the index."""
+    desc = rnaseq_description()
+    desc["stages"] = {"all": {"env": ENV_NAME, "run": ALL_RUN,
+                              "out": {"bam": "aligned.bam", "bai": "aligned.bam.bai",
+                                      "counts": "{sample}.counts.tsv"}}}
+    desc["results"] = ["all.bam", "all.counts"]
+    return record_of(desc, **kw)
+
+
+def _bam_with_its_index():
+    """A two-stage chain, ALIGN then COUNT, whose aligner writes the BAM and its index as
+    ONE output (two files that travel together); COUNT names that output once and is
+    handed both files."""
+    desc = rnaseq_description()
+    desc["stages"] = {
+        "align": {"env": ENV_NAME, "run": "hisat2 -p 4 -x {hisat2_index} -U {reads} | samtools sort -o aligned.bam "
+                                          "&& samtools index aligned.bam",
+                  "out": {"bam": ["aligned.bam", "aligned.bam.bai"]}},
+        "count": {"env": ENV_NAME, "run": "htseq-count -s {stranded} -f bam {align.bam} {gtf} > {sample}.counts.tsv",
+                  "out": {"counts": "{sample}.counts.tsv"}},
+    }
+    desc["results"] = ["align.bam", "count.counts"]
+    return record_of(desc)
 
 
 def _process_block(main_nf: str, name: str) -> str:
@@ -155,13 +182,6 @@ def _profile(cfg: str, name: str) -> str:
     return m.group(1)
 
 
-def _without_stage_comments(main_nf: str) -> str:
-    """main.nf minus the two comment lines above each process that quote what the
-    seal observed — which steps back the stage and what they measured."""
-    return "\n".join(ln for ln in main_nf.splitlines()
-                     if not ln.startswith("// stage ") and not ln.startswith("// measured"))
-
-
 # ===========================================================================
 # The file set
 # ===========================================================================
@@ -171,26 +191,26 @@ class TestFileSet:
     @pytest.mark.parametrize("rows", ["three", "one"])
     @pytest.mark.parametrize("with_env", [True, False])
     def test_the_render_is_always_the_same_five_files(self, rows, with_env):
-        """One way to run, one file set. A one-trial seal renders exactly the files a
-        three-trial one does — there is no by-hand form and no four-file shape."""
+        """One way to run, one file set. A one-row description renders exactly the files a
+        three-row one does — there is no by-hand form and no four-file shape."""
         rec = _record() if rows == "three" else _one_row()
         assert set(render_nextflow(rec, env=ENV if with_env else None)) == FILES
 
-    def test_every_file_opens_by_naming_the_sealed_workflow_and_what_to_edit_instead(self):
+    def test_every_file_opens_by_naming_the_pipeline_its_description_and_what_to_edit_instead(self):
         files = render_nextflow(_record(), env=ENV)
         for name, text in files.items():
             if name == "samples.csv":
                 continue                      # a comment line would be read as the CSV header
             first = text.splitlines()[1] if text.startswith("#!") else text.splitlines()[0]
-            assert "rendered from sealed workflow rnaseq_counts_workflow" in first, name
+            assert "pipeline rnaseq_counts, generated from its description (.pipeline/pipeline.yaml)" in first, name
             if name == "params.yaml":         # the file the reader IS meant to edit
                 assert "edit this file and samples.csv, not main.nf" in first
             else:
                 assert "edit params.yaml / samples.csv, not this file" in first, name
 
     def test_samples_csv_is_the_records_one_samplesheet_rendering_keyed_by_sample(self):
-        """`sample` is the row key: the how-to's own {SAMPLE} placeholder is bound to
-        that column, so the row's name tags its tasks and names its outputs."""
+        """`sample` is the row key: a command's `{sample}` is bound to that column, so
+        the row's name tags its tasks and names its outputs."""
         rec = _record()
         files = render_nextflow(rec)
         assert files["samples.csv"] == pr.render_samplesheet(rec)
@@ -207,7 +227,7 @@ class TestFileSet:
     @pytest.mark.parametrize("rows", ["three", "one"])
     @pytest.mark.parametrize("with_env", [True, False])
     def test_no_placeholder_survives_in_any_rendered_file(self, rows, with_env):
-        rec = _record(resources=GPU) if rows == "three" else _one_row(resources=GPU)
+        rec = _record(sized=GPU) if rows == "three" else _one_row(sized=GPU)
         files = render_nextflow(rec, env=ENV if with_env else None)
         for name, text in files.items():
             assert pr.placeholders(text) == [], f"{name} still carries a placeholder"
@@ -220,7 +240,7 @@ class TestFileSet:
         assert [s.name for s in rec.stages] == ["HISAT2", "SAMTOOLS", "HTSEQ_COUNT"]
 
     def test_the_render_is_pure_deterministic_and_leaves_the_record_untouched(self):
-        rec = _record(resources=GPU)
+        rec = _record(sized=GPU)
         before = rec.model_dump()
         first = render_nextflow(rec, env=ENV)
         second = render_nextflow(rec, env=ENV)
@@ -229,28 +249,22 @@ class TestFileSet:
 
 
 # ===========================================================================
-# A one-trial seal is a one-row samplesheet
+# A description with one row is a one-row samplesheet
 # ===========================================================================
 
 
 class TestOneRow:
-    """`sealed_rnaseq_spec(["SRR1039508"])` proved ONE trial. That is a one-row
+    """`rnaseq_description(["SRR1039508"])` gives ONE row. That is a one-row
     samplesheet, not a different pipeline: the same processes over the same meta
     tuple, the same config, params and launcher, and per-sample inputs that stay
-    columns with no default — the seal's one row IS the worked example."""
+    columns with no default — the description's one row IS the worked example."""
 
-    def test_a_one_trial_seal_renders_like_a_three_trial_one_but_for_the_rows(self):
+    def test_a_one_row_description_renders_like_a_three_row_one_but_for_the_rows(self):
         three = render_nextflow(_record())
-        one = render_nextflow(pr.derive_pipeline_record(sealed_rnaseq_spec(["SRR1039508"]),
-                                                        name="rnaseq_counts"))
+        one = render_nextflow(rnaseq_record(["SRR1039508"]))
         assert one["samples.csv"].splitlines() == three["samples.csv"].splitlines()[:2]
-        for name in ("nextflow.config", "params.yaml", "launcher.sh"):
+        for name in ("main.nf", "nextflow.config", "params.yaml", "launcher.sh"):
             assert one[name] == three[name], name
-        # main.nf differs only in what the seal observed: which steps back each stage
-        # and what they measured
-        assert _without_stage_comments(one["main.nf"]) == _without_stage_comments(three["main.nf"])
-        assert "derived from sealed step(s) [2]\n" in one["main.nf"]
-        assert "measured on 1 sealed step on the workflow's test data" in one["main.nf"]
 
     def test_per_sample_inputs_are_columns_with_no_default_never_params(self):
         rec = _one_row()
@@ -270,15 +284,15 @@ class TestOneRow:
 
 
 class TestMainNf:
-    def test_the_header_counts_stages_and_commands_run_once_per_row(self):
+    def test_the_header_counts_stages_run_once_per_row(self):
         main = render_nextflow(_record())["main.nf"]
         assert main.splitlines()[1] == (
-            "// 3 stage(s) over 3 how-to command(s), each stage run once per samples.csv row; every "
-            "process runs its sealed command(s) with the placeholders bound.")
-        merged = render_nextflow(_record(stages=[[0, 1], [2]], stage_names=["ALIGN", "COUNT"]))["main.nf"]
-        assert merged.splitlines()[1].startswith("// 2 stage(s) over 3 how-to command(s), ")
+            "// 3 stage(s), each stage run once per samples.csv row; every process runs its command as "
+            "the description states it, with the placeholders bound.")
+        one_stage = render_nextflow(_all_in_one())["main.nf"]
+        assert one_stage.splitlines()[1].startswith("// 1 stage(s), each stage run once per samples.csv row; ")
 
-    def test_dsl2_and_the_shared_params_with_their_sealed_defaults(self):
+    def test_dsl2_and_the_shared_params_with_their_described_defaults(self):
         main = render_nextflow(_record())["main.nf"]
         assert "nextflow.enable.dsl = 2" in main
         assert f"params.hisat2_index = '{INDEX}'" in main
@@ -291,26 +305,25 @@ class TestMainNf:
         assert "params.reads" not in main and "params.sample " not in main
         assert "${meta.sample}" in main
 
-    def test_every_param_says_where_it_came_from_and_that_the_default_was_validated(self):
+    def test_every_param_says_what_it_is_and_that_the_default_is_what_the_pipeline_was_proven_with(self):
         main = render_nextflow(_record())["main.nf"]
         idx = main.index("params.hisat2_index =")
         preamble = main[:idx].splitlines()[-2:]
-        assert "HISAT2_INDEX — a prefix naming a family of files; produced by sealed step 1 (hisat2-build)" \
-            in preamble[0]
-        assert preamble[1] == "// The default is what the sealed run was validated with."
-        assert "// GTF — a path; a how-to input; format gtf; gene annotation; used by HTSEQ_COUNT." in main
+        assert preamble == ["// hisat2_index — a prefix naming a family of files; HISAT2 index prefix; used by HISAT2.",
+                            "// The default is the value the pipeline was proven with."]
+        assert "// gtf — a path; gene annotation; used by HTSEQ_COUNT.\n" in main
 
     def test_an_integer_default_is_a_number_and_a_yaml_looking_word_stays_a_string(self):
-        two = pr.derive_pipeline_record(sealed_rnaseq_spec(stranded="2"), name="n")
+        two = rnaseq_record(stranded="2", name="n")
         files = render_nextflow(two)
         assert "params.stranded = 2" in files["main.nf"]
         assert "\nstranded: 2\n" in files["params.yaml"]
-        yes = pr.derive_pipeline_record(sealed_rnaseq_spec(stranded="yes"), name="y")
+        yes = rnaseq_record(stranded="yes", name="y")
         files = render_nextflow(yes)
         assert "params.stranded = 'yes'" in files["main.nf"]
         assert "\nstranded: 'yes'\n" in files["params.yaml"]   # unquoted, YAML reads a boolean
 
-    def test_the_script_blocks_are_the_sealed_commands_with_placeholders_bound(self):
+    def test_the_script_blocks_are_the_described_commands_with_placeholders_bound(self):
         main = render_nextflow(_record())["main.nf"]
         assert f"    {ALIGN_LINE}\n" in _process_block(main, "HISAT2")
         assert f"    {INDEX_LINE}\n" in _process_block(main, "SAMTOOLS")
@@ -324,33 +337,32 @@ class TestMainNf:
         for name in ("HISAT2", "SAMTOOLS", "HTSEQ_COUNT"):
             assert "container" not in _process_block(main, name)
 
-    def test_stage_comments_name_index_tool_image_sealed_steps_and_the_measurement(self):
+    def test_stage_comments_name_index_tool_and_image(self):
         main = render_nextflow(_record())["main.nf"]
-        assert (f"// stage 1 of 3 · hisat2 · image {DIGEST} · derived from sealed step(s) [2, 5, 8]\n"
-                "// measured on 3 sealed steps on the workflow's test data: wall 68 s · peak RSS "
-                "1570 MB · max CPU 100% (authoritative) — a measurement, never the request\n"
-                "process HISAT2 {") in main
-        assert f"// stage 3 of 3 · htseq-count · image {DIGEST} · derived from sealed step(s) [4, 7, 10]" in main
+        assert f"\n\n// stage 1 of 3 · hisat2 · image {DIGEST}\nprocess HISAT2 {{\n" in main
+        assert f"\n\n// stage 3 of 3 · htseq-count · image {DIGEST}\nprocess HTSEQ_COUNT {{\n" in main
         # a stage in a second image names ITS image, not the chain's first
         main = render_nextflow(_two_images(_record()))["main.nf"]
-        assert f"// stage 3 of 3 · htseq-count · image {OTHER} · derived from sealed step(s) [4, 7, 10]" in main
+        assert f"\n\n// stage 3 of 3 · htseq-count · image {OTHER}\nprocess HTSEQ_COUNT {{\n" in main
 
-    def test_tag_and_every_stage_publishes_its_declared_results_into_the_rows_directory(self):
-        """The BAM and the counts are declared; the index SAMTOOLS writes is the BAM's
-        sidecar and travels with it. Each stage publishes all it writes, unfiltered."""
-        main = render_nextflow(_record())["main.nf"]
+    def test_tag_and_every_stage_publishes_its_listed_results_into_the_rows_directory(self):
+        """`results` lists every stage's output here, the index SAMTOOLS writes
+        included: each stage publishes all it writes, unfiltered."""
+        desc = rnaseq_description()
+        desc["results"].append("samtools.bai")
+        main = render_nextflow(record_of(desc))["main.nf"]
         for name in ("HISAT2", "SAMTOOLS", "HTSEQ_COUNT"):
             block = _process_block(main, name)
             assert "tag { meta.sample }" in block
             assert ('publishDir { "${params.outdir}/${meta.sample}" }, mode: params.publish_dir_mode, '
                     'overwrite: true\n') in block
         assert "saveAs" not in main and "def declared(" not in main
-        assert "stageInMode" not in main                  # no stage rewrites what it consumed
+        assert "stageInMode" not in main                  # inputs are staged as Nextflow's default links
         assert "\nparams.publish_dir_mode = 'copy'\n" in main
 
     def test_a_stage_that_writes_more_than_its_results_publishes_them_by_the_output_blocks_names(self):
-        rec = _record(stages=[[0, 1, 2]], stage_names=["ALL"])
-        rec.stages[0].outputs[1].published = False        # the index, say, declared by nobody
+        rec = _all_in_one()
+        assert [o.published for o in rec.stage("ALL").outputs] == [True, False, True]   # the index is not a result
         main = render_nextflow(rec)["main.nf"]
         assert ('    publishDir { "${params.outdir}/${meta.sample}" }, mode: params.publish_dir_mode, overwrite: true,\n'
                 "        saveAs: { f -> declared(f, ['aligned.bam', \"${meta.sample}.counts.tsv\"]) ? f : null }\n"
@@ -358,8 +370,9 @@ class TestMainNf:
         assert main.count("\ndef declared(String name, List results) {\n") == 1
 
     def test_a_stage_that_publishes_nothing_has_no_publish_directive(self):
+        """The fixture's `results` leave out samtools.bai, SAMTOOLS's one output."""
         rec = _record()
-        rec.stages[1].outputs[0].published = False
+        assert [o.published for o in rec.stage("SAMTOOLS").outputs] == [False]
         main = render_nextflow(rec)["main.nf"]
         assert "publishDir" not in _process_block(main, "SAMTOOLS")
         assert "def declared(" not in main                 # no stage filters what it publishes
@@ -372,8 +385,13 @@ class TestMainNf:
         assert ("    input:\n"
                 "    tuple val(meta), path('aligned.bam')\n") in _process_block(main, "SAMTOOLS")
         assert ("    input:\n"
-                "    tuple val(meta), path('aligned.bam'), path('aligned.bam.bai')\n"
+                "    tuple val(meta), path('aligned.bam')\n"
                 "    path gtf\n") in _process_block(main, "HTSEQ_COUNT")
+        # two files of one output travel in one tuple, ahead of the shared path
+        main = render_nextflow(_bam_with_its_index())["main.nf"]
+        assert ("    input:\n"
+                "    tuple val(meta), path('aligned.bam'), path('aligned.bam.bai')\n"
+                "    path gtf\n") in _process_block(main, "COUNT")
 
     def test_outputs_emit_one_channel_per_artifact_named_by_its_literal_parts(self):
         main = render_nextflow(_record())["main.nf"]
@@ -396,11 +414,14 @@ class TestMainNf:
         # Nextflow warns on file() for one
         assert '    HISAT2(rows, files("${params.hisat2_index}*"))\n' in wf
         assert "    SAMTOOLS(HISAT2.out.aligned_bam)\n" in wf
-        assert ("    HTSEQ_COUNT(HISAT2.out.aligned_bam.join(SAMTOOLS.out.aligned_bam_bai), file(params.gtf))"
-                "   // .join() on meta: (meta, aligned.bam) + (meta, aligned.bam.bai) "
-                "-> (meta, aligned.bam, aligned.bam.bai)\n") in wf
+        assert "    HTSEQ_COUNT(HISAT2.out.aligned_bam, file(params.gtf))\n" in wf
         order = [wf.index(f"    {n}(") for n in ("HISAT2", "SAMTOOLS", "HTSEQ_COUNT")]
         assert order == sorted(order)
+        # a stage handed two files joins their channels on meta, and says so
+        wf = _workflow_block(render_nextflow(_bam_with_its_index())["main.nf"])
+        assert ("    COUNT(ALIGN.out.aligned_bam.join(ALIGN.out.aligned_bam_bai), file(params.gtf))"
+                "   // .join() on meta: (meta, aligned.bam) + (meta, aligned.bam.bai) "
+                "-> (meta, aligned.bam, aligned.bam.bai)\n") in wf
 
     def test_the_workflow_refuses_to_start_on_the_cluster_without_a_container(self):
         """The guard reads the container Nextflow resolved from nextflow.config — never
@@ -417,14 +438,8 @@ class TestMainNf:
         assert wf.startswith(GUARD_MANY + _guard_error(DIGEST, OTHER))
         assert "params.sif" not in main
 
-    def test_a_stage_that_rewrites_what_it_consumed_stages_a_copy(self):
-        rec = _record()
-        rec.stages[1].stage_in_copy = True
-        assert "stageInMode 'copy'" in _process_block(render_nextflow(rec)["main.nf"], "SAMTOOLS")
-
-    def test_a_merged_stage_publishes_both_its_artifacts(self):
-        rec = _record(stages=[[0, 1], [2]], stage_names=["ALIGN", "COUNT"])
-        main = render_nextflow(rec)["main.nf"]
+    def test_an_output_of_two_files_publishes_and_emits_both(self):
+        main = render_nextflow(_bam_with_its_index())["main.nf"]
         align = _process_block(main, "ALIGN")
         assert ('publishDir { "${params.outdir}/${meta.sample}" }, mode: params.publish_dir_mode, '
                 "overwrite: true\n") in align
@@ -470,7 +485,7 @@ class TestLaunchRecord:
         for make in (_record, lambda: _two_images(_record()), lambda: _record(compute_env="cluster")):
             main = render_nextflow(make())["main.nf"]
             assert main.count(LAUNCH_RECORD) == 1, make
-            for gone in ("record_launch", "import ", "run.json", "workflow.commandLine", "sealed_workflow",
+            for gone in ("record_launch", "import ", "run.json", "workflow.commandLine", "created_at",
                          "pipeline: [", "slurm_job_id", "Channel."):
                 assert gone not in main, gone
 
@@ -575,10 +590,6 @@ class TestLaunchRecord:
 # ===========================================================================
 
 
-#: the measurement comment a sized stage's slurm block carries
-M = ("measured on 3 sealed steps on the workflow's test data: wall 68 s · peak RSS 1570 MB · max CPU 100% (authoritative) — a measurement, never the request")
-
-
 class TestConfig:
     def test_the_two_profiles(self):
         cfg = render_nextflow(_record(), env=ENV)["nextflow.config"]
@@ -616,7 +627,7 @@ class TestConfig:
 
     def test_the_local_profile_never_runs_a_mutable_tag(self):
         """`:latest` moves: a rebuild re-tags it and a cleanup of the host's tags loses
-        it, while the sealed record names the exact image that ran. Locally the
+        it, while the frozen environment names the exact image that ran. Locally the
         container is that image's id; a ref already pinned by digest is kept as it
         is; the tag survives only as a comment for the reader."""
         for rec in (_record(), _two_images(_record())):
@@ -635,7 +646,7 @@ class TestConfig:
 
     def test_without_a_sif_the_slurm_container_is_empty_and_says_set_me(self):
         """An empty container is stated, with the digest the .sif must be built from and
-        the two ways to fill it; nothing else in the directory carries a sif slot."""
+        the two ways to fill it; nothing else in the directory names a .sif."""
         files = render_nextflow(_record())
         cfg = files["nextflow.config"]
         assert _set_me(DIGEST, 12) in _profile(cfg, "slurm")
@@ -661,27 +672,15 @@ class TestConfig:
         assert " on " not in _profile(cfg, "slurm").split("container = ")[0].splitlines()[-2]
 
     def test_a_predicted_sif_path_never_claims_the_file_was_staged(self):
-        """`render_pipeline(env=…)` fills the slurm container with the path
+        """A build with `compute_env=` fills the slurm container with the path
         stage_apptainer_image WOULD write, computed from the env block and the local
         cache alone — no cluster is contacted. The comment must say so, not report a
         staging that never happened."""
         cfg = render_nextflow(_record(sif_paths={REQUEST_KEY: SIF}, compute_env="cluster"), env=ENV)["nextflow.config"]
         slurm = _profile(cfg, "slurm")
         assert "put it" not in slurm and "staged on" not in slurm and "(sha256" not in slurm
-        assert "Not staged yet — run stage_apptainer_image before sbatch launcher.sh." in slurm
-
-    def test_a_staged_sif_is_stated_as_a_fact_with_its_sha256(self):
-        """When the sealed steps carry `cluster_sif_sha256` the record's stages carry
-        `sif_sha256`: the file was observed on the cluster, and the comment says so."""
-        rec = _record(sif_paths={REQUEST_KEY: SIF}, compute_env="cluster")
-        for st in rec.stages:
-            st.sif_sha256 = "ab" * 32
-        cfg = render_nextflow(rec, env=ENV)["nextflow.config"]
-        slurm = _profile(cfg, "slurm")
-        assert ("            executor = 'slurm'\n"
-                + _sif_staged(DIGEST, SIF, "ab" * 32, 12, " on cluster") +
-                "            cache = 'lenient'\n") in slurm
-        assert "Not staged yet" not in slurm and "writes" not in slurm
+        assert ("// Staging is not recorded here: run stage_apptainer_image before sbatch launcher.sh unless it "
+                "is there.") in slurm
 
     def test_the_run_records_land_under_a_timestamped_run_dir_trace_report_and_timeline(self):
         cfg = render_nextflow(_record())["nextflow.config"]
@@ -720,11 +719,11 @@ class TestConfig:
         assert "DEFAULT request" not in _profile(cfg, "local") and "memory" not in _profile(cfg, "local")
         assert "withName" not in cfg
 
-    def test_a_caller_sized_stage_gets_a_with_name_block_quoting_the_measurement(self):
-        """resources= sizes the cluster: the same render still runs on a laptop, where a
-        request sized for a compute node could not be met."""
-        cfg = render_nextflow(_record(resources=SIZED))["nextflow.config"]
-        assert (f"            withName: 'HISAT2' {{   // {M}\n"
+    def test_a_sized_stage_gets_a_with_name_block(self):
+        """A stage's cpus, mem and time size the cluster: the same render still runs on a
+        laptop, where a request sized for a compute node could not be met."""
+        cfg = render_nextflow(_record(sized=SIZED))["nextflow.config"]
+        assert ("            withName: 'HISAT2' {\n"
                 "                cpus = 8\n"
                 "                memory = '32 GB'\n"
                 "                time = '4h'\n"
@@ -735,15 +734,15 @@ class TestConfig:
         assert "memory" not in local and "time =" not in local
 
     def test_when_every_stage_is_sized_there_is_no_default_block_and_units_convert(self):
-        cfg = render_nextflow(_record(resources=ALL_SIZED))["nextflow.config"]
+        cfg = render_nextflow(_record(sized=ALL_SIZED))["nextflow.config"]
         assert "DEFAULT request" not in cfg
         assert "time = '1d 12h 30m'" in cfg
         assert "memory = '12000 MB'" in cfg and "time = '20m'" in cfg
         assert "memory = '4 GB'" in cfg and "time = '45s'" in cfg
 
     def test_a_gpu_stage_asks_for_the_device_and_binds_the_driver_in(self):
-        cfg = render_nextflow(_record(resources=GPU), env=ENV)["nextflow.config"]
-        assert (f"            withName: 'HISAT2' {{   // {M}\n"
+        cfg = render_nextflow(_record(sized=GPU), env=ENV)["nextflow.config"]
+        assert ("            withName: 'HISAT2' {\n"
                 "                cpus = 8\n"
                 "                memory = '32 GB'\n"
                 "                time = '4h'\n"
@@ -755,7 +754,7 @@ class TestConfig:
         assert "--nv" not in local and "gres" not in local
 
     def test_a_gpu_stage_with_no_placement_states_that_the_scheduler_chooses(self):
-        cfg = render_nextflow(_record(resources=GPU))["nextflow.config"]
+        cfg = render_nextflow(_record(sized=GPU))["nextflow.config"]
         assert "clusterOptions = '--gres=gpu:1'\n" in cfg
         assert "containerOptions = '--nv'" in cfg
         assert "// GPU placement: --gres only, no --partition/--qos — the scheduler chooses." in cfg
@@ -764,7 +763,7 @@ class TestConfig:
     def test_several_images_name_a_container_per_stage_in_both_profiles(self):
         """Two frozen envs in one chain: neither profile has a profile-wide container to
         fall back on — every stage names its own, the image id locally (its tag in the
-        comment) and the .sif slot (empty, with its digest) on the cluster."""
+        comment) and the .sif (empty, with its digest) on the cluster."""
         files = render_nextflow(_two_images(_record()))
         cfg = files["nextflow.config"]
         local, slurm = _profile(cfg, "local"), _profile(cfg, "slurm")
@@ -819,9 +818,9 @@ class TestConfig:
         assert "SET ME" not in cfg and "container = ''" not in cfg
 
     def test_a_gpu_stage_in_a_multi_image_chain_keeps_its_container_and_placement_in_one_block(self):
-        slurm = _profile(render_nextflow(_two_images(_record(resources=GPU)), env=ENV)["nextflow.config"],
+        slurm = _profile(render_nextflow(_two_images(_record(sized=GPU)), env=ENV)["nextflow.config"],
                          "slurm")
-        assert (f"            withName: 'HISAT2' {{   // {M}\n"
+        assert ("            withName: 'HISAT2' {\n"
                 + _set_me(DIGEST, 16) +
                 "                cpus = 8\n"
                 "                memory = '32 GB'\n"
@@ -838,12 +837,11 @@ class TestConfig:
 
 
 class TestParamsYaml:
-    def test_the_shared_params_with_their_sealed_defaults_each_with_a_comment(self):
+    def test_the_shared_params_with_their_described_defaults_each_with_a_comment(self):
         y = render_nextflow(_record())["params.yaml"]
-        assert y.splitlines()[0] == ("# rendered from sealed workflow rnaseq_counts_workflow (pipeline "
-                                     "rnaseq_counts) — edit this file and samples.csv, not main.nf")
-        assert ("# HISAT2_INDEX — a prefix naming a family of files; produced by sealed step 1 (hisat2-build); "
-                "format hisat2_index; HISAT2 index prefix; used by HISAT2\n"
+        assert y.splitlines()[0] == ("# pipeline rnaseq_counts, generated from its description "
+                                     "(.pipeline/pipeline.yaml) — edit this file and samples.csv, not main.nf")
+        assert ("# hisat2_index — a prefix naming a family of files; HISAT2 index prefix; used by HISAT2\n"
                 f"hisat2_index: {INDEX}\n") in y
         assert "\nstranded: reverse\n" in y
         assert f"\ngtf: {GTF}\n" in y
@@ -855,7 +853,7 @@ class TestParamsYaml:
     def test_it_carries_only_pipeline_params_and_never_says_where_the_pipeline_runs(self, shape):
         """The header says where the pipeline runs is nextflow.config's business, and the
         body proves it: the shared params, the samplesheet and the output directory —
-        no sif slot, no digest, no image name, whatever the record carries."""
+        no .sif, no digest, no image name, whatever the record carries."""
         rec, env = {
             "no_env": (_record(), None),
             "env_and_sif": (_record(sif_paths={REQUEST_KEY: SIF}, compute_env="cluster"), ENV),
@@ -863,7 +861,7 @@ class TestParamsYaml:
         }[shape]
         y = render_nextflow(rec, env=env)["params.yaml"]
         header = " ".join(y.splitlines()[1:3])
-        assert header.startswith("# Every value is what the sealed run was validated with.")
+        assert header.startswith("# Every value is what the pipeline was proven with.")
         assert "WHERE the pipeline runs" in header and "nextflow.config's business" in header
         keys = [ln.split(":", 1)[0] for ln in y.splitlines() if ln and not ln.startswith("#")]
         assert keys == ["hisat2_index", "stranded", "gtf", "samplesheet", "outdir", "publish_dir_mode"]
@@ -874,39 +872,41 @@ class TestParamsYaml:
 
 
 # ===========================================================================
-# the thread slot — the command's thread count IS the stage's cpus request
+# {cpus} — the command's thread count IS the stage's cpus request
 # ===========================================================================
 
 
-class TestThreadSlot:
-    """A how-to input declared `format: threads` binds to `${task.cpus}` and sizes the
-    stage's cpus from the sealed count, so the command and the request cannot
-    disagree; it is never a params.yaml key. A literal count stays a literal."""
+class TestCpusPlaceholder:
+    """`{cpus}` in a command binds to `${task.cpus}`, the stage's CPU request, so the
+    command and the request cannot disagree; it is never a params.yaml key. A literal
+    count stays a literal."""
 
-    def test_the_slot_binds_to_task_cpus_and_the_stage_requests_the_sealed_count(self):
+    def test_cpus_binds_to_task_cpus_and_an_unsized_stage_runs_with_the_default_request(self):
         rec = _threads()
         files = render_nextflow(rec)
         assert _script_lines(files["main.nf"], "HISAT2") == [ALIGN_LINE.replace("-p 4", "-p ${task.cpus}")]
         assert bound_commands(rec, rec.stage("HISAT2")) == _script_lines(files["main.nf"], "HISAT2")
         cfg = files["nextflow.config"]
-        assert (f"            withName: 'HISAT2' {{   // {M}\n"
-                "                cpus = 4   // the thread count the command runs with, through task.cpus; "
-                "the sealed run used 4\n"
-                "            }\n") in _profile(cfg, "slurm")
-        assert ("            withName: 'HISAT2' {\n"
-                "                cpus = 4   // the thread count the command runs with, through task.cpus\n"
-                "            }\n") in _profile(cfg, "local")
-        assert "// DEFAULT request — not sized for your data" in files["nextflow.config"]   # mem and time still default
-        assert "THREADS" not in "".join(files.values())
-        assert "threads" not in files["params.yaml"] and "params.threads" not in files["main.nf"]
+        assert ("            // DEFAULT request — not sized for your data\n"
+                "            cpus = 1\n") in _profile(cfg, "slurm")
+        assert "withName" not in cfg                      # the description sizes no stage
+        assert "{CPUS}" not in "".join(files.values())
+        assert "cpus" not in files["params.yaml"] and "params.cpus" not in files["main.nf"]
         keys = [ln.split(":", 1)[0] for ln in files["params.yaml"].splitlines() if ln and not ln.startswith("#")]
         assert keys == ["hisat2_index", "stranded", "gtf", "samplesheet", "outdir", "publish_dir_mode"]
 
-    def test_a_caller_sized_stage_keeps_the_binding_and_runs_with_its_own_count(self):
-        files = render_nextflow(_threads(resources=SIZED))
+    def test_a_sized_stage_keeps_the_binding_and_runs_with_its_own_count(self):
+        files = render_nextflow(_threads(sized=SIZED))
         assert "hisat2 -p ${task.cpus} " in files["main.nf"]
-        assert "        cpus = 8   // the thread count the command runs with, through task.cpus\n" in files["nextflow.config"]
-        assert "the sealed run used" not in files["nextflow.config"]
+        cfg = files["nextflow.config"]
+        assert ("            withName: 'HISAT2' {\n"
+                "                cpus = 8   // the thread count the command runs with, through task.cpus\n"
+                "                memory = '32 GB'\n"
+                "                time = '4h'\n"
+                "            }\n") in _profile(cfg, "slurm")
+        assert ("            withName: 'HISAT2' {\n"
+                "                cpus = 8   // the thread count the command runs with, through task.cpus\n"
+                "            }\n") in _profile(cfg, "local")
 
     def test_a_literal_count_stays_a_literal_and_no_stage_mentions_task_cpus(self):
         files = render_nextflow(_record())
@@ -927,7 +927,7 @@ class TestLauncher:
         sh = render_nextflow(_record(), env=ENV)["launcher.sh"]
         assert sh.startswith(
             "#!/usr/bin/env bash\n"
-            "# rendered from sealed workflow rnaseq_counts_workflow (pipeline rnaseq_counts) — "
+            "# pipeline rnaseq_counts, generated from its description (.pipeline/pipeline.yaml) — "
             "edit params.yaml / samples.csv, not this file\n"
             "# The manager job: it submits one job per stage and sample, and does none of the work.\n"
             "#SBATCH --job-name=rnaseq_counts\n"
@@ -980,7 +980,7 @@ class TestLauncher:
         sh = render_nextflow(_record())["launcher.sh"]
         assert not re.search(r"^module ", sh, re.M)
         assert "--partition" not in sh and "--account" not in sh and "--mail" not in sh
-        assert "# Rendered without a compute env: make apptainer and nextflow available before" in sh
+        assert "# Built without a compute env: make apptainer and nextflow available before" in sh
 
     def test_an_env_missing_a_module_name_gets_no_module_lines_and_a_comment(self):
         env = {k: v for k, v in ENV.items() if k != "nextflow_module"}
@@ -1023,19 +1023,12 @@ class TestPublicHelpers:
         for st in one.stages:
             assert bound_commands(one, st) == _script_lines(main, st.name), st.name
 
-    def test_a_merged_stage_binds_each_of_its_commands_in_order(self):
-        rec = _record(stages=[[0, 1], [2]], stage_names=["ALIGN", "COUNT"])
-        main = render_nextflow(rec)["main.nf"]
-        assert bound_commands(rec, rec.stage("ALIGN")) == [ALIGN_LINE, INDEX_LINE]
-        assert _script_lines(main, "ALIGN") == [ALIGN_LINE, INDEX_LINE]
-
     def test_bound_commands_refuse_a_placeholder_the_record_does_not_know(self):
         rec = _record()
-        rec.stages[0].commands = ["hisat2 -x {NOPE} -U {READS} | samtools sort -o {OUTPUT_DIR}/aligned.bam"]
+        rec.stages[0].commands = ["hisat2 -x {NOPE} -U {READS} | samtools sort -o aligned.bam"]
         with pytest.raises(ValueError) as e:
             bound_commands(rec, rec.stages[0])
-        assert "stage HISAT2" in str(e.value) and "{NOPE}" in str(e.value)
-        assert "re-derive the record" in str(e.value)
+        assert str(e.value) == "stage HISAT2: placeholder {NOPE} is not a parameter of the record"
 
 
 # ===========================================================================
@@ -1045,34 +1038,34 @@ class TestPublicHelpers:
 
 class TestRefusals:
     @pytest.mark.parametrize("command, what", [
-        ("awk '{print $1}' {OUTPUT_DIR}/aligned.bam", "a `$`"),
-        ("printf 'a\\tb' > {OUTPUT_DIR}/aligned.bam", "a backslash"),
-        ('echo """x""" > {OUTPUT_DIR}/aligned.bam', 'a `"""`'),
+        ("awk '{print $1}' aligned.bam", "a `$`"),
+        ("printf 'a\\tb' > aligned.bam", "a backslash"),
+        ('echo """x""" > aligned.bam', 'a `"""`'),
     ])
-    def test_a_sealed_command_the_script_block_would_rewrite_is_refused(self, command, what):
+    def test_a_command_the_script_block_would_rewrite_is_refused(self, command, what):
         """The script block is a Groovy triple-quoted string: `$` interpolates, a
         backslash escapes, `\"\"\"` ends it. Each would reach the compute node as a
-        different command from the sealed one, so the render refuses and names the
-        only remedy — a how-to free of it."""
+        different command from the written one, so the render refuses and names the
+        remedy — a script the stage calls."""
         rec = _record()
         rec.stages[0].commands = [command]
         with pytest.raises(ValueError) as e:
             render_nextflow(rec)
         assert str(e.value) == (
-            f"stage HISAT2: the sealed command {command!r} contains {what}, which a Nextflow "
-            f"script block rewrites in transit; re-seal the how-to with a command free of it")
+            f"stage HISAT2: the command {command!r} contains {what}, which a Nextflow "
+            f"script block rewrites in transit; move that logic into a script the stage calls")
 
     def test_a_single_quote_is_fine_now_that_the_script_block_is_a_bash_script(self):
         rec = _record()
-        rec.stages[0].commands = ["echo 'quoted' > {OUTPUT_DIR}/aligned.bam"]
+        rec.stages[0].commands = ["echo 'quoted' > aligned.bam"]
         assert "    echo 'quoted' > aligned.bam\n" in render_nextflow(rec)["main.nf"]
 
-    def test_a_command_binding_no_per_sample_value_still_runs_per_sample_as_the_seal_ran_it(self):
-        """The seal's self-test ran every how-to command once per trial; a cohort stage is
-        never inferred from a command's placeholders — it comes from a workflow attached
-        with cohort= (TestCohort)."""
-        spec = sealed_rnaseq_spec(templates=[*TEMPLATES, "multiqc {OUTPUT_DIR}"])
-        rec = pr.derive_pipeline_record(spec, name="with_multiqc")
+    def test_a_command_binding_no_per_sample_value_still_runs_per_sample(self):
+        """A stage runs once per row unless its description says `per: cohort`; a cohort
+        stage is never inferred from a command's placeholders."""
+        desc = rnaseq_description(name="with_multiqc")
+        desc["stages"]["multiqc"] = {"env": ENV_NAME, "run": "multiqc .", "out": {"report": "multiqc_report.html"}}
+        rec = record_of(desc)
         assert rec.stage("MULTIQC").scope == "per_sample"
         main = render_nextflow(rec)["main.nf"]
         assert "process MULTIQC {\n    tag { meta.sample }" in main
@@ -1083,31 +1076,32 @@ class TestRefusals:
         rec.stages[0].image, rec.stages[0].image_digest = None, None
         with pytest.raises(ValueError) as e:
             render_nextflow(rec)
-        assert "stage HISAT2 names no image" in str(e.value)
-        assert "ran in a container" in str(e.value)
+        assert str(e.value) == "stage HISAT2 names no image; its environment must be a frozen one"
 
-    def test_a_stage_name_that_is_not_a_groovy_identifier_is_refused_naming_stage_names(self):
-        rec = _record(stages=[[0, 1], [2]], stage_names=["ALIGN-1", "COUNT"])
+    def test_a_stage_name_that_is_not_a_groovy_identifier_is_refused_naming_the_rename(self):
+        rec = _record()
+        rec.stages[0].name = "ALIGN-1"
         with pytest.raises(ValueError) as e:
             render_nextflow(rec)
-        assert "ALIGN-1" in str(e.value) and "stage_names=" in str(e.value)
+        assert "ALIGN-1" in str(e.value) and "rename the stage in the description" in str(e.value)
 
     def test_a_pipeline_name_with_shell_metacharacters_is_refused(self):
-        rec = pr.derive_pipeline_record(sealed_rnaseq_spec(), name="rnaseq;rm -rf")
+        rec = _record()
+        rec.name = "rnaseq;rm -rf"
         with pytest.raises(ValueError) as e:
             render_nextflow(rec)
         assert "record.name" in str(e.value)
 
-    @pytest.mark.parametrize("slot", ["PACKAGE", "IN", "META", "TASK"])
-    def test_a_placeholder_named_like_a_groovy_keyword_or_a_process_variable_is_refused(self, slot):
+    @pytest.mark.parametrize("name", ["PACKAGE", "IN", "META", "TASK"])
+    def test_a_placeholder_named_like_a_groovy_keyword_or_a_process_variable_is_refused(self, name):
         """`path package` does not compile, and an input named `meta` or `task` would shadow
         the names every rendered process binds: the render refuses and names the rename."""
-        rec = pr.derive_pipeline_record(sealed_rnaseq_spec(), name="rnaseq_counts")
-        rec.param("GTF").name = slot
+        rec = _record()
+        rec.param("GTF").name = name
         with pytest.raises(ValueError) as e:
             render_nextflow(rec)
-        assert repr(slot.lower()) in str(e.value) and "keyword" in str(e.value)
-        assert "rename the placeholder" in str(e.value)
+        assert repr(name.lower()) in str(e.value) and "keyword" in str(e.value)
+        assert "rename it in the description" in str(e.value)
 
     def test_an_env_module_name_with_shell_metacharacters_is_refused(self):
         env = {**ENV, "apptainer_module": "apptainer/1.5.0; rm -rf /"}
@@ -1233,9 +1227,8 @@ class TestRealNextflow:
         assert "process.container is empty" not in run.stdout + run.stderr
 
     def test_a_render_that_publishes_part_of_a_stage_parses_under_both_profiles(self, tmp_path):
-        rec = _point_at_real_files(_record(stages=[[0, 1, 2]], stage_names=["ALL"], compute_env="cluster",
-                                           sif_paths={REQUEST_KEY: str(tmp_path / "img.sif")}), tmp_path / "data")
-        rec.stages[0].outputs[1].published = False
+        rec = _point_at_real_files(_all_in_one(compute_env="cluster", sif_paths={REQUEST_KEY: str(tmp_path / "img.sif")}),
+                                   tmp_path / "data")
         d = _write(render_nextflow(rec, env=ENV), tmp_path / "pipe")
         assert "saveAs: { f -> declared(f, " in (d / "main.nf").read_text()
         for profile in ("slurm", "local"):
@@ -1287,32 +1280,25 @@ class TestRealNextflow:
 
 
 class TestDirectoryArtifacts:
-    """A tree-writing tool renders with directory artifacts: `path('<dir>')` in and out,
-    a copy staged where a stage rewrites a directory, and the bare slot bound to `.`."""
+    """A tree-writing tool's outputs are directories: `path('<dir>')` in and out, like
+    any other artifact."""
 
     @staticmethod
     def _main():
-        from pipeline_fixtures import sealed_tree_spec
-        rec = pr.derive_pipeline_record(sealed_tree_spec(), name="phenologs")
-        return render_nextflow(rec)["main.nf"]
+        desc = probe_description(
+            {"extract": {"run": "extract -g {graph_version} -o species_data", "out": {"species_data": "species_data"}},
+             "shuffle": {"run": "shuffle -i {extract.species_data} -n {n_sets} -o random_sets",
+                         "out": {"random_sets": "random_sets"}}},
+            params={"graph_version": {"value": "2026-03-06"}, "n_sets": {"value": "20"}})
+        return render_nextflow(record_of(desc))["main.nf"]
 
     def test_directories_are_staged_and_emitted_like_any_artifact(self):
         main = self._main()
-        trials = _process_block(main, "TRIALS")
-        assert "tuple val(meta), path('species_data')" in trials
-        assert "tuple val(meta), path('random_trials'), emit: random_trials" in trials
-        assert "trials -p . -n ${params.n_trials}" in trials
-        assert "every artifact an earlier stage wrote is staged into its work dir" in main   # the stage comment
-
-    def test_the_rewriting_stage_copies_in_and_the_next_stage_takes_its_version(self):
-        main = self._main()
-        fdr = _process_block(main, "FDR")
-        assert "stageInMode 'copy'" in fdr
-        assert "path('phenologs_results')" in fdr
-        assert "tuple val(meta), path('phenologs_results'), emit: phenologs_results" in fdr
-        wf = _workflow_block(main)
-        assert "FDR(LN.out.species_data.join(TRIALS.out.random_trials).join(PHENOLOGS.out.phenologs_results))" in wf
-        assert "REPORT(LN.out.species_data.join(TRIALS.out.random_trials).join(FDR.out.phenologs_results))" in wf
+        shuffle = _process_block(main, "SHUFFLE")
+        assert "    input:\n    tuple val(meta), path('species_data')\n" in shuffle
+        assert "tuple val(meta), path('random_sets'), emit: random_sets" in shuffle
+        assert _script_lines(main, "SHUFFLE") == ["shuffle -i species_data -n ${params.n_sets} -o random_sets"]
+        assert "    SHUFFLE(EXTRACT.out.species_data)\n" in _workflow_block(main)
 
 
 # ===========================================================================
@@ -1321,17 +1307,14 @@ class TestDirectoryArtifacts:
 
 
 def _value_only_record():
-    """One how-to whose only per-sample input is a VALUE (a graph version), its files
-    from the image: the samplesheet has no path column, so the row's tuple would hold
-    the meta alone."""
-    def wrote(ti, run, subs):
-        return [f"{run}/release/{subs['GRAPH_VERSION']}/tables.parquet"]
-    spec = probe_spec(["build -p {OUTPUT_DIR} -g {GRAPH_VERSION} -n {N_TRIALS}"],
-                      [("kg_2026-03-06", {"GRAPH_VERSION": "2026-03-06", "N_TRIALS": "1"})],
-                      [{"name": "release", "files": ["release/*/*"]}],
-                      inputs=[{"name": "GRAPH_VERSION", "format": "value"}, {"name": "N_TRIALS", "format": "value"}],
-                      step_outputs=wrote)
-    return pr.derive_pipeline_record(spec, name="release", per_sample=["GRAPH_VERSION"])
+    """One stage whose only per-sample input is a VALUE column (a graph version), its
+    files from the image: the samplesheet has no path column, so the row's tuple would
+    hold the meta alone."""
+    desc = probe_description(
+        {"build": {"run": "build -p . -g {graph_version} -n {n_rounds}", "out": {"release": "release"}}},
+        columns={"graph_version": "value"}, rows=[{"sample": "kg_2026-03-06", "graph_version": "2026-03-06"}],
+        params={"n_rounds": {"value": "1"}}, name="release")
+    return record_of(desc)
 
 
 class TestValueOnlyRow:
@@ -1345,7 +1328,7 @@ class TestValueOnlyRow:
         assert "    input:\n    val(meta)\n" in block
         assert "tuple val(meta)\n" not in block
         assert "tuple val(meta), path('release'), emit: release" in block
-        assert "build -p . -g ${meta.graph_version} -n ${params.n_trials}" in _script_lines(main, "BUILD")
+        assert "build -p . -g ${meta.graph_version} -n ${params.n_rounds}" in _script_lines(main, "BUILD")
         assert "BUILD(rows)" in _workflow_block(main)
 
 
@@ -1359,142 +1342,28 @@ class TestRealNextflowValueOnlyRow:
         assert "must define at least two elements" not in run.stdout + run.stderr
 
 
-# ===========================================================================
-# A sample named at run time (resolve=)
-# ===========================================================================
-
-
-def _resolved_record(**kw):
-    """A release how-to: the first command looks the graph version up and writes it,
-    the second builds under it. The version is looked up at run time (resolve=): the
-    first line of that file fills KG_DATE and names the sample."""
-    def wrote(ti, run, subs):
-        return ([f"{run}/kg_version.txt"] if ti == 0
-                else [f"{run}/release/{subs['KG_DATE']}/tables.parquet"])
-    spec = probe_spec(["resolve '{KG_VERSION}' > {OUTPUT_DIR}/kg_version.txt",
-                       "build -p {OUTPUT_DIR} -g {KG_DATE} -n {N_TRIALS}"],
-                      [("release", {"KG_VERSION": "latest", "KG_DATE": "2026-03-06", "N_TRIALS": "1"})],
-                      [{"name": "release", "files": ["release/*/*"]}],
-                      inputs=[{"name": "KG_VERSION", "format": "value"}, {"name": "KG_DATE", "format": "value"},
-                              {"name": "N_TRIALS", "format": "value"}],
-                      step_outputs=wrote)
-    return pr.derive_pipeline_record(spec, name="release", **{"resolve": {"KG_DATE": "kg_version.txt"}, **kw})
-
-
-class TestResolvedSample:
-    def test_the_value_is_read_from_the_file_and_names_the_sample(self):
-        rec = _resolved_record()
-        assert [r.model_dump() for r in rec.resolved] == [
-            {"placeholder": "KG_DATE", "artifact": "kg_version.txt", "stage": "RESOLVE"}]
-        assert rec.param("KG_DATE").kind == "resolved" and rec.param("KG_DATE").source == "resolve:kg_version.txt"
-        assert rec.param("KG_VERSION").kind == "shared" and rec.param("KG_VERSION").default == "latest"
-        assert [c.name for c in rec.samplesheet.columns] == ["sample"]
-        # the stage that looks the name up publishes nothing; what it wrote names the sample
-        assert [o.published for o in rec.stage("RESOLVE").outputs] == [False]
-        assert any("RESOLVE publishes nothing: kg_version.txt names the sample" in n for n in rec.notes)
-        assert rec.stage("BUILD").inputs[0].model_dump() == {
-            "name": "KG_DATE", "origin": "resolve", "from_stage": "RESOLVE", "artifact": "kg_version.txt"}
-        assert any(d.key == "resolve" and d.source == "caller" for d in rec.defaults)
-
-    def test_the_files_carry_the_lookup(self):
-        files = render_nextflow(_resolved_record())
-        main = files["main.nf"]
-        assert "publishDir" not in _process_block(main, "RESOLVE")
-        assert "tuple val(meta), path('kg_version.txt'), emit: kg_version_txt" in _process_block(main, "RESOLVE")
-        wf = _workflow_block(main)
-        assert "    RESOLVE(rows)\n" in wf
-        assert "    rows_named = RESOLVE.out.kg_version_txt\n" in wf
-        assert ("        .map { meta, f -> def v = f.text.readLines()[0]?.trim() ?: ''; "
-                "if (!(v ==~ /[A-Za-z0-9][A-Za-z0-9._-]*/)) error \"RESOLVE wrote '${v}' to kg_version.txt, "
-                "which cannot name results/<sample>/\"; meta + [sample: v, kg_date: v] }\n") in wf
-        assert "    BUILD(rows_named)\n" in wf
-        assert _script_lines(main, "BUILD") == ["build -p . -g ${meta.kg_date} -n ${params.n_trials}"]
-        assert "params.kg_date" not in main and "params.kg_version = 'latest'" in main
-        assert ("// KG_DATE — looked up at run time: the first line of kg_version.txt as RESOLVE writes it "
-                "(${meta.kg_date}); it names the sample, results/<sample>/, and is not a parameter.") in main
-        cfg = files["nextflow.config"]
-        assert ("    errorStrategy = 'finish'\n"
-                "    // RESOLVE looks the sample's name up (kg_version.txt): it runs on every\n"
-                "    // launch, never from the cache, so a new value is seen; the stages after it re-run\n"
-                "    // only when the value changed.\n"
-                "    withName: 'RESOLVE' {\n"
-                "        cache = false\n"
-                "    }\n"
-                "}\n") in cfg
-        params = files["params.yaml"]
-        assert "kg_date:" not in params and "kg_version: latest\n" in params
-        assert "# KG_DATE — looked up at run time by RESOLVE, the first line of kg_version.txt; " in params
-        # the rendered commands still match the sealed how-to, binding for binding
-        from agent.skills.pipeline_render import render_pipeline_files
-        render_pipeline_files(_resolved_record())
-
-    @pytest.mark.parametrize("resolve, code", [
-        ({"NOT_A_SLOT": "kg_version.txt"}, "pipeline.resolve_unknown_placeholder"),
-        ({"KG_DATE": "nothing.txt"}, "pipeline.resolve_unknown_artifact"),
-        ({"KG_DATE": "release/x"}, "pipeline.resolve_artifact_name"),
-        ({"KG_VERSION": "kg_version.txt"}, "pipeline.resolve_used_before"),
-        ({"KG_DATE": "kg_version.txt", "N_TRIALS": "kg_version.txt"}, "pipeline.resolve_one"),
-    ])
-    def test_a_lookup_the_seal_cannot_support_is_refused(self, resolve, code):
-        with pytest.raises(pr.PipelineDerivationError) as e:
-            _resolved_record(resolve=resolve)
-        assert e.value.code == code
-
-    def test_a_placeholder_cannot_be_both_looked_up_and_a_column(self):
-        with pytest.raises(pr.PipelineDerivationError) as e:
-            _resolved_record(per_sample=["KG_DATE"])
-        assert e.value.code == "pipeline.resolve_kind"
-
-    def test_the_stage_that_names_the_sample_hands_on_no_files(self):
-        """A later stage consuming a file the lookup stage wrote would join a renamed
-        meta with the row's own; refused, with the move that fixes it."""
-        def wrote(ti, run, subs):
-            return ([f"{run}/kg_version.txt", f"{run}/kg.json"] if ti == 0 else [f"{run}/out.txt"])
-        spec = probe_spec(["resolve '{KG_VERSION}' > {OUTPUT_DIR}/kg_version.txt",
-                           "build -g {KG_DATE} {OUTPUT_DIR}/kg.json > {OUTPUT_DIR}/out.txt"],
-                          [("release", {"KG_VERSION": "latest", "KG_DATE": "2026-03-06"})],
-                          [{"name": "out", "files": ["out.txt"]}],
-                          inputs=[{"name": "KG_VERSION", "format": "value"}, {"name": "KG_DATE", "format": "value"}],
-                          step_outputs=wrote)
-        with pytest.raises(pr.PipelineDerivationError) as e:
-            pr.derive_pipeline_record(spec, name="release", resolve={"KG_DATE": "kg_version.txt"})
-        assert e.value.code == "pipeline.resolve_stage_consumed"
-
-
-@needs_nextflow
-class TestRealNextflowResolvedSample:
-    def test_the_lookup_parses_and_previews(self, tmp_path):
-        d = _write(render_nextflow(_resolved_record()), tmp_path / "pipe")
-        run = _nextflow(d, "run", "main.nf", "-profile", "local", "-params-file", "params.yaml", "-preview",
-                        "--run_stamp", "preview_local")
-        assert run.returncode == 0, run.stdout + run.stderr
-        cfg = _nextflow(d, "config", "-flat", "-profile", "local")
-        assert "process.withName:RESOLVE.cache = false" in cfg.stdout.replace("'", ""), cfg.stdout
-
-
-class TestDeclaredValueFormat:
-    """`format: value` is authoritative: a URL, a bucket address or a path inside the
-    image is passed as text, never staged as a file; without the format a slash still
-    makes the value a path to stage."""
+class TestDeclaredParamKind:
+    """A param's kind is what the description declares: a URL, a bucket address or a
+    path inside the image declared as a `value` is passed as text, never staged as a
+    file; the same text declared as a `file` is a path to stage."""
 
     @staticmethod
-    def _rec(fmt):
-        spec = probe_spec(["fetch -r {RELEASE_LIST} -o {OUTPUT_DIR}/list.json"],
-                          [("one", {"RELEASE_LIST": "https://example.org/alpha/releases.json"})],
-                          [{"name": "list", "files": ["list.json"]}],
-                          inputs=[{"name": "RELEASE_LIST", **({"format": fmt} if fmt else {})}],
-                          step_outputs=lambda ti, run, subs: [f"{run}/list.json"])
-        return pr.derive_pipeline_record(spec, name="fetch")
+    def _rec(kind, text):
+        desc = probe_description({"fetch": {"run": "fetch -r {release_list} -o list.json", "out": {"list": "list.json"}}},
+                                 params={"release_list": {kind: text}}, rows=[{"sample": "one"}], name="fetch")
+        return record_of(desc)
 
     def test_a_declared_value_is_passed_as_text(self):
-        rec = self._rec("value")
+        rec = self._rec("value", "https://example.org/alpha/releases.json")
         assert rec.param("RELEASE_LIST").value_kind == "value"
         main = render_nextflow(rec)["main.nf"]
         assert _script_lines(main, "FETCH") == ["fetch -r ${params.release_list} -o list.json"]
         assert "file(params.release_list)" not in main
         assert "params.release_list = 'https://example.org/alpha/releases.json'" in main
 
-    def test_without_the_format_a_slash_is_a_path_to_stage(self):
-        rec = self._rec(None)
+    def test_a_declared_file_is_a_path_to_stage(self):
+        rec = self._rec("file", "/data/alpha/releases.json")
         assert rec.param("RELEASE_LIST").value_kind == "path"
-        assert "file(params.release_list)" in _workflow_block(render_nextflow(rec)["main.nf"])
+        main = render_nextflow(rec)["main.nf"]
+        assert _script_lines(main, "FETCH") == ["fetch -r ${release_list} -o list.json"]
+        assert "file(params.release_list)" in _workflow_block(main)

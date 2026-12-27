@@ -22,9 +22,9 @@ Honesty guarantees, made structural:
   • PURE — reads only the record. No clock, no disk, no network.
   • ESCAPED — every value passes through the shared escaper, in the HTML and inside
     the SVG; a command, a path or a description can never inject markup.
-  • ABSENCE IS STATED — a None renders as "unrecorded" / "never observed" / "not
-    requested" / a note that says where the value will come from; it is never
-    rounded up to a number or a path.
+  • ABSENCE IS STATED — a None renders as "unrecorded" / "not requested" / a note
+    that says where the value will come from; it is never rounded up to a number or
+    a path.
   • DETERMINISTIC — same record → same bytes. The picture is laid out arithmetically
     from label lengths: no layout library, no font metrics read.
 
@@ -312,7 +312,6 @@ def picture_layout(record: PipelineRecord) -> _Layout:
     for st in record.stages:
         for i in st.inputs:
             if i.origin in ("stage", "collect") and i.from_stage:
-                # a looked-up value flows as the file that holds it (resolve=)
                 pair_artifacts.setdefault((i.from_stage, st.name), []).append(i.artifact or i.name)
                 if i.origin == "collect":
                     collect_pairs.add((i.from_stage, st.name))
@@ -754,7 +753,8 @@ def _header(record: PipelineRecord) -> str:
         ("Created", _e(_created_line(record.created_at))),   # as the ENV report prints its own
         ("Image", digests),
         ("Stages", f"{n_st} in execution order: " + " → ".join(stage_word(s) for s in _ordered(record))),
-        ("Samples", f"{rows_word} in <code>samples.csv</code> — the rows the proof ran; replace them with yours"),
+        ("Samples", f"{rows_word} in <code>samples.csv</code> — the rows "
+                    f"{'the proof ran' if record.proof is not None else 'of the description'}; replace them with yours"),
     ]
     if record.scripts:
         rows.append(("Scripts", ", ".join(f"<code>{_e(SCRIPT_DIR)}/{_e(sc.name)}</code>" for sc in record.scripts)
@@ -915,16 +915,12 @@ def _run_hpc_section(record: PipelineRecord) -> str:
         docker = f"the docker image <code>{_e(st.image)}</code>" if st.image else "the frozen image"
         ask = f"ask the agent to convert {docker} to a <code>.sif</code> and ship it to {on}."
         if st.sif_path:
-            # line one is the fact; line two is its standing — staged, with the staged file's
-            # sha256, or no staging on record, with the one thing to do about it
+            # line one is the fact; line two is its standing: no staging on record, with
+            # the one thing to do about it
             notes.append(f'<p class="note">The <code>slurm</code> profile in <code>nextflow.config</code> runs '
                          f'the <code>.sif</code>{which} at <code>{_e(st.sif_path)}</code>.</p>')
-            if st.sif_sha256:
-                notes.append(f'<p class="note">Staged there by <code>stage_apptainer_image</code> — sha256 '
-                             f'<code>{_e(st.sif_sha256)}</code>.</p>')
-            else:
-                notes.append(f'<p class="warn-note">Whether it is staged there is not recorded here; if it is '
-                             f'not on the cluster yet, {ask}</p>')
+            notes.append(f'<p class="warn-note">Whether it is staged there is not recorded here; if it is '
+                         f'not on the cluster yet, {ask}</p>')
         else:
             notes.append(f'<p class="warn-note">The <code>slurm</code> profile\'s <code>container</code> in '
                          f'<code>nextflow.config</code> is empty{which}; the workflow refuses to start until it '

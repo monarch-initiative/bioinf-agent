@@ -136,7 +136,6 @@ class PipelineStage(BaseModel):
     image_digest: Optional[str]
     request_key: Optional[str]
     env_name: Optional[str]                    # the frozen env's name (EnvCache), what the .sif is named after
-    sif_sha256: Optional[str]
     sif_path: Optional[str]                    # where the .sif lives on the cluster the caller named, else None
     inputs: list[StageInput]
     outputs: list[StageOutput]
