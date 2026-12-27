@@ -1,7 +1,7 @@
 """C1 — false-green certification of the OutputValidator `_ok` terminals.
 
-The validators are the honesty-critical core of Layer 2: seal's I3/I4 rest on
-"this output is a real file of the expected type". A false green here means an
+The validators answer one question for whoever calls them: "is this output a real
+file of the expected type". A false green here means an
 autonomous agent trusts corrupt/empty output and proceeds — the exact failure
 full-auto must never hit. So every `_ok` proven gets TWO adversarial anchors:
 

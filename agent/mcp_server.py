@@ -108,7 +108,6 @@ from agent.skills.job_manager import JobManager
 _pkg_search     = PackageSearch(config)
 _env_mgr        = EnvManager(config)
 _docker         = DockerBuilder(config)
-_validator      = OutputValidator(config)
 _pipeline_state = PipelineState(config)
 _job_manager    = JobManager(config)
 _env_cache      = _freeze.EnvCache(workspace.env_cache_path())

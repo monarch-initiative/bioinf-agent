@@ -242,9 +242,8 @@ margin-right:4px}
    like another state IS that state, to the only reader who matters. */
 .badge.warn{background:var(--surface-2);color:var(--warn);border:1px solid var(--warn)}
 .note{color:var(--muted);font-size:12.5px;margin:6px 0}
-/* A caveat that must not read as small print. The RUN dashboard uses it for
-   "these resource numbers were measured under emulation; do not size #SBATCH --mem
-   from them" — a correction that has to be at least as visible as the numbers it
+/* A caveat that must not read as small print — e.g. "these resource numbers were
+   measured under emulation; do not size #SBATCH --mem from them" — a correction that has to be at least as visible as the numbers it
    corrects, or it is the same defect in a lighter shade of grey. */
 .warn-note{color:var(--warn);font-size:12.5px;margin:6px 0;padding:8px 12px;
 background:var(--surface-2);border-left:3px solid var(--warn)}
@@ -275,9 +274,7 @@ ul.foot li::marker{color:var(--yellow)}
 ul.foot b{color:var(--yellow);font-weight:700;letter-spacing:.04em}
 .gen{color:var(--muted);font-size:11.5px;margin-top:38px;border-top:1px solid var(--border);
 padding-top:14px;letter-spacing:.04em}
-/* RUN CARDS — per-locus validated-run cards. Shared into the Layer-2 run
-   dashboard (run_dashboard_html) via the same _CSS, so both artifacts are one
-   visual family; unused by the Layer-1 env report itself. */
+/* RUN CARDS — per-locus run cards in the shared _CSS; no page renders one. */
 .run-card{border:1px solid var(--border);border-left:3px solid var(--cyan);
 background:var(--surface);padding:12px 16px 14px;margin:12px 0}
 .run-title{font-size:14px;font-weight:700;color:var(--ink);margin:2px 0 6px;
@@ -318,7 +315,7 @@ def _badge(passed: Optional[bool], check: str = "", tool: str = "") -> str:
 
 
 # What each evidence kind means to a reader, keyed by the classifier's own vocabulary.
-# "ran on data" is a sentence only a sealed workflow earns; the ENV report says "ran".
+# "ran on data" is a sentence only a proven pipeline earns; the ENV report says "ran".
 _KIND_WORDS = {
     "ran":   "ran in the shipped image",
     "found": "found present in the shipped image",
@@ -491,7 +488,7 @@ def _accel_declared_vs_observed(r: dict, accel: dict | None, accel_type: str) ->
 
 
 # --- Shared page shell + theme toggle -------------------------------------
-# The two reports (Layer-1 env report, Layer-2 run dashboard) open/close through
+# The two pages (the env report, the pipeline page) open/close through
 # these so the theme machinery lives in ONE place. Cyber is the default; the
 # toggle flips :root[data-theme] to "light" (professional/print) and persists the
 # choice. Pure presentation — it authors no content field, so the reports' "no
@@ -535,13 +532,13 @@ def _open_page(tab_title: str) -> str:
 def _close_page(gen_note_html: str = "") -> str:
     """Shared shell close: an optional generated-by note + the toggle JS + the
     closing tags. Pass the note here (env report) or append it first and pass ""
-    (run dashboard, which builds its own honest provenance note)."""
+    (the pipeline page, which builds its own note)."""
     return f'{gen_note_html}</div>{_THEME_JS}</body></html>'
 
 
 def _header_banner(title_html: str, pill_html: str, rows: list[tuple[str, str]]) -> str:
     """The header banner — the ONE shared page-header used by BOTH the Layer-1
-    env report and the Layer-2 run dashboard, so the two artifacts read as one
+    env report and the pipeline page, so the two artifacts read as one
     family. The corner blocks are decoration the light theme hides; the frame
     itself is `.head::before`. `title_html` and every row VALUE are inserted verbatim (callers
     escape); row KEYS are escaped here. Empty-value rows are dropped."""
@@ -788,10 +785,10 @@ def render_env_report_html(record: dict) -> str:
 
     This is a PURE Layer-1 artifact: it asserts only build-locus honesty (BUILT /
     VALIDATED_IN_IMAGE / POLICY_CLEAN) and is written ONCE at freeze, immutable
-    thereafter. It never claims the env works on a cluster — that is a Layer-2
-    fact carried by a sealed workflow (see run_dashboard_html.render_run_dashboard_html).
+    thereafter. It never claims the env works on data — that is a Layer-2 fact
+    carried by a pipeline's proof run (pipeline_proof).
     Rebuilding an env yields a NEW freeze record with a NEW digest and its OWN
-    ENV.html; this one is never mutated by a downstream seal."""
+    ENV.html; this one is never mutated by anything downstream."""
     r = record or {}
     name = r.get("name") or (r.get("image") or "env").split(":")[0].split("/")[-1]
     mode = r.get("mode", "?")
@@ -939,8 +936,7 @@ def render_env_report_html(record: dict) -> str:
         head_rows.append(("Version check",
                           f'<span class="pill bad">⚠ {len(diverging)} '
                           f'requested ≠ installed</span> {parts}'))
-    # Shared header banner — same
-    # helper the Layer-2 run dashboard uses, so the two reports are one family.
+    # Shared header banner — the same helper the pipeline page uses, so the two pages are one family.
     P.append(_header_banner(f"Bioinfo install report — {_e(name)}", pill, head_rows))
 
     # -- HONESTY CONTRACT VIOLATIONS (first, or not at all) -----------------
@@ -1220,7 +1216,7 @@ def render_env_report_html(record: dict) -> str:
     # (recipe = rebuild instructions, attestation = provenance) → delivery
     # (archive / lock / registry). This HTML IS the canonical Layer-1 view;
     # there is no sibling .md to list. The HPC delivery hints on the record are
-    # NOT repeated here — the RUN dashboard and the rebuild instructions carry them.
+    # NOT repeated here — the rebuild instructions carry them.
     art_rows: list[tuple[str, str]] = [
         ("Docker image", f'<code>{_e(r.get("image","—"))}</code>' if r.get("image") else "—"),
         ("Image checksum",

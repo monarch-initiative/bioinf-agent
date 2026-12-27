@@ -4,9 +4,8 @@ env's SLURM policy into a job's header, `sbatch --parsable` it over ssh and pars
 job_id, and write the local submission manifest a user (or a later agent invocation)
 finds the job by.
 
-Used by `run_production_pipeline` (a rendered pipeline's launcher.sh), `run_step_on_cluster`
-(the validation/seal run in the agent's scratch sandbox) and the reference-data download
-job (`acquire_data`). None of them polls: a cluster job may outlive the agent, so
+Used by `run_production_pipeline` (a rendered pipeline's launcher.sh) and the
+reference-data download job (`acquire_data`). Neither polls: a cluster job may outlive the agent, so
 `cluster_job_status` reads the state later and `transfer.download` fetches the outputs.
 
 Submission manifest
@@ -96,9 +95,6 @@ def _parse_sbatch_parsable(stdout: str) -> Optional[str]:
     return token if _JOB_ID_RE.match(token) else None
 
 
-_RENDERED_FILES = ("main.nf", "nextflow.config", "launcher.sh")
-
-
 def resolve_gpu_placement(per_job_slurm: Mapping, env: Mapping) -> dict:
     """Decide a GPU job's partition/qos from the two places either can come from,
     and STATE which happened. Returns
@@ -182,49 +178,6 @@ def _resolve_slurm_and_email(per_job_slurm: Mapping,
     return merged, (env.get("email") or ""), placement
 
 
-def render_workflow_files(*, tool_name: str, command: str,
-                          inputs: Mapping[str, str],
-                          outputs: Mapping[str, str],
-                          apptainer_sif: str,
-                          apptainer_module: str,
-                          nextflow_module: str,
-                          slurm: Mapping,
-                          workflow_name: str,
-                          env: Optional[Mapping] = None) -> dict:
-    """Render the three workflow files, merging the env's slurm policy + email
-    into the per-job `slurm` request first (see _resolve_slurm_and_email).
-
-    Centralizes the render call so run_step_on_cluster and the download job
-    (each of which authorizes a DIFFERENT workflow_dir family — directories[] vs
-    scratch) share the same render+merge shape without sharing the upload/auth
-    logic. `env` is optional for back-compat: when None, the per-job slurm renders
-    as-is with no email.
-
-    The returned dict carries `gpu_placement` alongside the file strings — the
-    stated record of which GPU partition/qos resolved and from where, so the
-    caller can put it in its own record. A relaxed gate that reported nothing
-    would just be a deleted gate."""
-    if env is not None:
-        slurm, email, placement = _resolve_slurm_and_email(slurm, env)
-    else:
-        email = ""
-        placement = resolve_gpu_placement(slurm, {})
-    rendered = workflow_render.render_workflow(
-        tool_name=tool_name,
-        command=command,
-        inputs=inputs,
-        outputs=outputs,
-        apptainer_sif=apptainer_sif,
-        apptainer_module=apptainer_module,
-        nextflow_module=nextflow_module,
-        slurm=slurm,
-        workflow_name=workflow_name,
-        email=email,
-    )
-    rendered["gpu_placement"] = placement
-    return rendered
-
-
 def sbatch_via_ssh(env: dict, workflow_dir: str, *,
                    timeout: int = 300,
                    sbatch_args: tuple[str, ...] | list[str] = (),
@@ -237,8 +190,8 @@ def sbatch_via_ssh(env: dict, workflow_dir: str, *,
 
     Auth-agnostic: callers MUST have already authorized `workflow_dir`
     for the operation they're performing. run_production_pipeline authorizes
-    via `directories[]`; run_step_on_cluster authorizes via the env's
-    scratch target. This helper only does the ssh-sbatch step.
+    via `directories[]`; acquire_data keeps its directory inside the env's
+    common_data zone. This helper only does the ssh-sbatch step.
 
     Returns {"job_id": "<digits>", "launcher": "<abs path>"} on
     success; {"error": "...", ...} on failure (the launcher key is

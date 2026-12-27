@@ -24,7 +24,9 @@ binds CLUSTER paths, which that machine cannot stat; observation is locus-aware,
 the cluster it is deliberately cheap: existence via one batched ssh probe, content only
 from a `<path>.source.sha256` sidecar when one exists. Nothing hashes a multi-hundred-GB
 reference on a head node to satisfy a preflight; the honest alternative is to say
-`unverified` out loud.
+`unverified` out loud. A built-with path that nothing is at on the cluster is `unverified`
+too: the anchor describes a file on another machine, and a missing input is refused by
+the launch's own path check (`run_production.inputs_missing`), which runs first.
 """
 from __future__ import annotations
 

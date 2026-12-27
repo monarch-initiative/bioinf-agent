@@ -256,7 +256,8 @@ def jar(name: str, jar_url: str, *, sha256: str = "", java_flags: list[str] | No
     tool's evidence would lose it precisely when the tool is a real one.
 
     Default evidence proves the wrapper is installed AND the JRE runs; the jar's own
-    execution is proven at workflow-run time (run_step_in_container)."""
+    execution is proven by `evidence=` that runs it, or by a command run in the frozen
+    image (run_command)."""
     wrap = wrapper or name
     # Each flag is ONE argument of the wrapper's `exec java` line, quoted for the
     # wrapper's own shell; the whole line is quoted again below for the build shell.

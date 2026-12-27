@@ -16,16 +16,16 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-WF = ROOT / "agent" / "mcp_tools" / "workflow_tools.py"
+PT = ROOT / "agent" / "mcp_tools" / "pipeline_tools.py"
 EXTRACTOR = ROOT / "scripts" / "extract_outcomes.py"
 HELPERS = {"proven", "refused", "broke", "vanished", "degraded", "loop"}
 
 
 def _fn(name: str) -> ast.FunctionDef:
-    for n in ast.walk(ast.parse(WF.read_text())):
+    for n in ast.walk(ast.parse(PT.read_text())):
         if isinstance(n, ast.FunctionDef) and n.name == name:
             return n
-    raise AssertionError(f"{name} not found in {WF}")
+    raise AssertionError(f"{name} not found in {PT}")
 
 
 def _load_extractor():
@@ -36,19 +36,24 @@ def _load_extractor():
 
 
 @pytest.mark.integration
-def test_seal_codes_unique_namespaced_and_valid():
-    fn = _fn("seal_workflow")
+@pytest.mark.parametrize("tool, namespace", [("build_pipeline", "pipeline."), ("run_command", "command.")])
+def test_a_pipeline_tools_codes_are_unique_namespaced_and_valid(tool, namespace):
+    """Every terminal names its code as a string, except the one that hands on a typed
+    refusal's own code (`refused(e.code, …)`), which the raiser namespaced."""
+    fn = _fn(tool)
     codes = []
     for n in ast.walk(fn):
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in HELPERS:
-            assert n.args and isinstance(n.args[0], ast.Constant) \
-                and isinstance(n.args[0].value, str), \
+            assert n.args, f"outcome helper at line {n.lineno} has no code"
+            if isinstance(n.args[0], ast.Attribute) and n.args[0].attr == "code":
+                continue
+            assert isinstance(n.args[0], ast.Constant) and isinstance(n.args[0].value, str), \
                 f"outcome helper at line {n.lineno} needs a string code as its first arg"
             code = n.args[0].value
-            assert code.startswith("seal."), f"seal code must be namespaced 'seal.*': {code!r}"
+            assert code.startswith(namespace), f"{tool}'s code must be namespaced '{namespace}*': {code!r}"
             codes.append(code)
-    assert codes, "seal_workflow has no tagged terminals — tagging regressed"
-    assert len(codes) == len(set(codes)), f"duplicate seal codes: {sorted(codes)}"
+    assert codes, f"{tool} has no tagged terminals — tagging regressed"
+    assert len(codes) == len(set(codes)), f"duplicate {tool} codes: {sorted(codes)}"
 
 
 @pytest.mark.integration
@@ -134,20 +139,20 @@ def test_outcome_helpers_keep_code_positional_only():
 
 
 @pytest.mark.integration
-def test_extractor_round_trips_the_seal_terminals():
-    """The extractor DERIVES the seal decision surface from source — proves the
-    model is a projection of the code, not a hand-drawn thing that can drift."""
+def test_extractor_round_trips_the_pipeline_terminals():
+    """The extractor DERIVES the pipeline tools' decision surface from source — proves
+    the model is a projection of the code, not a hand-drawn thing that can drift."""
     mod = _load_extractor()
-    codes = {e["code"]: e["outcome"] for e in mod.harvest(WF)}
+    codes = {e["code"]: e["outcome"] for e in mod.harvest(PT)}
     expected = {
-        "seal.unknown_pipeline_id":    "refused",
-        "seal.no_frozen_env":          "refused",
-        "seal.workflow_invariants":    "refused",
-        "seal.howto_underivable":      "refused",
-        "seal.self_verify_failed":     "refused",
-        "seal.spec_write_failed":      "broke",
-        "seal.sealed":                 "proven",
-        "seal.sealed_host_only":       "degraded",
+        "pipeline.built":            "proven",
+        "pipeline.proof_failed":     "broke",
+        "pipeline.env_unknown":      "refused",
+        "pipeline.env_not_frozen":   "refused",
+        "command.ran":               "proven",
+        "command.failed":            "broke",
+        "command.unbound":           "refused",
+        "command.path_missing":      "refused",
     }
     for code, outcome in expected.items():
         assert codes.get(code) == outcome, \

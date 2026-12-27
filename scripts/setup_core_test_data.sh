@@ -2,7 +2,7 @@
 # setup_core_test_data.sh — Thin wrapper for scripts/bootstrap_core.py.
 #
 # The real work is in Python so it can dogfood our skill modules (PipelineState,
-# EnvManager, PackageSearch, spec_writer, OutputValidator) — the same code the
+# EnvManager, PackageSearch, OutputValidator) — the same code the
 # MCP-driven agent uses for user pipelines.
 #
 # Usage:

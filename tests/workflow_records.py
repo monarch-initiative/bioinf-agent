@@ -19,7 +19,7 @@ from __future__ import annotations
 
 
 def resource_usage(**overrides) -> dict:
-    """An I7-satisfying resource_usage block — a real observation shape."""
+    """A resource_usage block in the shape the runtime monitor observes."""
     from agent.models.core_data import ResourceUsage
     fields = {"wall_seconds": 1.4, "peak_rss_mb": 64.0,
               "max_cpu_percent": 87.0, "sample_count": 4}
@@ -35,9 +35,9 @@ def step_input(path: str = "/data/in/sample.fastq", **overrides) -> dict:
 
 
 def pipeline_step(**overrides) -> dict:
-    """One `pipeline_steps[]` entry that seals clean: rc=0, an absolute detected
-    output with a passing validation record keyed the way `add_validation` keys it,
-    and real resource_usage. Override any field to build the shape under test."""
+    """One `pipeline_steps[]` entry in the shape `run_in_env` records: rc=0, an
+    absolute input, the output its directory snapshot saw, and real resource_usage.
+    Override any field to build the shape under test."""
     from agent.models.core_data import PipelineStep
     out = "/data/out/result.bam"
     fields = {
@@ -46,8 +46,7 @@ def pipeline_step(**overrides) -> dict:
         "command": f"samtools view -b /data/in/sample.sam -o {out}",
         "returncode": 0,
         "inputs": [step_input("/data/in/sample.sam")],
-        "detected_outputs": [out],
-        "validation": {out: {"passed": True, "validation_method": "tool"}},
+        "outputs": [out],
         "resource_usage": resource_usage(),
     }
     fields.update(overrides)

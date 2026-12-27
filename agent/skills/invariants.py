@@ -2,9 +2,9 @@
 invariants — the ONE declaration of what each numbered invariant is and where it lives.
 
 WHY THIS EXISTS. A hand-written invariant roster is an un-generated, un-linted second
-copy of itself, and it drifts in every copy at once: the enforcing walk, CLAUDE.md's
-Layer-2 table, CLAUDE.md's prose and the enforcer's own module docstring can each
-carry a different id set while the suite stays green.
+copy of itself, and it drifts in every copy at once: the enforcing code, CLAUDE.md's
+tables, CLAUDE.md's prose and the enforcer's own module docstring can each carry a
+different id set while the suite stays green.
 
 CLAUDE.md IS THE AGENT'S PROMPT. A stale roster there is not a documentation defect,
 it is a runtime one: the agent plans against invariants that do not exist, omits
@@ -17,8 +17,8 @@ build when:
     was never written down), or
   * this registry declares an ACTIVE id nothing emits (an invariant was removed and
     the roster kept advertising it), or
-  * CLAUDE.md mentions an id the registry does not know, or its Layer-2 table does not
-    match the registry exactly.
+  * CLAUDE.md mentions an id the registry does not know, or its invariant table does
+    not match the registry exactly.
 
 The point is NOT to be a second description of the checks. Each `statement` is one
 line, the clause bodies stay authoritative about their own logic, and `enforced_by`
@@ -32,8 +32,9 @@ from dataclasses import dataclass
 ACTIVE = "active"
 RETIRED = "retired"
 
-#: Layer 1 = the env image (`env_honesty.check_build`). Layer 2 = the workflow run
-#: (`spec_writer.check_workflow_invariants` + the usage self-test).
+#: Layer 1 = the env image (`env_honesty.check_build`). Layer 2 = the pipeline: every
+#: numbered invariant of that layer is retired, and what a pipeline is held to is the
+#: description's check and the proof run (`pipeline_description.check`, `pipeline_proof`).
 LAYER_ENV = 1
 LAYER_WORKFLOW = 2
 
@@ -60,86 +61,6 @@ def _inv(**kw) -> Invariant:
 
 
 REGISTRY: dict[str, Invariant] = {inv.id: inv for inv in [
-    # ---- Layer 2: the workflow run -------------------------------------------------
-    _inv(id="I0", layer=LAYER_WORKFLOW, status=ACTIVE,
-         statement="every top-level list-of-records holds only dicts (shape sanity)",
-         enforced_by="agent.skills.spec_writer.check_workflow_invariants"),
-    _inv(id="I3", layer=LAYER_WORKFLOW, status=ACTIVE,
-         statement="every rc=0 pipeline_step has validated detected_outputs and no "
-                   "validation record says passed=False",
-         enforced_by="agent.skills.spec_writer.check_workflow_invariants",
-         note="exists+non-empty (expected_type='any') is a legitimate primary validation "
-              "— the record states validation_method, nothing refuses on depth"),
-    _inv(id="I4", layer=LAYER_WORKFLOW, status=ACTIVE,
-         statement="every how-to command is the template a validated step ran, every trial "
-                   "the bindings such steps ran with, and the outputs are those steps' validated outputs",
-         enforced_by="agent.skills.spec_writer.check_workflow_invariants",
-         note="The how-to is DERIVED, never authored: spec_writer.derive_usage reads each rc=0 "
-              "step's template, bindings and work_dir into `usage` + `usage_verification` "
-              "(source `steps`), and the walk re-checks a derived block against the steps "
-              "(I4.howto_from_steps, I4.trial_unproven). A block authored before the "
-              "derivation existed is not asked this; it stands as its day's self-test proved it."),
-    _inv(id="I5", layer=LAYER_WORKFLOW, status=ACTIVE,
-         statement="every declared reference_database still exists, is non-empty, and "
-                   "hashes to what was recorded (locus-aware: a cluster DB is checked over ssh)",
-         enforced_by="agent.skills.spec_writer.check_workflow_invariants",
-         note="A run-side (Layer-2) clause, not an env-build one: a reference DB is "
-              "mounted at runtime, so the image validation says nothing about it."),
-    _inv(id="I6", layer=LAYER_WORKFLOW, status=ACTIVE,
-         statement="every input/output path is absolute and every {PLACEHOLDER} in "
-                   "usage.command_template is declared",
-         enforced_by="agent.skills.spec_writer.check_workflow_invariants",
-         note="SPLIT: the absolute-paths half is enforced at "
-              "construction (PipelineStep._paths_are_absolute, raised at the write funnel "
-              "by typed_nouns.check_draft and re-validated when seal builds the "
-              "WorkflowSpec); the walk emits only I6.template_placeholders_declared, "
-              "which is cross-field (template vs declared inputs) and stays."),
-    _inv(id="I7", layer=LAYER_WORKFLOW, status=ACTIVE,
-         statement="every rc=0 pipeline_step records real resource_usage (wall, peak RSS, "
-                   "peak CPU) — not absent, not all zeros, not a capture error",
-         enforced_by="agent.skills.spec_writer.check_workflow_invariants",
-         note="SPLIT: presence (I7.resource_usage_recorded) is enforced at construction "
-              "(PipelineStep._rc0_has_resource_usage); the walk emits only "
-              "I7.resource_usage_captured — whether the values are a real observation "
-              "(all-zeros sentinel, sacct_error) — because only the producer context "
-              "distinguishes fabrication from a sampling limit."),
-    _inv(id="I8", layer=LAYER_WORKFLOW, status=ACTIVE,
-         statement="every pipeline_step input traces to a prior step's output or a declared "
-                   "external source, and every traced artifact still hashes to what was recorded",
-         enforced_by="agent.skills.spec_writer.check_workflow_invariants",
-         note="The second clause covers test_data as well as authored_artifacts "
-              "(I8.test_data_missing/_empty/_mutated/_size_mismatch/_kind_changed), "
-              "against anchors select_test_data records at SELECTION time; seal only "
-              "ever compares, never writes one. "
-              "STATED LIMITS of the test_data clause, in the same spirit as I10's "
-              "admission below — the checker resolves every path against the LOCAL "
-              "filesystem and only inspects values core_data.test_data_paths recognizes "
-              "as paths. A cluster-namespace path is therefore not found and REFUSES the "
-              "seal (a false refusal, the safe direction); a value under an unrecognized "
-              "key or behind a scheme/variable is not checked at all and the block reads "
-              "`not_attempted`. Neither is reachable through the MCP surface today — "
-              "select_test_data reads local disk and is the sole producer, and test_data "
-              "is in BLOCKED_PATCH_KEYS — but a hand-edited *.draft.yaml is adopted "
-              "in-process by pipeline_state.mutate_on_disk, so the draft file is not a "
-              "sealed surface and these are limits, not impossibilities."),
-    _inv(id="I10", layer=LAYER_WORKFLOW, status=ACTIVE,
-         statement="every declared service_dependency has at least one HEALTHY probe in its "
-                   "health_check_log",
-         enforced_by="agent.skills.spec_writer.check_workflow_invariants",
-         note="A run-side (Layer-2) clause, not an env-build one: an env does not need "
-              "the service running to BUILD. "
-              "KNOWN VACUOUS, and no signal exists to fix it: the clause iterates "
-              "service_dependencies, so it examines nothing on all 5 sealed specs and all "
-              "3 drafts on disk. Nothing in a draft or a spec distinguishes 'this run "
-              "needed no service' from 'nobody declared one' — a search of every recorded "
-              "command, usage template and runtime_config for localhost/port/daemon tokens "
-              "returns zero hits, and the env SBOM is both absent from the spec and noisy "
-              "(the talos env ships pyspark). Recorded rather than papered over with a "
-              "coverage state: inventing UNOBSERVED here would "
-              "degrade 5/5 correct workflows, and inventing NOT_APPLICABLE would be a label "
-              "on silence. The absence is real; it is just not currently distinguishable "
-              "from an omission."),
-
     # ---- Layer 1: the env image ----------------------------------------------------
     _inv(id="I12", layer=LAYER_ENV, status=ACTIVE,
          statement="accelerator claims are structurally honest AND the shipped image "
@@ -194,6 +115,64 @@ REGISTRY: dict[str, Invariant] = {inv.id: inv for inv in [
          statement="a release binary's sha256 matches what was recorded",
          enforced_by="agent.skills.env_honesty.check_build",
          note="the download's `sha256sum -c` runs inside the RUN; a mismatch fails the build."),
+
+    # ---- Retired: the recorded-run invariants ---------------------------------------
+    # These gated a workflow record assembled from steps the agent ran one at a time.
+    # A pipeline is now written as a description, checked as a whole, and proven by
+    # running the generated directory; each note says what holds the same line, or that
+    # nothing does.
+    _inv(id="I0", layer=LAYER_WORKFLOW, status=RETIRED,
+         statement="every top-level list-of-records holds only dicts (shape sanity)",
+         enforced_by="agent.skills.pipeline_description.parse",
+         note="the description is a typed model with unknown keys forbidden, so a "
+              "malformed one is refused before anything reads it."),
+    _inv(id="I3", layer=LAYER_WORKFLOW, status=RETIRED,
+         statement="every rc=0 pipeline_step has validated detected_outputs and no "
+                   "validation record says passed=False",
+         enforced_by="agent.skills.pipeline_proof.run_proof",
+         note="the proof requires every published result of every row to exist and be "
+              "non-empty after the pipeline's own run. The type-aware validators are NOT "
+              "carried: a non-empty file of the wrong kind passes."),
+    _inv(id="I4", layer=LAYER_WORKFLOW, status=RETIRED,
+         statement="every how-to command is the template a validated step ran, every trial "
+                   "the bindings such steps ran with, and the outputs are those steps' validated outputs",
+         enforced_by="agent.skills.pipeline_proof.run_proof",
+         note="nothing is derived: the commands are the description's, and the proof runs "
+              "the generated directory as written over the description's rows."),
+    _inv(id="I5", layer=LAYER_WORKFLOW, status=RETIRED,
+         statement="every declared reference_database still exists, is non-empty, and "
+                   "hashes to what was recorded (locus-aware: a cluster DB is checked over ssh)",
+         enforced_by="agent.mcp_tools.pipeline_tools.build_pipeline",
+         note="the build anchors every shared file the description names (sha256 up to the "
+              "cap, size above it, a prefix by existence) and a launch compares them at the "
+              "locus (run_production). How a reference was made or fetched is NOT in the "
+              "pipeline's record."),
+    _inv(id="I6", layer=LAYER_WORKFLOW, status=RETIRED,
+         statement="every input/output path is absolute and every {PLACEHOLDER} in "
+                   "usage.command_template is declared",
+         enforced_by="agent.skills.pipeline_description.check",
+         note="the check refuses a path that is not absolute, a placeholder nothing "
+              "declares, and a column or param no stage uses."),
+    _inv(id="I7", layer=LAYER_WORKFLOW, status=RETIRED,
+         statement="every rc=0 pipeline_step records real resource_usage (wall, peak RSS, "
+                   "peak CPU) — not absent, not all zeros, not a capture error",
+         enforced_by="agent.skills.pipeline_proof.run_proof",
+         note="NOT carried as a refusal. The proof records each task's wall time and peak "
+              "memory from Nextflow's trace and the page prints them; nothing refuses when "
+              "a value is absent."),
+    _inv(id="I8", layer=LAYER_WORKFLOW, status=RETIRED,
+         statement="every pipeline_step input traces to a prior step's output or a declared "
+                   "external source, and every traced artifact still hashes to what was recorded",
+         enforced_by="agent.skills.pipeline_description.check",
+         note="a stage can name only a column, a param or an earlier stage's declared "
+              "output, so an input with no source cannot be written; shared files are "
+              "anchored at the build and a script's text is carried with its sha256."),
+    _inv(id="I10", layer=LAYER_WORKFLOW, status=RETIRED,
+         statement="every declared service_dependency has at least one HEALTHY probe in its "
+                   "health_check_log",
+         enforced_by="agent.mcp_tools.pipeline_tools.build_pipeline",
+         note="NOT carried: a description declares no service. The clause examined nothing "
+              "on every record it ever ran over."),
 ]}
 
 

@@ -476,7 +476,7 @@ class EnvManager:
         returncode, success, stdout/stderr, and (in-env) resource usage +
         detected outputs — is produced in exactly ONE place rather than
         re-derived per method. Pairing a Mutation with an evidence strategy
-        (see agent.skills.evidence) is what `verify()` and, later, `seal()` do.
+        (see agent.skills.evidence) is what `verify()` does.
 
         in_env=True  → run inside the env via `conda run` (run_in_env);
                        `command` is a shell string. Captures resource_usage
@@ -2072,8 +2072,8 @@ class EnvManager:
                        scope_root: Path | None = None) -> list[str]:
         """Return absolute paths of files created or modified since the snapshot.
 
-        Returns absolute paths so downstream tools (validate_output, the next
-        run_in_env step's `inputs`) can use them directly without manual joins.
+        Returns absolute paths so a caller (the next run_in_env step's `inputs`)
+        can use them directly without manual joins.
         Files in subdirectories of `directory` (e.g. Flye's `00-assembly/`,
         `20-repeat/`) are preserved with their full path.
 
@@ -2082,9 +2082,9 @@ class EnvManager:
         (or symlinks that resolve outside the project tree — e.g. the Claude
         harness's subagent transcript dir under ~/.claude/projects/). Those
         files aren't this step's outputs even if they appeared during the
-        run; including them in detected_outputs pollutes the install_step
-        record and causes I8 to chase orphans at seal time. Filter to paths
-        that resolve UNDER `scope_root`. The filter only applies when both
+        run; including them in detected_outputs would record another process's
+        files as this step's outputs. Filter to paths that resolve UNDER
+        `scope_root`. The filter only applies when both
         `scope_root` is supplied AND the watched dir is NOT itself inside it
         (i.e. a system-shared watch like /tmp); a watch inside needs no filter
         because every produced file is already in scope by construction.
@@ -2128,39 +2128,6 @@ class EnvManager:
                 result.append(str(resolved))
         return result
 
-    @staticmethod
-    def hash_outputs(paths: list[str], max_bytes: int = 100 * 1024 * 1024 * 1024) -> dict[str, str]:
-        """Hash detected_outputs at run time so seal-time lineage can verify the
-        same path holds the same bytes from production through consumption (L11).
-
-        For each absolute path: returns {path: sha256_hex}. Missing files and
-        non-files are silently skipped (back-compat with steps that produce
-        directory outputs or generate temporary files cleaned up before this
-        call); the seal-time check treats absence as 'no recorded hash, skip
-        the lineage clause' rather than a violation.
-
-        `max_bytes` is a safety cap per file (default 100 GiB; effectively
-        infinite for real bioinformatics outputs, but bounds runaway hashing
-        on a stray petabyte tmp file). A file above the cap returns sha = '' —
-        the seal-time check treats that the same as 'missing'.
-        """
-        from agent.models.core_data import sha256_file
-        out: dict[str, str] = {}
-        for p in paths or []:
-            try:
-                f = Path(p)
-                if not f.is_file():
-                    continue
-                if f.stat().st_size > max_bytes:
-                    continue
-                out[p] = sha256_file(f)
-            except Exception:
-                # Any error (permission, symlink loop, …) → skip silently. The
-                # contract is "if hash recorded, lineage is checked"; we do not
-                # gate honesty on the hashing succeeding for every file.
-                continue
-        return out
-
     # -----------------------------------------------------------------------
     # Internal
     # -----------------------------------------------------------------------
@@ -2198,9 +2165,9 @@ class EnvManager:
         rather than just the wrapper's. Polls every 0.3s.
 
         Honesty contract: this is the SOLE path by which pipeline_step
-        resource_usage gets populated. Invariant I7 refuses to finalize if a
-        rc=0 step has no resource_usage, so an agent cannot synthesize one
-        without going through this monitor.
+        resource_usage gets populated. PipelineStep refuses an rc=0 step with
+        no resource_usage, so an agent cannot synthesize one without going
+        through this monitor.
 
         The child gets no stdin. This server's fd 0 is the MCP transport, and a
         tool that reads stdin when given no file (`cat`, `sort`, most `tool sub`

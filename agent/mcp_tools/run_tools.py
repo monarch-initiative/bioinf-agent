@@ -21,7 +21,7 @@ def _inputs_refusal(inputs: list, code: str):
     The step record is constructed through PipelineStep after the run; inputs
     are the one channel the CALLER controls, so a relative path or an
     undeclared key would otherwise execute the whole command and then crash
-    record construction — the run's outputs, rc and validations all discarded.
+    record construction — the run's outputs and rc all discarded.
     Same rules as the model (StepInput + core_data.violates_absolute_rule),
     asked early. Returns a refusal dict, or None when the inputs are clean."""
     from pydantic import ValidationError
@@ -111,9 +111,8 @@ def run_in_env(
             - a structured dict:   {path: "/abs/path/to/run.R",
                                     references: ["/abs/path/data1.tsv", ...]}
               Use the dict form when an input is a script / config / wrapper that
-              opens other files at runtime — the references become an indented
-              sublist under that input in the HTML report and are kept in the
-              spec so the lineage is programmatic (not memory-bound).
+              opens other files at runtime — the references are recorded with
+              that input in the step.
     watch_dir: directory to snapshot before/after execution. New and modified files
                are returned as detected_outputs. Defaults to working_dir, and a
                watch_dir named without a working_dir is the working directory too;
@@ -140,6 +139,16 @@ def run_in_env(
         inputs=inputs,
         watch_dir=watch_dir or working_dir or step_dir,
     )
+    if result.get("code") == "env_manager.run_env_missing":
+        # Refused before anything is recorded: a command that never ran is not a step.
+        # A name that is a frozen image and no host env is run_command's.
+        frozen = [k for k, rec in _ms._env_cache.all().items()
+                  if isinstance(rec, dict) and rec.get("name") == env_name]
+        if frozen:
+            result["frozen_as"] = frozen
+            result["remedy"] = (f"{env_name!r} is a frozen image with no host env: run the command inside "
+                                f"it with run_command(env={env_name!r}, command=…)")
+        return result
     result["watch_dir"] = watch_dir or working_dir or step_dir
     if pipeline_id:
         step_data = PipelineStep.produce(

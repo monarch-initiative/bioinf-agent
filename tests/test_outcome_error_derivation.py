@@ -29,10 +29,10 @@ def test_prose_fields_are_used_in_order():
 
 
 def test_a_violations_list_is_summarised_from_its_first_entry():
-    r = refused("seal.workflow_invariants", violations=[
-        {"invariant": "I8.composition_coherence", "message": "step 2 input /x has no producing source"},
-        {"invariant": "I5.reference_database_missing", "message": "gone"}])
-    assert r["error"] == "2 violations; first: I8.composition_coherence: step 2 input /x has no producing source"
+    r = refused("x.contract", violations=[
+        {"invariant": "A.first_rule", "message": "step 2 input /x has no producing source"},
+        {"invariant": "B.second_rule", "message": "gone"}])
+    assert r["error"] == "2 violations; first: A.first_rule: step 2 input /x has no producing source"
     assert refused("x", violations=[{"clause": "C1", "detail": "d"}])["error"] == "1 violation; first: C1: d"
     assert refused("x", violations=["plain text"])["error"] == "1 violation; first: plain text"
 

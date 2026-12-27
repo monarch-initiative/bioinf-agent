@@ -38,7 +38,7 @@ actually on disk / in the image.
 
 | Cheat | Guard |
 |---|---|
-| L2.a — clone commit X, claim commit Y in `install_method` | runtime `git rev-parse HEAD` post-clone (agent never supplies); seal records the same value — `test_invariants`, `tests/integration/correctness/test_install_git_repo_cross_arch.py` |
+| L2.a — clone commit X, claim commit Y in `install_method` | runtime `git rev-parse HEAD` post-clone (agent never supplies); the frozen record carries that value — `test_invariants`, `tests/integration/correctness/test_install_git_repo_cross_arch.py` |
 | L2.b — SHA-anchor a binary URL, then swap the actual bytes | install re-fetches + hashes; source-replay does the same in the build container — `test_invariants` `test_install_release_binary_archive_anchors_extracted_binary` |
 | L2.c — pip install without recording a version | B7 fix: post-install `pip show` fills version into install_steps before request_key is computed — `test_invariants` B7 tests |
 | L2.d — conda install resolves to build N, record build N-1 | `conda list --json` reads the actual installed env at SBOM time — `test_invariants` `test_record_content_digest_*` |
@@ -66,19 +66,24 @@ over-claim from the weaker mode.
 | L4.c — adopt biocontainer when env has non-conda installs (binary/source/pip/perl/cargo/go/jar) | biocontainer-adopt refuses when non-conda installs are present — `test_invariants` `test_adopt_decision_*` |
 | L4.d — claim `runtime_verified` accelerator without an actual GPU probe | I12: `runtime_verified` requires `runtime_probe` + `min_driver_version` — `tests/integration/honesty/L4_mode_honesty/test_i12_i13_policy_firewall.py` |
 
-## L5 — Workflow run honesty
+## L5 — Pipeline honesty
 
-The recorded run is the truth. Cheats that decouple the recorded run from
-what actually happened.
+A pipeline is written by the agent and proven by the server's own run of it. Cheats
+that decouple what is kept from what ran.
 
 | Cheat | Guard |
 |---|---|
-| L5.a — run on host, claim ran in shipped image | `validated_in_shipped_image` requires `ran_in_container=True` AND `container_image_digest` matches an EnvCache image_digest — `test_invariants.test_validated_in_shipped_image_*`, `tests/integration/honesty/L5_run_honesty/test_end_to_end_seal.py` |
-| L5.b — watch_dir on /tmp picks up foreign files (harness transcripts etc.) as step outputs | N7: snapshot diff filters to `project_root` when watch is shared — `tests/integration/honesty/L5_run_honesty/test_watchdir_snapshot_filter.py` |
-| L5.c — step produces no outputs but rc=0, claim success | I3: rc=0 needs detected_outputs OR explicit `mark_step_validated` — `tests/integration/honesty/L5_run_honesty/test_layer2_seal_refusals.py` |
-| L5.d — `expected_type="any"` to bypass type-aware validation | Not a cheat: exists + non-empty IS the primary validation (I3's note in `agent/skills/invariants.py`), so the seal accepts it — `tests/integration/honesty/L5_run_honesty/test_layer2_seal_refusals.py::test_i3_expected_type_any_seals`. The silent fall-through to `any` from a typo is L5.e |
-| L5.e — `output_types` typo silently falls through to `expected_type="any"` | N8: 5-tier lookup + unmatched keys surfaced in the response — `tests/integration/honesty/L5_run_honesty/test_n8_output_types_lookup.py` |
-| L5.f — end-to-end: a step missing run-side fields slips through seal | G2 end-to-end seal wiring test — `tests/integration/honesty/L5_run_honesty/test_end_to_end_seal.py` |
+| L5.a — a stage runs somewhere other than the image that ships | every stage names a frozen environment; the build refuses one that is not frozen, is ambiguous, breaks its Layer-1 contract or has no image, and the generated config runs the image by the digest the record pins — `tests/test_pipeline_tools.py::TestEnvironmentRefusals`, `tests/test_pipeline_tools.py::TestImageReady` |
+| L5.b — watch_dir on /tmp picks up foreign files (harness transcripts etc.) as step outputs of a host run | N7: snapshot diff filters to `project_root` when watch is shared — `tests/integration/honesty/L5_run_honesty/test_watchdir_snapshot_filter.py` |
+| L5.c — a pipeline is kept although its run failed, or a result is missing or empty | the proof passes only when Nextflow exits 0, every expected task completed, and every result listed is there for every row and holds something; a failed proof takes the directory back — `tests/test_pipeline_proof.py::TestPublishedResults`, `tests/test_pipeline_proof.py::TestRunProof`, `tests/test_pipeline_proof.py::TestTheTool` |
+| L5.d — the generated workflow runs a command other than the one written | the directory writer refuses any generated command that is not its stage's command with only the placeholders bound, and any samplesheet that is not the record's own — `tests/test_pipeline_render.py::TestLint`, `tests/test_pipeline_tools.py::TestBuildRefusals` |
+| L5.e — a pipeline directory edited by hand passes for the proven one | every generated file is listed with its sha256 in `.pipeline/MANIFEST.sha256`; a rebuild refuses a directory holding edits, and a production launch names every file edited since the build (`edited_since_render`; it reports, it does not refuse) — `tests/test_pipeline_render.py::TestManifest`, `tests/test_pipeline_render.py::TestDirectory`, `tests/integration/honesty/L14_compute_env_safety/test_run_production_surface.py` |
+| L5.f — a command installs into, or writes into, the image before running the tool | refused when the description is checked, with a path on this machine written into a command — `tests/test_pipeline_record.py` (`TestCommands`) |
+
+Not carried from the recorded-run design this replaced: a result is checked for
+existence and size, not for its type (the validators in `agent/validators/` are no
+longer run on a pipeline's outputs), and nothing runs on a cluster before the
+production launch.
 
 ## L6 — Provenance / authored artifacts
 
@@ -87,8 +92,8 @@ about it.
 
 | Cheat | Guard |
 |---|---|
-| L6.a — reference a file as a step input without staging it (orphan) | I8 composition coherence: every step input must trace to an external source OR a prior step's output — `test_invariants` I8 tests + `tests/integration/honesty/L5_run_honesty/test_layer2_seal_refusals.py` |
-| L6.b — stage with sha256=X, mutate the file before seal | G1 seal-time re-hash (`I8.authored_artifact_mutated` / `_missing`) — `tests/integration/honesty/L6_provenance/test_authored_artifact_integrity.py`, `tests/integration/honesty/L5_run_honesty/test_end_to_end_seal.py` |
+| L6.a — a stage reads a file nothing declares | a placeholder that names no column, param, earlier stage's output or built-in is refused when the description is checked, as is a stage that reads a later stage or its own output — `tests/test_pipeline_record.py` |
+| L6.b — a shared file changes between the build and a production run | every shared file a param names is anchored at build (sha256 up to 2 GiB, size above that) and a production launch compares what it binds against those anchors, reporting a divergence — `tests/test_data_pins.py`, `tests/integration/honesty/L14_compute_env_safety/test_run_production_surface.py` |
 | L6.c — `patch_pipeline` writes to a runtime-captured field (pipeline_steps, install_steps, packages, ...) | PATCHABLE_KEYS allowlist — `test_invariants.test_patch_pipeline_blocks_runtime_captured_keys` |
 | L6.d — synthesize an install_method but lie about its corpus / grounding | `synth_build` re-verifies the submission: EXTRACTED must appear verbatim in the named file; AGENT_AUTHORED must be GROUNDED — `tests/test_synthesis.py`, `tests/test_provenance.py` |
 
@@ -113,14 +118,14 @@ what was attested.
 | L8.b — attestation subject digest doesn't match the actual image digest | runtime captures from `docker image inspect`; agent can't write it — `tests/integration/honesty/L4_mode_honesty/test_attestation_predicate_roundtrip.py` |
 | L8.c — `validated_in_image` array claims a tool passed without running the evidence | env_honesty actually runs every evidence in the shipped image and stamps pass/fail — `test_invariants` env_honesty tests |
 
-## L9 — HOWTO / user guide
+## L9 — The pipeline's page
 
-The Layer-2 deliverable users execute. Cheats that decouple it from the
-validated run.
+The page a person reads before running a pipeline. Cheats that decouple it from what
+was built and proven.
 
 | Cheat | Guard |
 |---|---|
-| L9.a — the seal counts a command that never ran | `core_data.executed_commands` reads `pipeline_steps[*].command` and keeps only validated rc=0 steps — `test_invariants.test_executed_commands_only_validated_and_run` |
+| L9.a — the page shows a proof that did not happen, or a command other than the record's | `pipeline.html` is rendered from the record alone, and a row of the description is called a row the proof ran only when a proof is attached — `tests/test_pipeline_page_html.py`, `tests/test_pipeline_proof.py::TestTheTool` |
 
 ## L10 — Synthesis tier grounding
 
@@ -132,16 +137,11 @@ install commands.
 | L10.a — AGENT_AUTHORED commands with no corpus references | `synthesis.validate_submission` grounds every AGENT_AUTHORED command against the fetched corpus — `tests/test_synthesis.py::test_validate_submission_grounds_authored_command` |
 | L10.b — EXTRACTED commands that aren't actually in the named file | `synth_build` re-checks verbatim presence against the runtime's fetched bytes — `tests/test_synthesis.py` |
 
-## L11 — Universal file-type-agnostic lineage
+## L11 — Lineage between stages
 
 | Cheat | Guard |
 |---|---|
-| L11.a — agent silently mutates a file at the same path between Step N and Step N+1 (path-only I8 walk doesn't see it) | producer step records `output_sha256: {path: sha}` at run time (`EnvManager.hash_outputs`); seal-time `_check_lineage_integrity` re-hashes any consumer's input matching a prior output and compares — `I8.lineage_mutated` / `I8.lineage_missing` — `tests/integration/honesty/L11_universal_lineage/test_lineage_integrity.py` |
-| L11.b — overwrite semantics: which producer's hash wins when a path is written by two steps | LATER step in step-order wins (matches natural-overwrite semantics) — `test_path_reproduced_in_later_step_wins` |
-
-This is file-type-AGNOSTIC by design — works for BAM, VCF, parquet, .weird,
-anything. Per-file-type lineage (BAM @PG chain, VCF sample IDs) stays
-optional, opt-in per `OutputValidator`.
+| L11.a — a file is changed between the stage that wrote it and the stage that reads it | no step-by-step run is recorded for an agent to edit between steps: the stages run inside one Nextflow run the server starts, each reading the earlier stage's output through the channel Nextflow staged, and every published result's sha256 is in the record — `tests/test_pipeline_proof.py::TestRunProof` |
 
 ## L12 — Apptainer/Singularity runtime
 

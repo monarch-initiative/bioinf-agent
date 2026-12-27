@@ -25,37 +25,6 @@ from agent.skills.outcomes import proven, refused, broke
 from agent.skills import workspace
 
 
-def infer_validator_type(filename: str) -> str:
-    """Filename → validator type: the ONE reading, shared by every step runner.
-
-    Last-extension based, because dotted infixes are the normal bioinformatics
-    naming convention (`x.sorted.bam`, `x.filtered.vcf`, `x.markdup.bam`) — an
-    all-suffixes reading sends a sorted BAM to the text probe and fails a valid
-    file. Import this; a hand-copied mapping in a runner drifts.
-
-    Unknown extensions return "any" — the validator's existence/non-empty check
-    — never a guessed concrete type: a fabricated expectation manufactures a
-    failure nobody declared. "any" is a legitimate validation, recorded as such
-    (`validation_method: exists_nonzero`); declaring a known type via
-    output_types upgrades it to a type-aware check, but nothing refuses on
-    depth.
-    """
-    ext = "".join(Path(filename).suffixes).lstrip(".").lower()
-    # Strip .gz: validators handle compressed forms natively.
-    if ext.endswith(".gz"):
-        ext = ext[: -len(".gz")]
-    last = ext.split(".")[-1] if ext else ""
-    aliases = {"fq": "fastq", "fa": "fasta", "fna": "fasta", "faa": "fasta",
-               "ndjson": "jsonl"}
-    if last in aliases:
-        return aliases[last]
-    for known in ("bam", "sam", "bai", "vcf", "bcf", "fasta", "fastq",
-                  "bed", "bigwig", "gtf", "gff", "gfa", "tsv", "csv", "txt",
-                  "html", "json", "jsonl"):
-        if last == known:
-            return known
-    return "any"
-
 # `samtools quickcheck` exits with a BITMASK of complaints. This is the only
 # bit that is not a defect — see `OutputValidator._check_sam`.
 _QC_NO_TARGETS = 8

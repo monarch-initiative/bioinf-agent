@@ -11,8 +11,8 @@ import json
 import re
 import urllib.request
 
-# IMPORT-BINDING NOTE: singletons that tests monkeypatch (the L5 conftest
-# swaps `_pipeline_state` to a tmp-rooted instance per test) MUST be reached
+# IMPORT-BINDING NOTE: singletons that tests monkeypatch (a test swaps
+# `_pipeline_state` to a tmp-rooted instance) MUST be reached
 # through the mcp_server MODULE attribute, not captured as a bare name at
 # import time — otherwise `monkeypatch.setattr(mcp_server, "_pipeline_state",
 # ...)` only updates the module attr, not the bare ref this module would

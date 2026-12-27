@@ -354,15 +354,6 @@ def test_remote_sif_probe_body_is_one_quoted_argument(monkeypatch, tmp_path):
     assert "EXISTS" in subprocess.run(["bash", "-c", local], capture_output=True, text=True).stdout
 
 
-def test_inspect_cmd_body_is_one_quoted_argument():
-    sif = "/w/CLAUDE_CONTAINERS/it's a.sif"
-    body = _remote_argv(stage_apptainer._build_inspect_cmd(sif))[2]
-    q = shlex.quote(sif)
-    assert body.startswith("echo; module load apptainer >/dev/null 2>&1 || true; ")
-    assert f"if ! seen {q}; then echo SIF_MISSING; exit 3; fi; sha256sum {q} 2>/dev/null; echo ---INSPECT---; " in body
-    assert body.endswith(f"apptainer inspect --json {q} 2>/dev/null || echo INSPECT_FAILED")
-
-
 def test_sbatch_via_ssh_body_is_one_quoted_argument(monkeypatch):
     seen = []
 

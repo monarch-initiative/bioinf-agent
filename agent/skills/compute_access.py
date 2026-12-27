@@ -103,10 +103,6 @@ OPERATION_REQUIRES: dict[str, str] = {
     # primitives. The operation name IS the required token.
     "upload":   "upload",
     "download": "download",
-    # run_step_on_cluster runs the validation/seal job inside the agent's
-    # scratch sandbox. Goes through the env-level agent_scratch_target
-    # (via check_env_target_capability), NOT project.directories[].
-    "run_step_on_cluster":        "exec",
     # run_production_pipeline lands a PRODUCTION run in a directory the
     # project grants (or an env zone): the dir must declare `exec` so the
     # run — a background nextflow locally, an sbatched manager on the
@@ -237,9 +233,9 @@ def _validate(data: dict, path: Path) -> None:
 #                              falls back to scp_head_node, and GB-scale .sif
 #                              pushes go over the HEAD NODE — the exact thing the
 #                              wire-protocol choice exists to avoid.
-#   `agent_scratch_targets:` → no scratch target, so run_step_on_cluster refuses
-#                              much later with "env has no scratch target" and
-#                              nothing points at the typo that caused it.
+#   `agent_scratch_targets:` → no scratch target, so a transfer into the agent's
+#                              scratch is refused much later as a path in no zone,
+#                              and nothing points at the typo that caused it.
 # A silently-ignored key is a config that doesn't do what it says. Fail closed at
 # LOAD, naming the key — the cost of a typo should be an error message, not a
 # head-node transfer. Keep in step with the keys the code actually reads.
@@ -248,7 +244,7 @@ _ENV_ALLOWED_KEYS: frozenset[str] = frozenset({
     "job_manager", "slurm", "data_transfer",
     "agent_scratch_target", "agent_common_data_target", "container_upload_target",
     # Where rendered pipelines are copied to run on this env, and where their run
-    # records land. The record of an env (ENV/RUN reports, sealed specs) has no
+    # records land. The record of an env (ENV report, recipes, attestation) has no
     # zone of its own: it sits beside the image under container_upload_target/<env>/.
     "agent_pipelines_target",
     # Container-runtime module names for the CLUSTER production path
@@ -941,8 +937,8 @@ def check_permission(project: dict, compute_env_name: str, path: str,
 
     NOTE: scratch + common_data zones are env-level (declared on the
     compute_env, not on the project). They do NOT route through this
-    function — use `check_env_target_capability` instead. Cluster
-    validation (the agent's own sandbox) goes through scratch auth;
+    function — use `check_env_target_capability` instead. The agent's
+    own sandbox goes through scratch auth;
     `check_permission` is exclusively for project-declared
     `directories[]` paths."""
     if operation not in OPERATION_REQUIRES:

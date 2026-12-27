@@ -31,7 +31,6 @@ pytest.raises on ConfigError, plus a small happy-path stanza per block.
 """
 from __future__ import annotations
 
-import textwrap
 from pathlib import Path
 
 import pytest
@@ -85,9 +84,9 @@ class TestEnvClosedKeys:
                              go over the HEAD NODE — the precise thing choosing
                              globus exists to prevent. Silent, and wrong in the
                              one direction the user has a standing rule about.
-      agent_scratch_targets: no scratch target, so run_step_on_cluster refuses
-                             much later with "env has no scratch target" and
-                             nothing connects that to the typo.
+      agent_scratch_targets: no scratch target, so a transfer into the agent's
+                             scratch sandbox is refused much later as a path no
+                             zone covers, and nothing connects that to the typo.
 
     A key we never read is a setting that silently does nothing. The cost of a
     typo should be an error naming the key, not a head-node transfer."""

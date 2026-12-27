@@ -1,10 +1,7 @@
 #!/usr/bin/env python
 """Re-render every frozen env's `{name}.ENV.html` and `{name}.recipe.md` from its record.
 
-WHY THIS EXISTS — the Layer-1 half of the argument `rerender_run_dashboards.py` makes for
-Layer 2, and it went unbuilt for longer.
-
-The Layer-1 deliverables are WRITE-ONCE: `freeze()` and `freeze_from_image()` render the
+WHY THIS EXISTS. The Layer-1 deliverables are WRITE-ONCE: `freeze()` and `freeze_from_image()` render the
 ENV report, the attestation and both recipe forms, and nothing ever touches them again.
 That is right for the RECORDS — the EnvCache entry, `{name}.recipe.yaml` and
 `{name}.attestation.json` are digest-pinned provenance and must never be rewritten. But

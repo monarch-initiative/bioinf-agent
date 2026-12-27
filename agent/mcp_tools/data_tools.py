@@ -82,7 +82,7 @@ def download_reference_database(
             name=name, url=url, compute_env=compute_env,
             remote_dir=remote_dir, slurm=(slurm or None),
             version=version, description=description,
-            extract=extract, pipeline_id="")
+            extract=extract)
 
     # A local download lands in the local common-data zone unless the caller says
     # where — the same place a cluster download lands on its env. An archive that is
@@ -219,8 +219,7 @@ def acquire_reference_via_recipe(
         freeze_request_key=freeze_request_key, command=command,
         versions=list(versions or []), remote_dir=remote_dir,
         slurm=(slurm or None), mask_tools=tuple(mask_tools or ()),
-        bundle_version=bundle_version, description=description,
-        pipeline_id="")
+        bundle_version=bundle_version, description=description)
 
 
 @mcp.tool()

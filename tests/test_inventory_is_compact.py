@@ -1,7 +1,7 @@
 """`list_installed_pipelines` must be cheap to call, and must not get cheap by lying.
 
 The protocol tells an agent to call this FIRST, before solving a tool again. It was
-~811 tokens per env+workflow pair — 5,622 for a 7-env tree, and a LINEAR 40,000 at 50
+~811 tokens per env and its records — 5,622 for a 7-env tree, and a LINEAR 40,000 at 50
 envs, to answer "do I already have this?". In one real session it was called 9 times:
 31,142 tokens of the same inventory. The cliff arrives exactly as the tool becomes
 useful, which is the worst possible time.
@@ -9,7 +9,7 @@ useful, which is the worst possible time.
 Compaction is easy to do dishonestly, and this file is mostly about that half. Dropping
 a field that is absent or at its default is compression. Dropping a field that carries a
 WARNING — a contract violation, a version that diverges from what was requested, the
-reason a how-to was never proven — is a smaller payload that means something different,
+reason a pipeline's own run did not pass — is a smaller payload that means something different,
 and it is the exact substitution ("never present a request as an observation") the
 report-honesty work exists to prevent.
 
@@ -70,11 +70,6 @@ def _cfg(tmp_path):
     tmp_path via the root conftest — so there is no path to pass. The argument
     stays for the config the function still takes."""
     return {}
-
-
-def _reports():
-    from agent.skills import workspace
-    return workspace.env_dir("w_env")
 
 
 def _rec(**over):
@@ -142,34 +137,55 @@ def test_a_diverging_tool_version_is_never_compacted_away(tmp_path):
     assert entry["requested"] == "1.21" and entry["installed"] == "1.19"
 
 
-def test_an_unverified_how_to_keeps_its_reason(tmp_path):
-    """`not_attempted` alone cannot distinguish "nobody authored a usage block" from
-    "it spans two images and structurally cannot be self-tested" — two very different
-    facts about the same artifact."""
-    (_reports() / "w.workflow.yaml").write_text(
-        "workflow_name: w\n"
-        "env_request_key: k\n"
-        "pipeline_steps: []\n"
-        "usage_verification:\n"
-        "  status: not_attempted\n"
-        "  reason: the workflow spans two images\n")
-    row = resources.list_pipelines(_cfg(tmp_path), env_cache=_Cache({}))["workflows"][0]
-    assert row["usage_verification_status"] == "not_attempted"
-    assert "two images" in row["usage_verification_reason"]
+def _pipeline(name: str = "p", verdict: str | None = "passed", reason: str = "every task completed") -> None:
+    """A built pipeline's record in the pipelines zone, as `build_pipeline` writes it, with
+    the proof `verdict` (none at all when None)."""
+    from pipeline_fixtures import rnaseq_record
+
+    from agent.skills import workspace
+    from agent.skills.pipeline_record import PipelineProof, record_yaml
+    rec = rnaseq_record(["SRR1039508"], name=name)
+    if verdict is not None:
+        rec.proof = PipelineProof(verdict=verdict, reason=reason, stamp="s", run_dir="/scratch/p/s", run_record="runs/s",
+                                  launch="nextflow run main.nf -profile local", samples=["SRR1039508"],
+                                  tasks_expected=3, tasks=[], results=[], nextflow_exit=0, duration_s=1.0)
+    d = workspace.pipelines_dir() / name / ".pipeline"
+    d.mkdir(parents=True)
+    (d / "pipeline.yaml").write_text(record_yaml(rec))
 
 
-def test_a_verified_how_to_does_not_carry_a_redundant_reason(tmp_path):
+def test_a_proof_that_did_not_pass_keeps_its_reason(tmp_path):
+    """`failed` alone cannot say whether a task broke or a published result was empty —
+    two very different facts about the same directory."""
+    _pipeline(verdict="failed", reason="every task completed with exit 0, but 1 published result(s) are missing")
+    row = resources.list_pipelines(_cfg(tmp_path), env_cache=_Cache({}))["pipelines"][0]
+    assert row["proof"] == "failed"
+    assert row["proof_reason"] == "every task completed with exit 0, but 1 published result(s) are missing"
+
+
+def test_a_passed_proof_does_not_carry_a_redundant_reason(tmp_path):
     """The other direction — compaction has to actually compact in the common case."""
-    (_reports() / "w.workflow.yaml").write_text(
-        "workflow_name: w\n"
-        "env_request_key: k\n"
-        "pipeline_steps: []\n"
-        "usage_verification:\n"
-        "  status: verified\n"
-        "  reason: I4 executed every trial\n")
-    row = resources.list_pipelines(_cfg(tmp_path), env_cache=_Cache({}))["workflows"][0]
-    assert row["usage_verification_status"] == "verified"
-    assert "usage_verification_reason" not in row
+    _pipeline()
+    row = resources.list_pipelines(_cfg(tmp_path), env_cache=_Cache({}))["pipelines"][0]
+    assert row["proof"] == "passed"
+    assert "proof_reason" not in row
+
+
+def test_a_pipeline_never_proven_says_so(tmp_path):
+    _pipeline(verdict=None)
+    row = resources.list_pipelines(_cfg(tmp_path), env_cache=_Cache({}))["pipelines"][0]
+    assert row["proof"] == "not_run" and "proof_reason" not in row
+
+
+def test_a_record_that_cannot_be_read_is_listed_with_the_reason(tmp_path):
+    from agent.skills import workspace
+    d = workspace.pipelines_dir() / "broken" / ".pipeline"
+    d.mkdir(parents=True)
+    (d / "pipeline.yaml").write_text("name: broken\n")
+    out = resources.list_pipelines(_cfg(tmp_path), env_cache=_Cache({}))
+    (row,) = out["pipelines"]
+    assert row["dir"] == str(workspace.pipelines_dir() / "broken") and row["error"].startswith("record not readable: ")
+    assert out["counts"]["pipelines"] == 1
 
 
 def test_a_green_that_proved_less_says_so_in_compact_form(tmp_path):
@@ -222,21 +238,14 @@ def test_a_gated_env_says_so_in_compact_form(tmp_path):
 
 
 @pytest.mark.parametrize("detail", [False, True])
-def test_steps_validated_is_correct_in_both_forms(detail, tmp_path):
-    """The regression that reported `steps_validated: 0` for every workflow ever sealed
-    lived in exactly this row. Adding a second rendering of the row is a fresh chance to
-    reintroduce it, so both forms are checked against the NORMAL validation shape (per-
-    file records) rather than the agent override that almost no real step has."""
-    (_reports() / "w.workflow.yaml").write_text(
-        "workflow_name: w\n"
-        "env_request_key: k\n"
-        "pipeline_steps:\n"
-        "  - step: 1\n"
-        "    validation:\n"
-        "      /out/a.bam: {passed: true}\n"
-        "  - step: 2\n"
-        "    validation_status: passed\n"
-        "  - step: 3\n")
-    row = resources.list_pipelines(_cfg(tmp_path), env_cache=_Cache({}),
-                                   detail=detail)["workflows"][0]
-    assert (row["steps_validated"], row["steps_total"]) == (2, 3)
+def test_the_stages_and_the_verdict_are_correct_in_both_forms(detail, tmp_path):
+    """Both renderings of the row name every stage with the environment it runs in and
+    the verdict of the pipeline's own run."""
+    _pipeline()
+    row = resources.list_pipelines(_cfg(tmp_path), env_cache=_Cache({}), detail=detail)["pipelines"][0]
+    assert row["name"] == "p" and row["proof"] == "passed"
+    assert row["stages"] == [{"stage": s, "env": "rnaseq_cli", "per": "per_sample"}
+                             for s in ("HISAT2", "SAMTOOLS", "HTSEQ_COUNT")]
+    assert ("proof_samples" in row) is detail
+    if detail:
+        assert row["proof_samples"] == ["SRR1039508"] and row["record"].endswith("p/.pipeline/pipeline.yaml")

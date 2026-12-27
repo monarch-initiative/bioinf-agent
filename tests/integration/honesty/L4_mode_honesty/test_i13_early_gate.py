@@ -19,7 +19,6 @@ gate fired' from 'something else failed'.
 """
 from __future__ import annotations
 
-import os
 
 import pytest
 

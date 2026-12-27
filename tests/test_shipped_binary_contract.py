@@ -26,8 +26,8 @@ So the tests here are deliberately the two nobody wrote:
   1. CROSS-PRODUCER CONFORMANCE — parametrized over EVERY producer, asserting they emit
      the SAME declared shape. No single-producer test can catch divergence; that is the
      whole bug class. Add a producer -> add it to `_PRODUCERS` or this file is a lie.
-  2. THE SEAM — `EnvCache.register` validates. Layer 2 has had `spec_writer.model_validate`
-     all along; Layer 1 was a pure passthrough.
+  2. THE SEAM — `EnvCache.register` validates, so a record that does not parse never
+     reaches disk.
 
 Each test names what to break to watch it go red. A test that cannot fail is decoration.
 """
@@ -144,8 +144,7 @@ def test_tool_and_install_command_are_not_the_same_field(tmp_path, monkeypatch):
 
 def test_register_refuses_a_record_whose_shipped_binaries_drift(tmp_path):
     """THE CHOKEPOINT. All three freeze paths converge on `register`, so a declaration
-    here binds every producer at once — the Layer-1 analog of `spec_writer.py:54`,
-    which Layer 2 has had all along while Layer 1 had a pure passthrough.
+    here binds every producer at once.
 
     REINTRODUCE: delete the `_validate_shape` call in `EnvCache.register` -> red."""
     from env_records import env_record
@@ -174,7 +173,7 @@ def test_register_accepts_the_declared_shape(tmp_path):
 def test_check_build_refuses_to_SERVE_a_stale_dialect_record():
     """Tier 5's lesson, applied to shape: a gate only at the producer grandfathers in
     every record frozen before it existed. The serving paths (freeze / run / stage /
-    seal all route through `check_build`) must refuse a record they cannot read, and
+    build all route through `check_build`) must refuse a record they cannot read, and
     NAME the clause — so it is re-earned by a re-freeze, not backfilled."""
     from env_records import env_record
     from agent.skills import env_honesty

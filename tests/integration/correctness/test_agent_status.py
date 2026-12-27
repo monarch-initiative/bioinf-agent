@@ -4,8 +4,8 @@ six subsystems the agent maintains state in.
 
 These tests cover:
   - the record shape contract (all expected top-level keys present)
-  - each subsystem query in isolation (drafts / frozen envs / sealed
-    workflows / core test data / compute env bridge / background jobs / repo)
+  - each subsystem query in isolation (drafts / frozen envs / built
+    pipelines / core test data / compute env bridge / background jobs / repo)
   - fault tolerance — a broken sub-state degrades to an error dict on that
     slice without crashing the whole call
 """
@@ -24,8 +24,8 @@ from agent.skills.agent_status import (
     _drafts_summary,
     _envs_on_disk_summary,
     _frozen_envs_summary,
+    _pipelines_summary,
     _repo_summary,
-    _sealed_workflows_summary,
     agent_status,
 )
 
@@ -37,14 +37,14 @@ from agent.skills.agent_status import (
 class _FakePipelineState:
     """Minimal stand-in for PipelineState.
 
-    Exposes `all_drafts()`, the public accessor — NOT the `_drafts` map. agent_status
-    used to read the map directly and so reported whatever the server saw at startup;
-    a fake that keeps offering the private attribute would let that regress unnoticed."""
+    Exposes `all_drafts()`, the public accessor, and no `_drafts` attribute a reader
+    could reach past it: the map is the state the server saw at startup, the accessor
+    is the state now."""
     def __init__(self, drafts: dict | None = None):
-        self._drafts = drafts or {}
+        self._current = drafts or {}
 
     def all_drafts(self) -> dict:
-        return self._drafts
+        return self._current
 
 
 class _FakeEnvCache:
@@ -84,7 +84,7 @@ def test_agent_status_top_level_shape(tmp_path):
         include_repo=False,
     )
     assert set(rec.keys()) == {
-        "workspace", "drafts", "envs_on_disk", "frozen_envs", "sealed_workflows",
+        "workspace", "drafts", "envs_on_disk", "frozen_envs", "pipelines",
         "core_test_data", "compute_env_bridge", "background_jobs",
     }
     # `workspace` is first for a reason: this is the first call of a resumed
@@ -118,8 +118,8 @@ def test_agent_status_include_repo_adds_repo_key(tmp_path):
 def test_drafts_summary_extracts_useful_fields(tmp_path):
     """Per-draft entry has the fields a user wants for orientation:
     pipeline_id, what tool, counts of install_steps / pipeline_steps / etc.,
-    and the re-earned lifecycle `state` (Phase-3 Piece B). This draft has a
-    conda env + install steps and no frozen/sealed pointer, so state=env_built."""
+    and the re-earned lifecycle `state`. This draft has a conda env + install
+    steps and no frozen pointer, so state=env_built."""
     ps = _FakePipelineState({
         "dorado_install": {
             "description": "Install dorado for nanopore basecalling",
@@ -134,7 +134,7 @@ def test_drafts_summary_extracts_useful_fields(tmp_path):
     assert len(rows) == 1
     r = rows[0]
     assert r["pipeline_id"] == "dorado_install"
-    assert r["state"] == "env_built"          # the dead env_status stamp is gone
+    assert r["state"] == "env_built"
     assert "env_status" not in r and "pipeline_status" not in r
     assert r["conda_env"] == "bioinf_dorado"
     assert r["install_steps"] == 2
@@ -195,47 +195,70 @@ def test_frozen_envs_summary_attaches_deliverable_paths(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 4. Sealed workflows subsystem
+# 4. Built pipelines subsystem
 # ---------------------------------------------------------------------------
 
-@pytest.mark.integration
-def test_sealed_workflows_summary_walks_workflow_yamls(tmp_path):
-    """One row per workflow.yaml on disk, with the RUN.html dashboard sibling
-    when it exists, and `validated_in_shipped_image` surfaced from the spec."""
+def _built(name: str, verdict: str | None) -> Path:
+    """A pipeline directory as `build_pipeline` leaves it: the record under
+    `.pipeline/`, with a proof of `verdict` (none at all when None)."""
+    from pipeline_fixtures import rnaseq_record
+
     from agent.skills import workspace
-    er = workspace.env_dir("wgs_env")           # specs are filed under their env
-    # A complete workflow (spec + run dashboard)
-    (er / "wgs.workflow.yaml").write_text(yaml.safe_dump({
-        "workflow_name": "wgs",
-        "description": "WGS alignment + variant calling",
-        "validated_in_shipped_image": True,
-        "envs": [{"image_digest": "sha256:aaa"}],
-        "pipeline_steps": [{"step": 1}, {"step": 2}, {"step": 3}],
-    }))
-    (er / "wgs.RUN.html").write_text("<html>wgs run dashboard</html>")
-    # An incomplete one (spec only, no dashboard)
-    (er / "rnaseq.workflow.yaml").write_text(yaml.safe_dump({
-        "workflow_name": "rnaseq",
-        "validated_in_shipped_image": False,
-        "envs": [],
-        "pipeline_steps": [],
-    }))
+    from agent.skills.pipeline_record import PipelineProof, record_yaml
+    rec = rnaseq_record(["SRR1039508"], name=name)
+    if verdict is not None:
+        rec.proof = PipelineProof(verdict=verdict, reason="1 task failed", stamp="s", run_dir="/scratch/p/s",
+                                  run_record="runs/s", launch="nextflow run main.nf -profile local",
+                                  samples=["SRR1039508"], tasks_expected=3, tasks=[], results=[],
+                                  nextflow_exit=1, duration_s=1.0)
+    d = workspace.pipelines_dir() / name
+    (d / ".pipeline").mkdir(parents=True)
+    (d / ".pipeline" / "pipeline.yaml").write_text(record_yaml(rec))
+    return d
 
-    rows = _sealed_workflows_summary()
-    by_name = {r["name"]: r for r in rows}
-    assert "wgs" in by_name and "rnaseq" in by_name
 
-    wgs = by_name["wgs"]
-    assert wgs["run_report"] and wgs["run_report"].endswith("wgs.RUN.html")
-    assert wgs["validated_in_shipped_image"] is True
-    assert wgs["pinned_env_digests"] == ["sha256:aaa"]
-    assert wgs["pipeline_steps"] == 3
-    # the spec-only workflow reports no dashboard rather than inventing one
-    assert by_name["rnaseq"]["run_report"] is None
+@pytest.mark.integration
+def test_pipelines_summary_lists_each_built_pipeline_from_its_record(tmp_path):
+    """One row per pipeline directory that holds a record: its name, its directory,
+    each stage with the environment it runs in, and the verdict of the build's own run
+    (`not_run` when the record carries none). A directory with no record is not a
+    pipeline and is not listed; an unreadable record is listed with the reason."""
+    from agent.skills import workspace
+    from agent.skills.resources import built_pipelines
+    proven = _built("rnaseq", "failed")
+    unproven = _built("rnaseq_draft", None)
+    (workspace.pipelines_dir() / "loose").mkdir()
+    broken = workspace.pipelines_dir() / "torn" / ".pipeline"
+    broken.mkdir(parents=True)
+    (broken / "pipeline.yaml").write_text("name: [unclosed\n")
 
-    rs = by_name["rnaseq"]
-    assert rs["run_report"] is None
-    assert rs["validated_in_shipped_image"] is False
+    rows = _pipelines_summary()
+    assert rows == built_pipelines()
+    by_dir = {r["dir"]: r for r in rows}
+    assert set(by_dir) == {str(proven), str(unproven), str(broken.parent)}
+
+    assert by_dir[str(proven)]["name"] == "rnaseq"
+    assert by_dir[str(proven)]["proof"] == "failed"
+    assert by_dir[str(proven)]["proof_reason"] == "1 task failed"
+    assert by_dir[str(proven)]["stages"] == [
+        {"stage": "HISAT2", "env": "rnaseq_cli", "per": "per_sample"},
+        {"stage": "SAMTOOLS", "env": "rnaseq_cli", "per": "per_sample"},
+        {"stage": "HTSEQ_COUNT", "env": "rnaseq_cli", "per": "per_sample"},
+    ]
+    assert by_dir[str(unproven)]["proof"] == "not_run"
+    assert "proof_reason" not in by_dir[str(unproven)]
+    assert by_dir[str(broken.parent)]["error"].startswith("record not readable: ")
+
+
+@pytest.mark.integration
+def test_pipelines_summary_fault_tolerant(monkeypatch):
+    """A failing pipelines query degrades to one error row on that slice."""
+    from agent.skills import resources
+
+    def boom():
+        raise RuntimeError("simulated pipelines crash")
+    monkeypatch.setattr(resources, "built_pipelines", boom)
+    assert _pipelines_summary() == [{"error": "pipelines query failed: simulated pipelines crash"}]
 
 
 # ---------------------------------------------------------------------------

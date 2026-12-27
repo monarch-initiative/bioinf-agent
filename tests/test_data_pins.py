@@ -1,103 +1,51 @@
 """
-reference_rebind — is the data this production run binds the data the workflow
-was sealed against?
+data_pins — is the data a production run binds the data the pipeline was built with?
 
-THE HOLE. `run_production_pipeline` re-anchored exactly one pin: the ENV, by
-digest. The DATA was unpinned. A pipeline validated against gencode.v44 could be
-production-run against v39 and the command rendered, launched, and reported
-identically — the env half of "reproducible" enforced by a content digest, the
-data half not enforced at all.
+`check_bound_inputs(anchors, inputs)` compares what a run BINDS ({param: path}) with
+what the pipeline was BUILT with (`PipelineRecord.inputs`, keyed by path: {param,
+kind, sha256, size_bytes}). Pinned here:
 
-TWO THINGS THE OBVIOUS IMPLEMENTATION GETS WRONG. Both were found by running the
-naive version against this repo's own sealed artifacts, and each would have
-shipped a check that cries wolf on correct work:
-
-  * DIRECTION. "Is every sealed reference still bound?" false-positives on
-    `rnaseq_deseq2_chr22`, where the single `reference_databases` pin
-    (gencode.v44.basic.annotation.gtf.gz) is consumed by NO step — step 4 used a
-    chr22-subset GTF instead. A sealed pin this run does not use is not a
-    divergence.
-
-  * UNIVERSE. On that same workflow all 16 content anchors live in
-    `authored_artifacts`; `reference_databases` holds only the pin nothing
-    consumed. A check scoped to references would have inspected the one artifact
-    that did not matter and ignored the sixteen that did.
-
-And a third, found the same way once those were fixed: three of the five sealed
-workflows pin `locus: cluster` references, so a LOCAL observer stats a cluster
-path, finds nothing, and reports DIVERGED on four artifacts sitting exactly
-where they were sealed.
+  * DIRECTION. Bound input → anchor, never the reverse: a file the pipeline was built
+    with that this run does not bind is not a divergence.
+  * "Nothing pins this" (unanchored) and "this is the wrong artifact" (diverged) are
+    different facts and never collapse into one another.
+  * CONSERVATISM. A divergence needs a recorded anchor AND a real observation that
+    differ; when the content cannot be compared the verdict is `unverified`, never a
+    quiet pass.
+  * LOCUS. On the cluster nothing is hashed: content compares only through the
+    `<path>.source.sha256` sidecar, a cluster that could not be asked is not a
+    missing file, and a path nothing is at there is not called a changed artifact.
 """
 from __future__ import annotations
 
-import pytest
+import hashlib
 
 from agent.skills import data_pins as dp
-from _artifacts import load_or_skip, sealed_spec_params
-
-#: Generated, gitignored — empty in CI and on a fresh clone. Read through
-#: tests/_artifacts so absence is a visible SKIP, never a silent pass or an error.
-REAL_SPECS = sealed_spec_params()
 
 
-def _spec(**over) -> dict:
-    return {"workflow_name": "w", **over}
+def _anchor(path, *, sha256=None, size_bytes=None, kind="file", param="ref") -> dict:
+    return {str(path): {"param": param, "path": str(path), "kind": kind,
+                        "sha256": sha256, "size_bytes": size_bytes}}
 
 
 # ---------------------------------------------------------------------------
-# The universe.
+# The direction — bound input → anchor, never the reverse.
 # ---------------------------------------------------------------------------
 
-def test_the_universe_is_every_external_source_not_just_reference_databases():
-    """Seal's own composition walk unions these four. A data check that looked at
-    only one of them would miss most real pins — measurably so on this repo's
-    flagship workflow, where 16 of 17 anchors are authored_artifacts."""
-    spec = _spec(
-        test_data={"r1": "/data/reads_1.fq.gz"},
-        reference_databases=[{"name": "gencode", "local_path": "/refs/g.gtf",
-                              "sha256": "a" * 64, "size_bytes": 10}],
-        runtime_configs=[{"name": "cfg", "path": "/cfg/app.yaml", "sha256": "b" * 64}],
-        authored_artifacts=[{"role": "driver", "path": "/work/run.R", "sha256": "c" * 64}])
-    anchors = dp.sealed_anchors(spec)
-    assert set(anchors) == {"/data/reads_1.fq.gz", "/refs/g.gtf",
-                            "/cfg/app.yaml", "/work/run.R"}
-    assert {a["source"] for a in anchors.values()} == {
-        "test_data", "reference_databases", "runtime_configs", "authored_artifacts"}
-
-
-def test_a_relative_or_missing_path_is_not_an_anchor():
-    spec = _spec(reference_databases=[{"name": "x", "local_path": None},
-                                      {"name": "y"}],
-                 test_data={"note": "not-a-path"})
-    assert dp.sealed_anchors(spec) == {}
-
-
-# ---------------------------------------------------------------------------
-# The direction — bound-input → sealed-anchor, never the reverse.
-# ---------------------------------------------------------------------------
-
-def test_a_sealed_pin_this_run_does_not_use_is_not_a_divergence(tmp_path):
-    """THE FALSE POSITIVE THAT KILLED THE FIRST DESIGN. The exhibit workflow pins
-    a reference no step consumed; asking 'is every pin still bound?' condemns it."""
+def test_a_built_with_file_this_run_does_not_bind_is_not_a_divergence(tmp_path):
     used = tmp_path / "used.gtf"
     used.write_text("x")
-    import hashlib
-    sha = hashlib.sha256(b"x").hexdigest()
-    spec = _spec(
-        authored_artifacts=[{"role": "gtf", "path": str(used), "sha256": sha}],
-        reference_databases=[{"name": "never_used", "local_path": "/refs/nope.gtf",
-                              "sha256": "f" * 64}])
-    r = dp.check_bound_inputs(spec, {"GTF": str(used)})
+    anchors = {**_anchor(used, sha256=hashlib.sha256(b"x").hexdigest(), size_bytes=1, param="gtf"),
+               **_anchor("/refs/never_bound.gtf", sha256="f" * 64, size_bytes=9, param="other")}
+    r = dp.check_bound_inputs(anchors, {"gtf": str(used)})
     assert r["status"] == dp.VERIFIED, r
     assert r["counts"][dp.DIVERGED] == 0
 
 
-def test_an_input_the_sealed_workflow_never_recorded_is_unanchored_not_diverged(tmp_path):
-    """'Nothing pins this' and 'this is the wrong artifact' are different facts and
-    must not collapse into one another."""
+def test_an_input_the_pipeline_was_not_built_with_is_unanchored_not_diverged(tmp_path):
     p = tmp_path / "mystery.bam"
     p.write_bytes(b"BAM")
-    r = dp.check_bound_inputs(_spec(), {"IN": str(p)})
+    r = dp.check_bound_inputs({}, {"in": str(p)})
     assert r["findings"][0]["verdict"] == dp.UNANCHORED
     assert r["status"] == dp.UNVERIFIED
 
@@ -107,116 +55,78 @@ def test_an_input_the_sealed_workflow_never_recorded_is_unanchored_not_diverged(
 # ---------------------------------------------------------------------------
 
 def test_swapping_the_bytes_under_a_pinned_path_is_caught(tmp_path):
-    """The headline case: same path, different artifact."""
+    """Same path, different artifact."""
     p = tmp_path / "genome.fa"
     p.write_text(">v44\n")
-    import hashlib
-    sealed = hashlib.sha256(b">v44\n").hexdigest()
-    spec = _spec(reference_databases=[{"name": "genome", "local_path": str(p),
-                                       "sha256": sealed}])
-    assert dp.check_bound_inputs(spec, {"REF": str(p)})["status"] == dp.VERIFIED
+    built = hashlib.sha256(b">v44\n").hexdigest()
+    anchors = _anchor(p, sha256=built, size_bytes=5)
+    assert dp.check_bound_inputs(anchors, {"ref": str(p)})["status"] == dp.VERIFIED
 
     p.write_text(">v39\n")                       # the rebind
-    r = dp.check_bound_inputs(spec, {"REF": str(p)})
+    r = dp.check_bound_inputs(anchors, {"ref": str(p)})
     assert r["status"] == dp.DIVERGED
     assert "different artifact" in r["findings"][0]["reason"]
-    assert r["findings"][0]["observed_sha256"] != sealed
+    assert r["findings"][0]["observed_sha256"] != built
 
 
 def test_a_pinned_path_that_vanished_is_a_divergence(tmp_path):
-    spec = _spec(reference_databases=[{"name": "g", "local_path": str(tmp_path / "gone.fa"),
-                                       "sha256": "a" * 64}])
-    r = dp.check_bound_inputs(spec, {"REF": str(tmp_path / "gone.fa")})
+    gone = tmp_path / "gone.fa"
+    r = dp.check_bound_inputs(_anchor(gone, sha256="a" * 64, size_bytes=3), {"ref": str(gone)})
     assert r["status"] == dp.DIVERGED
     assert "not on disk" in r["findings"][0]["reason"]
 
 
-def test_an_anchor_with_no_recorded_hash_cannot_be_compared(tmp_path):
-    """Conservatism, copied from `versions_diverge`: a report crying a false
-    mismatch is itself a lie. No anchor ⇒ unverified, never a verdict."""
+def test_an_anchor_with_no_recorded_hash_is_compared_by_size_and_never_rounded_up(tmp_path):
+    """A file anchored by size alone (above the hash cap): an agreeing size is
+    `unverified` with the bytes stated as not compared, a different size diverges."""
     p = tmp_path / "x.txt"
     p.write_text("hi")
-    spec = _spec(authored_artifacts=[{"role": "x", "path": str(p)}])
-    r = dp.check_bound_inputs(spec, {"X": str(p)})
-    assert r["findings"][0]["verdict"] == dp.UNVERIFIED
-    assert "no content hash" in r["findings"][0]["reason"]
+    same = dp.check_bound_inputs(_anchor(p, size_bytes=2), {"x": str(p)})
+    assert same["findings"][0]["verdict"] == dp.UNVERIFIED
+    assert "bytes were not compared" in same["findings"][0]["reason"]
+    assert same["status"] == dp.UNVERIFIED
+
+    moved = dp.check_bound_inputs(_anchor(p, size_bytes=999), {"x": str(p)})
+    assert moved["status"] == dp.DIVERGED
+    assert "size changed" in moved["findings"][0]["reason"]
 
 
 # ---------------------------------------------------------------------------
-# Locus — an absolute path only means something where it was recorded.
+# Locus — on the cluster, content compares only through the sidecar.
 # ---------------------------------------------------------------------------
-
-def test_a_cluster_anchor_checked_locally_is_unverified_not_diverged():
-    """Without this guard a local observer condemns four artifacts on
-    talos_validate_moi and one on cluster_refdata_validation, all of which are
-    exactly where they were sealed. Wrong namespace, not wrong bytes."""
-    spec = _spec(reference_databases=[{"name": "g", "locus": "cluster",
-                                       "local_path": "/work/users/x/g.fa",
-                                       "sha256": "a" * 64}])
-    r = dp.check_bound_inputs(spec, {"REF": "/work/users/x/g.fa"}, locus="local")
-    assert r["findings"][0]["verdict"] == dp.UNVERIFIED
-    assert "different namespace" in r["findings"][0]["reason"]
-    assert r["findings"][0]["exists"] is None, "we did not look; don't imply we did"
-
 
 def test_the_cluster_sidecar_makes_the_remote_check_more_than_existence():
-    """Existence-only would be near-vacuous. The `<path>.source.sha256` sidecar is
-    a `head -n1`, so content IS comparable at the cluster locus without ever
-    hashing a reference on a head node."""
-    spec = _spec(reference_databases=[{"name": "g", "locus": "cluster",
-                                       "local_path": "/work/g.fa", "sha256": "a" * 64}])
+    """The `<path>.source.sha256` sidecar is a `head -n1`, so content IS comparable
+    at the cluster locus without ever hashing a reference on a head node."""
+    anchors = _anchor("/work/g.fa", sha256="a" * 64, size_bytes=10)
     kw = dict(locus="cluster", remote_presence={"/work/g.fa": True})
-    assert dp.check_bound_inputs(spec, {"R": "/work/g.fa"},
-                                 remote_sha256={"/work/g.fa": "a" * 64},
-                                 **kw)["status"] == dp.VERIFIED
-    assert dp.check_bound_inputs(spec, {"R": "/work/g.fa"},
-                                 remote_sha256={"/work/g.fa": "b" * 64},
-                                 **kw)["status"] == dp.DIVERGED
-    # no sidecar ⇒ say so, don't pass
-    r = dp.check_bound_inputs(spec, {"R": "/work/g.fa"}, remote_sha256={}, **kw)
+    assert dp.check_bound_inputs(anchors, {"r": "/work/g.fa"},
+                                 remote_sha256={"/work/g.fa": "a" * 64}, **kw)["status"] == dp.VERIFIED
+    assert dp.check_bound_inputs(anchors, {"r": "/work/g.fa"},
+                                 remote_sha256={"/work/g.fa": "b" * 64}, **kw)["status"] == dp.DIVERGED
+    # no sidecar: say so, don't pass
+    r = dp.check_bound_inputs(anchors, {"r": "/work/g.fa"}, remote_sha256={}, **kw)
     assert r["status"] == dp.UNVERIFIED and "sidecar" in r["findings"][0]["reason"]
 
 
-def test_a_cluster_path_that_is_gone_is_a_divergence():
-    spec = _spec(reference_databases=[{"name": "g", "locus": "cluster",
-                                       "local_path": "/work/g.fa", "sha256": "a" * 64}])
-    r = dp.check_bound_inputs(spec, {"R": "/work/g.fa"}, locus="cluster",
-                              remote_presence={"/work/g.fa": False})
-    assert r["status"] == dp.DIVERGED
-
-
 def test_an_unreachable_cluster_is_not_a_missing_file():
-    """`exists: None` means we could not look. Converting that into a finding is
-    the absent-vs-unchecked collapse this codebase keeps having to relearn."""
-    spec = _spec(reference_databases=[{"name": "g", "locus": "cluster",
-                                       "local_path": "/work/g.fa", "sha256": "a" * 64}])
-    r = dp.check_bound_inputs(spec, {"R": "/work/g.fa"}, locus="cluster",
+    """`exists: None` means the cluster could not be asked; it is never turned into a
+    finding about the file."""
+    anchors = _anchor("/work/g.fa", sha256="a" * 64, size_bytes=10)
+    r = dp.check_bound_inputs(anchors, {"r": "/work/g.fa"}, locus="cluster",
                               remote_presence={"/work/g.fa": None})
     assert r["status"] == dp.UNVERIFIED
     assert r["counts"][dp.DIVERGED] == 0
+    assert r["findings"][0]["exists"] is None
 
 
-# ---------------------------------------------------------------------------
-# Against the real artifacts on disk.
-# ---------------------------------------------------------------------------
-
-@pytest.mark.parametrize("spec_path", REAL_SPECS)
-@pytest.mark.parametrize("locus", ["local", "cluster"])
-def test_no_sealed_workflow_condemns_its_own_inputs(spec_path, locus):
-    """THE REGRESSION GUARD, and the test that found both design errors. Re-bind
-    each sealed workflow's own step-1 inputs and demand the checker not call them
-    diverged — they are, by construction, exactly what it was sealed against."""
-    spec = load_or_skip(spec_path)
-    steps = spec.get("pipeline_steps") or []
-    if not steps:
-        pytest.skip("no steps")
-    bound = {f"IN{i}": inp["path"]
-             for i, inp in enumerate(steps[0].get("inputs") or [])}
-    if not bound:
-        pytest.skip("step 1 declares no inputs")
-    presence = {p: True for p in bound.values()} if locus == "cluster" else None
-    r = dp.check_bound_inputs(spec, bound, locus=locus, remote_presence=presence)
-    diverged = [f for f in r["findings"] if f["verdict"] == dp.DIVERGED]
-    assert not diverged, (
-        f"{spec_path} at the {locus} locus: the checker condemns "
-        f"{[f['path'] for f in diverged]}, which is what it was sealed with")
+def test_a_built_with_path_with_nothing_at_it_on_the_cluster_is_unverified_and_says_so():
+    """The anchor is a fact about the machine that built the pipeline. Nothing at that
+    path on the cluster is not a changed artifact: the comparison says it could not
+    compare and why, and the launch's own path check is what refuses a missing input."""
+    anchors = _anchor("/work/g.fa", sha256="a" * 64, size_bytes=10)
+    r = dp.check_bound_inputs(anchors, {"r": "/work/g.fa"}, locus="cluster",
+                              remote_presence={"/work/g.fa": False})
+    assert r["status"] == dp.UNVERIFIED and r["counts"][dp.DIVERGED] == 0
+    row = r["findings"][0]
+    assert row["exists"] is False and "nothing is at this path on the cluster" in row["reason"]

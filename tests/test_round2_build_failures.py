@@ -1,14 +1,11 @@
-"""A failure names its cause, and the two seams that wrote into the user's data stop.
+"""A failure names its cause.
 
-Three agents in one corpus pass spent an hour each on the same tool because the build's
-answer was its own code: the image had built and only the in-image evidence had failed, or
-the real refusal sat one level down under `build`. The same pass left sidecar files inside
-the read-only corpus and rewrote one of its files in place. Each test here is one of those
-walls, with the answer the caller now gets.
+The build's answer must say which wall it hit: the image built and only the in-image
+evidence failed, or the real refusal sits one level down under `build`. Each test here
+is one of those walls, with the answer the caller gets.
 """
 from __future__ import annotations
 
-from pathlib import Path
 
 import pytest
 
@@ -162,24 +159,3 @@ def test_synth_build_refuses_package_manager_lines_with_the_declaration_named(no
     assert r["outcome"] == "refused" and r["code"] == "install.synth_package_manager_line"
     assert [o["manager"] for o in r["commands"]] == ["conda", "pip"]
     assert "install_conda_packages" in r["error"] and "install_pip_package" in r["error"]
-
-
-# ---------------------------------------------------------------------------
-# nothing of ours is written into the corpus
-# ---------------------------------------------------------------------------
-
-def test_stage_authored_artifact_refuses_a_path_under_the_resources_corpus(monkeypatch, tmp_path):
-    from agent.mcp_tools import workflow_tools as wt
-    corpus = tmp_path / "resources"
-    (corpus / "ds").mkdir(parents=True)
-    sample = corpus / "ds" / "samples.csv"
-    sample.write_text("a,b\n")
-    monkeypatch.setattr(wt._workspace, "resources_root", lambda: corpus)
-    before = sample.read_bytes(), sample.stat().st_mtime_ns
-    r = wt.stage_authored_artifact("p", str(sample), "samplesheet", "the sheet", content="a,b\n")
-    assert r["outcome"] == "refused" and r["code"] == "stage_artifact.path_in_resources"
-    assert "select_test_data" in r["error"] and (sample.read_bytes(), sample.stat().st_mtime_ns) == before
-    r = wt.stage_authored_artifact("p", str(sample), "samplesheet", "the sheet", generated_by="cat x")
-    assert r["code"] == "stage_artifact.path_in_resources"
-    r = wt.stage_authored_artifact("p", str(corpus / "new.txt"), "note", "a note", content="x")
-    assert r["code"] == "stage_artifact.path_in_resources" and not (corpus / "new.txt").exists()

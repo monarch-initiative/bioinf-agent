@@ -1,14 +1,11 @@
 """
 Invariant regression tests.
 
-Constructed-spec regression tests for the honesty checkers
-(agent/skills/spec_writer.check_invariants / check_workflow_invariants) plus the
-freeze/resolver helpers. Each test builds its own spec in-test, so coverage is
-deterministic and CI-effective. These do NOT parametrize over runtime artifacts in
-env_reports/ (which is gitignored — empty in CI, and post-respine the old `*.yaml`
-glob matched unrelated schemas like *.recipe.yaml locally); the meaningful coverage
-(positive + negative for both checkers) lives in the constructed cases below, e.g.
-test_workflow_spec_self_verifies_only_with_its_sources.
+Constructed-record regression tests for the Layer 1 honesty contract
+(`env_honesty.check_build`, freeze, the install tiers, the resolver), the install
+draft (`PipelineState`, the `PipelineStep` record) and the inventory. Each test builds
+its own record in-test, so coverage is deterministic and does not depend on runtime
+artifacts on this machine.
 
 Run: pytest tests/test_invariants.py -v
 """
@@ -17,31 +14,10 @@ from __future__ import annotations
 
 import pytest
 
-from agent.skills.spec_writer import check_invariants
-
-
-def test_invariant_checker_catches_pipeline_step_without_outputs():
-    """A pipeline_step with returncode=0 but no detected_outputs and no
-    explicit mark_step_validated must violate I3."""
-    spec = {
-        "pipeline_name": "test",
-        "packages": [{"name": "samtools", "verify_output": "v1.21"}],
-        "install_steps": [{"step": 1, "returncode": 0}],
-        "pipeline_steps": [{
-            "step": 1, "tool": "samtools", "command": "samtools view",
-            "returncode": 0, "detected_outputs": [],
-            # No validation_status: "passed" — the silent-empty-success trap.
-        }],
-    }
-    violations = check_invariants(spec)
-    assert any(v["invariant"].startswith("I3.") for v in violations), \
-        "silent-empty-success pipeline_step should violate I3"
-
 
 def test_relative_input_path_is_unconstructible():
-    """The old I6.absolute_paths walk clause, in its typed form (Seam A): a
-    relative input path never becomes a record at all — PipelineStep refuses at
-    construction, so the shape cannot reach the walk to begin with."""
+    """A relative input path never becomes a record: PipelineStep refuses it at
+    construction, because a relative path depends on the recorder's CWD."""
     from pydantic import ValidationError
     from agent.models.core_data import PipelineStep
     with pytest.raises(ValidationError, match="absolute"):
@@ -49,20 +25,15 @@ def test_relative_input_path_is_unconstructible():
             "step": 1, "tool": "samtools", "command": "samtools view",
             "returncode": 0,
             "inputs":  [{"path": "data/relative/input.bam"}],
-            "detected_outputs": ["/abs/output.vcf"],
-            "validation": {"output.vcf": {"passed": True}},
-            "validation_status": "passed",
+            "outputs": ["/abs/output.vcf"],
             "resource_usage": {"wall_seconds": 1.0, "peak_rss_mb": 12.3,
                                "max_cpu_percent": 0.0},
         })
 
 
 def test_rc0_step_without_resource_usage_is_unconstructible():
-    """The old I7.resource_usage_recorded walk clause, in its typed form (Seam
-    A): a step that exited 0 with no resource_usage means the runtime monitor
-    never observed it — the record refuses to exist rather than the walk
-    refusing to seal it. (The VALUES half — zeros, sacct_error — is still the
-    I7.resource_usage_captured walk clause, tested below.)"""
+    """A step that exited 0 with no resource_usage means the runtime monitor
+    never observed it: PipelineStep refuses to construct the record."""
     from pydantic import ValidationError
     from agent.models.core_data import PipelineStep
     with pytest.raises(ValidationError, match="resource_usage"):
@@ -70,164 +41,9 @@ def test_rc0_step_without_resource_usage_is_unconstructible():
             "step": 1, "tool": "samtools", "command": "samtools view x.bam",
             "returncode": 0,
             "inputs":  [{"path": "/abs/x.bam"}],
-            "detected_outputs": ["/abs/x.sam"],
-            "validation": {"x.sam": {"passed": True}},
-            "validation_status": "passed",
+            "outputs": ["/abs/x.sam"],
             # NO resource_usage key.
         })
-
-
-def _spec_with_resource_usage(ru):
-    return {
-        "pipeline_name": "test",
-        "packages": [{"name": "samtools", "verify_output": "v1.21"}],
-        "install_steps": [{"step": 1, "returncode": 0}],
-        "pipeline_steps": [{
-            "step": 1, "tool": "samtools", "command": "samtools view x.bam",
-            "returncode": 0,
-            "inputs":  [{"path": "/abs/x.bam"}],
-            "detected_outputs": ["/abs/x.sam"],
-            "validation": {"x.sam": {"passed": True}},
-            "validation_status": "passed",
-            "resource_usage": ru,
-        }],
-        "test_data": {"bam": "/abs/x.bam"},
-    }
-
-
-def test_i7_rejects_a_fabricated_cluster_zero_via_the_producers_marker():
-    """The audit-2026-07-16 defect: a cluster with no cgroup MaxRSS accounting produced
-    peak_rss_mb=0.0 alongside a REAL wall time, and I7 sealed it as honest cost data.
-
-    The fix lives in the producer, not here: cluster_job_resources attaches an explicit
-    sacct_error when sacct accounted no MaxRSS, and I7 refuses any step carrying one. This
-    pins the end of that chain — the shape that used to seal clean must now be refused.
-    """
-    v = check_invariants(_spec_with_resource_usage({
-        "wall_seconds": 14.0, "peak_rss_mb": 0.0, "max_cpu_percent": 0.0,
-        "locus": "cluster", "sacct_error": "sacct returned no MaxRSS for job 123 …"}))
-    assert any(x["invariant"] == "I7.resource_usage_captured" for x in v), \
-        "a cluster step whose peak RSS was never accounted must not seal"
-
-
-def test_i7_accepts_a_fast_host_step_that_the_sampler_missed():
-    """The mirror guard, and the reason I7 does NOT reject either-zero.
-
-    _run_monitored polls the process tree every 0.3s, so a real, successful, sub-0.3s host
-    step (`samtools --version` → rc=0, wall=0.01, peak_rss_mb=0.0) legitimately reports a
-    zero peak RSS. That is a sampling limit, not fabrication — refusing it would refuse a
-    green run. Tightening this check to either-zero (an appealing reading of its own
-    message) breaks exactly this case, which is why the honesty distinction is drawn by
-    the producer that knows, via sacct_error, and not by the value here.
-    """
-    v = check_invariants(_spec_with_resource_usage(
-        {"wall_seconds": 0.01, "peak_rss_mb": 0.0, "max_cpu_percent": 0.0,
-         "sample_count": 1}))
-    assert not any(x["invariant"].startswith("I7") for x in v), v
-
-
-def test_i7_still_rejects_an_all_zeros_record():
-    """The monitor captured nothing at all — no wall, no RSS."""
-    v = check_invariants(_spec_with_resource_usage(
-        {"wall_seconds": 0.0, "peak_rss_mb": 0.0, "max_cpu_percent": 0.0}))
-    assert any(x["invariant"] == "I7.resource_usage_captured" for x in v)
-
-
-def test_i7_accepts_a_real_observation():
-    """Guard against 'fixed' meaning 'refuses everything' — these are the real values
-    the sealed samtools_cluster_rung3 workflow recorded on a cluster."""
-    v = check_invariants(_spec_with_resource_usage(
-        {"wall_seconds": 16.0, "peak_rss_mb": 377.5, "max_cpu_percent": 100.0}))
-    assert not any(x["invariant"].startswith("I7") for x in v), v
-
-
-def test_invariant_checker_catches_orphan_step_input():
-    """I8: a step input that wasn't produced by any prior step and isn't a
-    declared external source should be flagged as an orphan — pipeline isn't
-    actually composed.
-    """
-    spec = {
-        "pipeline_name": "test",
-        "packages": [{"name": "samtools", "verify_output": "v1.21"}],
-        "install_steps": [{"step": 1, "returncode": 0}],
-        "test_data": {"bam": "/abs/declared.bam"},
-        "pipeline_steps": [{
-            "step": 1, "tool": "samtools",
-            "command": "samtools view /abs/orphan_nobody_produced.bam",
-            "returncode": 0,
-            "inputs":  [{"path": "/abs/orphan_nobody_produced.bam"}],
-            "detected_outputs": ["/abs/x.sam"],
-            "validation": {"x.sam": {"passed": True}},
-            "validation_status": "passed",
-            "resource_usage": {"wall_seconds": 1.0, "peak_rss_mb": 12.3},
-        }],
-    }
-    violations = check_invariants(spec)
-    assert any(v["invariant"] == "I8.composition_coherence" for v in violations), \
-        "orphan input path with no producing source should violate I8"
-
-
-def test_invariant_checker_accepts_any_typed_validation():
-    """expected_type='any' (exists + non-empty) is a LEGITIMATE primary
-    validation and must seal cleanly — user ruling 2026-09-16.
-
-    This test used to assert the OPPOSITE: an `I3.declared_output_type`
-    refusal on any validation typed 'any', on the reasoning that only a
-    type-aware check counts. That gate was deleted because it was worse
-    than no gate: the identical exists-nonzero check sealed GREEN under
-    any unknown type string ('pod5', 'h5ad', a typo — the dispatch table
-    falls through to the same _check_any), and was refused only when the
-    producer honestly declared 'any'. Same bytes, same check, opposite
-    verdicts, decided by which string was spelled — so the gate punished
-    stating the truth and taught every producer to invent a format name.
-    Snapshot + exit code + non-empty are the primary evidence; the
-    type-aware checkers are a bonus where the format is known, and the
-    record states which ran via `validation_method`.
-    """
-    spec = {
-        "pipeline_name": "test",
-        "packages": [{"name": "samtools", "verify_output": "v1.21"}],
-        "install_steps": [{"step": 1, "returncode": 0}],
-        "test_data": {"bam": "/abs/x.bam"},
-        "pipeline_steps": [{
-            "step": 1, "tool": "samtools", "command": "samtools view /abs/x.bam",
-            "returncode": 0,
-            "inputs":  [{"path": "/abs/x.bam"}],
-            "detected_outputs": ["/abs/out.weird"],
-            "validation": {"out.weird": {"passed": True, "expected_type": "any",
-                                         "validation_method": "exists_nonzero"}},
-            "validation_status": "passed",
-            "resource_usage": {"wall_seconds": 1.0, "peak_rss_mb": 10.0},
-        }],
-    }
-    i3 = [v for v in check_invariants(spec) if v["invariant"].startswith("I3")]
-    assert not i3, \
-        f"an honestly-declared 'any' validation must not refuse the seal: {i3}"
-
-
-def test_invariant_checker_accepts_typed_validation():
-    """I3 sanity: a step with declared types (bam/json/etc) passes. Kept
-    alongside the 'any' twin above so both depths are pinned as sealable —
-    the difference between them is what the record SAYS ran, never the
-    verdict."""
-    spec = {
-        "pipeline_name": "test",
-        "packages": [{"name": "samtools", "verify_output": "v1.21"}],
-        "install_steps": [{"step": 1, "returncode": 0}],
-        "test_data": {"bam": "/abs/x.bam"},
-        "pipeline_steps": [{
-            "step": 1, "tool": "samtools", "command": "samtools view /abs/x.bam",
-            "returncode": 0,
-            "inputs":  [{"path": "/abs/x.bam"}],
-            "detected_outputs": ["/abs/out.bam"],
-            "validation": {"out.bam": {"passed": True, "expected_type": "bam"}},
-            "validation_status": "passed",
-            "resource_usage": {"wall_seconds": 1.0, "peak_rss_mb": 10.0},
-        }],
-    }
-    violations = [v for v in check_invariants(spec)
-                  if v["invariant"].startswith("I3")]
-    assert not violations, f"typed validation should pass I3: {violations}"
 
 
 def test_patch_pipeline_blocks_runtime_captured_keys():
@@ -242,8 +58,7 @@ def test_patch_pipeline_blocks_runtime_captured_keys():
 
     # All of these should be rejected.
     for key in ["pipeline_steps", "install_steps", "packages", "verifications",
-                "docker", "env_status", "pipeline_status", "docker_status",
-                "usage_verified", "lock_sha256", "usage"]:
+                "docker", "env_status", "docker_status", "lock_sha256", "frozen_as"]:
         r = ps.patch("blocked_test", {key: ["whatever"]})
         assert "error" in r, f"patch to {key} should have been rejected; got {r}"
         assert key in (r.get("rejected_keys") or []), \
@@ -265,54 +80,6 @@ def test_patch_pipeline_allows_agent_authored_keys():
     assert "error" not in r, f"agent-authored patch should pass; got {r}"
     assert set(r["patched_keys"]) == {"notes", "runtime_environment"}
     ps.discard("allowed_test")
-
-
-def test_invariant_checker_accepts_authored_artifact_as_step_input(tmp_path):
-    """I8: a pipeline_step input that points to an authored_artifact's path
-    is not an orphan. Proves the new external-source category is wired in."""
-    import hashlib
-    script = tmp_path / "run.R"
-    script.write_text("#!/usr/bin/env Rscript\ncat('ok\\n')\n")
-    sha = hashlib.sha256(script.read_bytes()).hexdigest()
-    spec = {
-        "pipeline_name": "test",
-        "packages": [{"name": "samtools", "verify_output": "v1.21"}],
-        "install_steps": [{"step": 1, "returncode": 0}],
-        "authored_artifacts": [{
-            "path": str(script), "role": "driver_script",
-            "description": "test driver",
-            "sha256": sha, "size_bytes": script.stat().st_size,
-            "created_at": "2026-05-19T00:00:00", "language": "r",
-        }],
-        "pipeline_steps": [{
-            "step": 1, "tool": "Rscript",
-            "command": f"Rscript {script} > /tmp/out.txt",
-            "returncode": 0,
-            "inputs":  [{"path": str(script)}],
-            "detected_outputs": ["/tmp/out.txt"],
-            "validation": {"out.txt": {"passed": True, "expected_type": "txt"}},
-            "validation_status": "passed",
-            "resource_usage": {"wall_seconds": 0.1, "peak_rss_mb": 4.0},
-        }],
-    }
-    i8 = [v for v in check_invariants(spec) if v["invariant"] == "I8.composition_coherence"]
-    assert not i8, f"authored_artifact path should be a valid external source: {i8}"
-
-
-def test_patch_pipeline_blocks_authored_artifacts():
-    """authored_artifacts is sha256-anchored by stage_authored_artifact; the
-    patch surface must reject direct writes so the anchor can't be bypassed."""
-    from agent.skills.pipeline_state import PipelineState
-    config = {}
-    ps = PipelineState(config)
-    ps.start("artifact_block_test", "test")
-    r = ps.patch("artifact_block_test", {"authored_artifacts": [{
-        "path": "/tmp/fake.R", "role": "script",
-        "sha256": "0" * 64, "description": "x",
-    }]})
-    assert "error" in r and "authored_artifacts" in (r.get("rejected_keys") or []), \
-        f"patch to authored_artifacts should have been rejected; got {r}"
-    ps.discard("artifact_block_test")
 
 
 def test_verify_accepts_unprefixed_token_for_conda_r_package():
@@ -357,329 +124,6 @@ def test_verify_still_rejects_echo_cheat_for_prefixed_name():
     assert token_present
 
 
-def test_invariant_checker_accepts_chained_step_inputs():
-    """I8 sanity: step 2's input is step 1's output → no violation. Proves
-    the universe-of-prior-outputs accumulator works."""
-    spec = {
-        "pipeline_name": "test",
-        "packages": [{"name": "samtools", "verify_output": "v1.21"}],
-        "install_steps": [{"step": 1, "returncode": 0}],
-        "test_data": {"bam": "/abs/sample.bam"},
-        "pipeline_steps": [
-            {
-                "step": 1, "tool": "samtools",
-                "command": "samtools sort /abs/sample.bam -o /abs/sorted.bam",
-                "returncode": 0,
-                "inputs":  [{"path": "/abs/sample.bam"}],
-                "detected_outputs": ["/abs/sorted.bam"],
-                "validation": {"sorted.bam": {"passed": True}},
-                "validation_status": "passed",
-                "resource_usage": {"wall_seconds": 1.0, "peak_rss_mb": 12.3},
-            },
-            {
-                "step": 2, "tool": "samtools",
-                "command": "samtools index /abs/sorted.bam",
-                "returncode": 0,
-                "inputs":  [{"path": "/abs/sorted.bam"}],
-                "detected_outputs": ["/abs/sorted.bam.bai"],
-                "validation": {"sorted.bam.bai": {"passed": True}},
-                "validation_status": "passed",
-                "resource_usage": {"wall_seconds": 0.5, "peak_rss_mb": 4.0},
-            },
-        ],
-    }
-    violations = [v for v in check_invariants(spec)
-                  if v["invariant"] == "I8.composition_coherence"]
-    assert not violations, f"chained step inputs should not violate I8: {violations}"
-
-
-# ---------------------------------------------------------------------------
-# I0 — shape sanity. A malformed entry in a top-level list used to silently
-# skip subsequent invariant checks; now it surfaces as a violation.
-# ---------------------------------------------------------------------------
-
-def test_invariant_checker_catches_non_dict_in_packages():
-    spec = {
-        "pipeline_name": "test",
-        "packages": [{"name": "samtools", "verify_output": "v1.21"}, "oops_a_string"],
-        "install_steps": [],
-        "pipeline_steps": [],
-    }
-    violations = check_invariants(spec)
-    assert any(v["invariant"] == "I0.shape_sanity" and "packages[1]" in v.get("where", "")
-               for v in violations), f"non-dict entry should violate I0: {violations}"
-
-
-def test_invariant_checker_catches_non_list_top_level():
-    spec = {
-        "pipeline_name": "test",
-        "packages": "not_a_list",  # malformed
-        "install_steps": [],
-        "pipeline_steps": [],
-    }
-    violations = check_invariants(spec)
-    assert any(v["invariant"] == "I0.shape_sanity" and v["where"] == "packages"
-               for v in violations), f"non-list top-level field should violate I0: {violations}"
-
-
-# ---------------------------------------------------------------------------
-# I6 (extended) — usage.command_template placeholders must be declared in
-# usage.inputs[*].name (or be OUTPUT_DIR / OUT_DIR scratch slots).
-# ---------------------------------------------------------------------------
-
-def test_invariant_checker_catches_undeclared_template_placeholder():
-    spec = {
-        "pipeline_name": "test",
-        "packages": [{"name": "samtools", "verify_output": "v1.21"}],
-        "install_steps": [{"step": 1, "returncode": 0}],
-        "pipeline_steps": [],
-        "usage": {
-            "description": "x",
-            "command_template": "samtools view {INPUT_BAM} -o {OUPUT_DIR}/out.bam",  # typo
-            "inputs": [{"name": "INPUT_BAM", "format": "bam"}],
-            "outputs": [{"name": "OUTPUT_DIR", "files": ["out.bam"]}],
-        },
-    }
-    violations = check_invariants(spec)
-    assert any(v["invariant"] == "I6.template_placeholders_declared"
-               and "OUPUT_DIR" in v.get("undeclared_placeholders", [])
-               for v in violations), f"typo placeholder should violate I6: {violations}"
-
-
-def test_invariant_checker_accepts_declared_and_scratch_placeholders():
-    spec = {
-        "pipeline_name": "test",
-        "packages": [{"name": "samtools", "verify_output": "v1.21"}],
-        "install_steps": [{"step": 1, "returncode": 0}],
-        "pipeline_steps": [],
-        "usage": {
-            "description": "x",
-            "command_template": "samtools view {INPUT_BAM} -o {OUTPUT_DIR}/out.bam",
-            "inputs": [{"name": "INPUT_BAM", "format": "bam"}],
-            "outputs": [{"name": "OUTPUT_DIR", "files": ["out.bam"]}],
-        },
-    }
-    violations = [v for v in check_invariants(spec)
-                  if v["invariant"] == "I6.template_placeholders_declared"]
-    assert not violations, f"declared placeholders should pass: {violations}"
-
-
-# ---------------------------------------------------------------------------
-# stage_authored_artifact MCP boundary — exercises the primitive directly,
-# not the underlying PipelineState mutator. Covers argument validation
-# (exactly one of content/generated_by), overwrite semantics, sha256
-# computation, and the pipeline_id handshake.
-# ---------------------------------------------------------------------------
-
-def test_stage_authored_artifact_content_mode(tmp_path, monkeypatch):
-    """content mode writes the file, sha256s the bytes, and records in spec."""
-    import hashlib
-    from agent.skills.pipeline_state import PipelineState
-    import agent.mcp_server as srv
-
-    pipelines_dir = tmp_path / "drafts"
-    ps = PipelineState({})
-    monkeypatch.setattr(srv, "_pipeline_state", ps)
-    ps.start("staging_test", "test")
-
-    target = tmp_path / "driver.R"
-    content = "library(DESeq2); cat('hi')\n"
-    result = srv.stage_authored_artifact(
-        pipeline_id="staging_test", path=str(target),
-        role="driver_script", description="test driver",
-        content=content, language="r",
-    )
-    assert result.get("success") is True, result
-    assert result["mode"] == "content"
-    assert target.exists() and target.read_text() == content
-    assert result["sha256"] == hashlib.sha256(content.encode()).hexdigest()
-    draft = ps.get_draft("staging_test")
-    assert len(draft["authored_artifacts"]) == 1
-    assert draft["authored_artifacts"][0]["content_full_in_spec"] is True
-
-
-def test_stage_authored_artifact_generated_by_mode(tmp_path, monkeypatch):
-    """generated_by mode requires the file to already exist; records the
-    genesis command + sha256, and a binary file's bytes are not kept inline."""
-    from agent.skills.pipeline_state import PipelineState
-    import agent.mcp_server as srv
-
-    ps = PipelineState({})
-    monkeypatch.setattr(srv, "_pipeline_state", ps)
-    ps.start("genby_test", "test")
-
-    target = tmp_path / "out.bam"
-    target.write_bytes(b"\x1f\x8b\x08\x00fake_bam_bytes")
-    result = srv.stage_authored_artifact(
-        pipeline_id="genby_test", path=str(target),
-        role="staged_test_input", description="staged bam",
-        generated_by="samtools view -bS in.sam > out.bam",
-    )
-    assert result.get("success") is True, result
-    assert result["mode"] == "generated_by"
-    draft = ps.get_draft("genby_test")
-    a = draft["authored_artifacts"][0]
-    assert a["generated_by"] == "samtools view -bS in.sam > out.bam"
-    assert a["content_full_in_spec"] is False
-
-
-def test_generated_by_keeps_a_scripts_text_so_a_render_carries_it_and_data_stays_a_path(tmp_path, monkeypatch):
-    """A script run unchanged is staged by copying it into the workspace, with the copy
-    as its genesis. Its text is kept as content mode keeps it, which is what a render
-    carries into bin/, so the script is never re-sent as `content`. A data file's bytes
-    are not kept, so a fixture stays a path input; past the limit a script keeps only
-    its sha256 anchor."""
-    from agent.skills.pipeline_state import PipelineState
-    import agent.mcp_server as srv
-    from agent.mcp_tools.workflow_tools import SPEC_FULL_LIMIT
-
-    ps = PipelineState({})
-    monkeypatch.setattr(srv, "_pipeline_state", ps)
-    ps.start("genby_text", "test")
-    files = {"reduce.py": "import sys\nprint(sys.argv)\n", "chr22.gtf": "chr22\tx\tgene\n",
-             "big.py": "#" * (SPEC_FULL_LIMIT + 1)}
-    for name, text in files.items():
-        (tmp_path / name).write_text(text)
-        r = srv.stage_authored_artifact(pipeline_id="genby_text", path=str(tmp_path / name), role="staged",
-                                        description="d", generated_by=f"cp /src/{name} {tmp_path / name}")
-        assert r.get("success") is True, r
-    script, data, big = ps.get_draft("genby_text")["authored_artifacts"]
-    assert script["content_full_in_spec"] is True and script["content_excerpt"] == files["reduce.py"]
-    assert data["content_full_in_spec"] is False and data["content_excerpt"].startswith("<binary;")
-    assert big["content_full_in_spec"] is False
-
-
-def test_stage_authored_artifact_refuses_a_directory(tmp_path, monkeypatch):
-    """An artifact is one file; a directory used to raise IsADirectoryError out of the
-    sha256 read and come back as a `broke`. It is a refusal that names the way through."""
-    from agent.skills.pipeline_state import PipelineState
-    import agent.mcp_server as srv
-
-    ps = PipelineState({})
-    monkeypatch.setattr(srv, "_pipeline_state", ps)
-    ps.start("dir_test", "test")
-    d = tmp_path / "counts"
-    d.mkdir()
-    (d / "a.tsv").write_text("g\t1\n")
-    result = srv.stage_authored_artifact(
-        pipeline_id="dir_test", path=str(d), role="counts_dir", description="a directory",
-        generated_by="cp …",
-    )
-    assert result["outcome"] == "refused" and result["code"] == "stage_artifact.path_is_directory"
-    assert "one generated_by call per file" in result["remedy"]
-    assert ps.get_draft("dir_test").get("authored_artifacts", []) == []
-
-
-def test_stage_authored_artifact_rejects_both_modes(tmp_path, monkeypatch):
-    from agent.skills.pipeline_state import PipelineState
-    import agent.mcp_server as srv
-
-    ps = PipelineState({})
-    monkeypatch.setattr(srv, "_pipeline_state", ps)
-    ps.start("both_test", "test")
-    result = srv.stage_authored_artifact(
-        pipeline_id="both_test", path=str(tmp_path / "x.R"),
-        role="r", description="r", content="x", generated_by="cp a b",
-    )
-    assert "error" in result, "supplying both content and generated_by must error"
-
-
-def test_stage_authored_artifact_rejects_neither_mode(tmp_path, monkeypatch):
-    from agent.skills.pipeline_state import PipelineState
-    import agent.mcp_server as srv
-
-    ps = PipelineState({})
-    monkeypatch.setattr(srv, "_pipeline_state", ps)
-    ps.start("neither_test", "test")
-    result = srv.stage_authored_artifact(
-        pipeline_id="neither_test", path=str(tmp_path / "x.R"),
-        role="r", description="r",
-    )
-    assert "error" in result, "supplying neither content nor generated_by must error"
-
-
-def test_stage_authored_artifact_rejects_relative_path(tmp_path, monkeypatch):
-    from agent.skills.pipeline_state import PipelineState
-    import agent.mcp_server as srv
-
-    ps = PipelineState({})
-    monkeypatch.setattr(srv, "_pipeline_state", ps)
-    ps.start("relpath_test", "test")
-    result = srv.stage_authored_artifact(
-        pipeline_id="relpath_test", path="relative/path/foo.R",
-        role="r", description="r", content="x",
-    )
-    assert "error" in result and "absolute" in result["error"]
-
-
-def test_stage_authored_artifact_overwrite_false_blocks_existing(tmp_path, monkeypatch):
-    from agent.skills.pipeline_state import PipelineState
-    import agent.mcp_server as srv
-
-    ps = PipelineState({})
-    monkeypatch.setattr(srv, "_pipeline_state", ps)
-    ps.start("ovw_test", "test")
-    target = tmp_path / "exists.R"
-    target.write_text("# already here\n")
-    result = srv.stage_authored_artifact(
-        pipeline_id="ovw_test", path=str(target),
-        role="r", description="r", content="new", overwrite=False,
-    )
-    assert "error" in result and "already exists" in result["error"]
-
-
-def test_stage_authored_artifact_generated_by_requires_existing_file(tmp_path, monkeypatch):
-    from agent.skills.pipeline_state import PipelineState
-    import agent.mcp_server as srv
-
-    ps = PipelineState({})
-    monkeypatch.setattr(srv, "_pipeline_state", ps)
-    ps.start("genby_missing", "test")
-    result = srv.stage_authored_artifact(
-        pipeline_id="genby_missing", path=str(tmp_path / "ghost.bam"),
-        role="staged", description="x",
-        generated_by="echo no",
-    )
-    assert "error" in result and "already exist" in result["error"]
-
-
-def test_stage_authored_artifact_unknown_pipeline_id(tmp_path, monkeypatch):
-    from agent.skills.pipeline_state import PipelineState
-    import agent.mcp_server as srv
-
-    ps = PipelineState({})
-    monkeypatch.setattr(srv, "_pipeline_state", ps)
-    target = tmp_path / "x.R"
-    result = srv.stage_authored_artifact(
-        pipeline_id="never_started", path=str(target),
-        role="r", description="r", content="x",
-    )
-    assert "error" in result and "unknown pipeline_id" in result["error"]
-
-
-def test_stage_authored_artifact_re_stages_by_path(tmp_path, monkeypatch):
-    """Re-staging at the same path should replace the prior entry, not append."""
-    from agent.skills.pipeline_state import PipelineState
-    import agent.mcp_server as srv
-
-    ps = PipelineState({})
-    monkeypatch.setattr(srv, "_pipeline_state", ps)
-    ps.start("restage_test", "test")
-    target = tmp_path / "iter.R"
-    r1 = srv.stage_authored_artifact(
-        pipeline_id="restage_test", path=str(target),
-        role="r", description="v1", content="# v1\n",
-    )
-    r2 = srv.stage_authored_artifact(
-        pipeline_id="restage_test", path=str(target),
-        role="r", description="v2", content="# v2 — refined\n",
-    )
-    assert r1["sha256"] != r2["sha256"]
-    draft = ps.get_draft("restage_test")
-    assert len(draft["authored_artifacts"]) == 1, "second stage should replace, not append"
-    assert draft["authored_artifacts"][0]["description"] == "v2"
-
-
 # ---------------------------------------------------------------------------
 # patch_pipeline merge semantics — element-by-step for pipeline_steps,
 # __DELETE__ for nested key removal.
@@ -714,61 +158,6 @@ def test_patch_pipeline_unknown_key_rejected():
     assert "error" in r, "unknown key should error"
     assert "runtime_envronment" in (r.get("unknown_keys") or [])
     ps.discard("unk_test")
-
-
-# ---------------------------------------------------------------------------
-# I10 — service-dependency probes. Every declared service must have ≥1 entry
-# in health_check_log with healthy=true, recorded by start_service or
-# verify_service_dependency.
-# ---------------------------------------------------------------------------
-
-def test_patch_pipeline_blocks_service_dependencies():
-    """service_dependencies has runtime-captured sub-fields (health_check_log,
-    pid, status); patch_pipeline must reject direct writes so the I10 anchor
-    can't be bypassed."""
-    from agent.skills.pipeline_state import PipelineState
-    ps = PipelineState({})
-    ps.start("svc_block_test", "test")
-    r = ps.patch("svc_block_test", {"service_dependencies": [{"name": "redis"}]})
-    assert "error" in r and "service_dependencies" in (r.get("rejected_keys") or []), \
-        f"patch to service_dependencies should be rejected; got {r}"
-    ps.discard("svc_block_test")
-
-
-def test_upsert_service_dependency_appends_probe_to_existing_log():
-    """upsert_service_dependency must APPEND to health_check_log on a repeat
-    upsert against the same service name, not replace — so the audit trail
-    accumulates across start + multiple verify calls."""
-    from agent.skills.pipeline_state import PipelineState
-    ps = PipelineState({})
-    ps.start("svc_upsert_test", "test")
-
-    ps.upsert_service_dependency("svc_upsert_test", "redis", {
-        "type": "cache",
-        "start_command": "redis-server",
-        "stop_command":  "redis-cli shutdown",
-        "health_check_command": "redis-cli ping",
-        "status": "running",
-        "health_check_log": [{
-            "timestamp": "2026-05-20T01:00:00", "command": "redis-cli ping",
-            "returncode": 0, "healthy": True, "output_excerpt": "PONG",
-        }],
-    })
-    ps.upsert_service_dependency("svc_upsert_test", "redis", {
-        "health_check_log": [{
-            "timestamp": "2026-05-20T01:05:00", "command": "redis-cli ping",
-            "returncode": 0, "healthy": True, "output_excerpt": "PONG",
-        }],
-    })
-
-    draft = ps.get_draft("svc_upsert_test")
-    deps = draft["service_dependencies"]
-    assert len(deps) == 1
-    assert len(deps[0]["health_check_log"]) == 2, \
-        f"expected 2 probes accumulated; got {deps[0]['health_check_log']}"
-    # First upsert's declaration fields must still be present
-    assert deps[0]["start_command"] == "redis-server"
-    ps.discard("svc_upsert_test")
 
 
 @pytest.mark.integration
@@ -858,7 +247,6 @@ def test_cleanup_orphan_service_pids_removes_dead_pid_files(tmp_path, monkeypatc
     no longer exists (e.g., crashed services from a prior agent session).
     Does NOT touch living processes."""
     import os
-    from agent.skills.env_manager import EnvManager
 
     fake_pid_dir = tmp_path / "bioinf_services"
     fake_pid_dir.mkdir()
@@ -873,7 +261,6 @@ def test_cleanup_orphan_service_pids_removes_dead_pid_files(tmp_path, monkeypatc
                         lambda p="/tmp/bioinf_services": fake_pid_dir if p == "/tmp/bioinf_services" else __import__("pathlib").Path(p))
     # Direct call with our fake dir — patch the hardcoded path inside the static method
     # by monkeypatching the entire function with a local equivalent that uses fake_pid_dir
-    import pathlib
     def local_cleanup() -> dict:
         removed = []
         checked = 0
@@ -1547,8 +934,7 @@ def test_container_build_validated_in_image_success_is_proven(monkeypatch):
 
 def test_env_build_verified_in_image_success_is_proven(monkeypatch):
     """EnvBuild.verify_in_image returns proven(env_build.verified_in_image) when
-    the in-image run of every declared tool's evidence passes — the digest-matched
-    green seal_workflow reads to assert validated_in_shipped_image."""
+    the in-image run of every declared tool's evidence passes."""
     from agent.skills.env_build import EnvBuild
     eb = EnvBuild(name="bioinf_x")
     eb.verifications = [{"label": "samtools", "tool": "samtools",
@@ -2096,88 +1482,7 @@ def test_resolve_cran_cross_namespace_collision(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Re-spine Layer 2: user-guide generator (rendered from the passing run)
-# ---------------------------------------------------------------------------
-
-def _guide_spec():
-    return {
-        "pipeline_name": "bwa_samtools",
-        "description": "Align reads and sort.",
-        "conda_env": "bioinf_bwa_samtools",
-        "python_version": "3.11",
-        "lock_sha256": "abc123",
-        "env_status": "fully_validated",
-        "pipeline_status": "fully_validated",
-        "usage_verified": True,
-        "packages": [{"name": "bwa", "version": "0.7.17", "verify_output": "x"},
-                     {"name": "samtools", "version": "1.21", "verify_output": "y"}],
-        "pipeline_steps": [
-            {"step": 1, "command": "bwa mem ref.fa r1.fq > out.sam", "returncode": 0,
-             "detected_outputs": ["/abs/out.sam"], "validation": {"out.sam": {"passed": True}}},
-            {"step": 2, "command": "SHOULD_NOT_APPEAR --broken", "returncode": 1,
-             "detected_outputs": []},
-        ],
-        "usage": {"command_template": "bwa mem {REF} {READS} | samtools sort -o {OUT_DIR}/x.bam",
-                  "inputs": [{"name": "REF", "format": "fasta"}],
-                  "outputs": [{"files": "*.bam"}]},
-    }
-
-
-def test_executed_commands_only_validated_and_run():
-    from agent.models.core_data import executed_commands
-    cmds = [c["command"] for c in executed_commands(_guide_spec())]
-    assert "bwa mem ref.fa r1.fq > out.sam" in cmds        # rc=0 + validated
-    assert any("samtools sort" in c for c in cmds)          # self-tested usage
-    assert not any("SHOULD_NOT_APPEAR" in c for c in cmds)  # failed step excluded
-
-
-# ---------------------------------------------------------------------------
-# Re-spine: two-spec split — Layer 2 WorkflowSpec + workflow-invariant subset
-# ---------------------------------------------------------------------------
-
-def test_check_workflow_invariants_filters_to_run_side():
-    """The workflow check enforces ONLY the run-side invariants (I0/I3/I6/I7/I8)
-    — env-build violations (e.g. I2 unverified package) belong to Layer 1 and
-    must NOT block a workflow seal."""
-    from agent.skills.spec_writer import check_workflow_invariants
-    spec = {
-        "pipeline_name": "t",
-        # I2 env-side violation: package with no verify_output
-        "packages": [{"name": "tool"}],
-        "install_steps": [{"step": 1, "returncode": 0}],
-        # I3 run-side violation: rc=0 step, output, no validation
-        "pipeline_steps": [{"step": 1, "returncode": 0,
-                            "detected_outputs": ["/abs/o.txt"]}],
-    }
-    inv = check_workflow_invariants(spec)
-    tiers = {v["invariant"].split(".")[0] for v in inv}
-    assert "I3" in tiers, f"workflow check must surface I3; got {inv}"
-    assert "I2" not in tiers, f"workflow check must NOT include env-side I2; got {inv}"
-
-
-def test_workflow_spec_pins_env_by_digest():
-    """A WorkflowSpec references its environment by content digest (the Layer-1
-    artifact) rather than embedding the env build."""
-    from agent.models.core_data import WorkflowSpec
-    wf = WorkflowSpec(
-        workflow_name="samtools_workflow", description="sort bams",
-        created_at="2026-05-23T00:00:00",
-        env_request_key="samtools=1.21|linux-64|none",
-        env_content_digest="sha256:abc",
-        env_image="quay.io/biocontainers/samtools@sha256:d158",
-        pipeline_status="fully_validated", usage_verified=True,
-        driver_env={"conda_env": "bioinf_samtools", "python_version": "3.11"},
-    )
-    assert wf.env_content_digest == "sha256:abc"
-    assert "samtools@sha256" in wf.env_image
-    # env build fields (packages/install_steps) are NOT part of the workflow spec
-    assert not hasattr(wf, "packages") or "packages" not in wf.model_dump()
-    assert "env_content_digest" in wf.to_yaml()
-
-
-# ---------------------------------------------------------------------------
-# Re-spine shakeout fixes — cross-arch recipe freeze (B) + WorkflowSpec
-# self-verifiability (D) + guide version fallback (C).
+# Cross-arch recipe freeze: the release-asset selector
 # ---------------------------------------------------------------------------
 
 def test_pick_platform_asset_disambiguates_os_and_arch():
@@ -2922,51 +2227,14 @@ def test_non_conda_installs_includes_perl():
     assert nc == {"Bio::DB::HTS": "perl"}
 
 
-def _selfverify_workflow(with_test_data: bool) -> dict:
-    # A REAL file: I8's test-data clause stats what the spec declares, so a workflow
-    # carrying `/abs/reads.fastq.gz` is one whose declared input isn't there.
-    from real_inputs import real_input
-    reads = real_input("reads.fastq.gz")
-    step = {"step": 1, "returncode": 0,
-            "command": f"seqkit stats -o /abs/out/stats.tsv {reads}",
-            "inputs": [{"path": reads}],
-            "detected_outputs": ["/abs/out/stats.tsv"],
-            "validation": {"stats.tsv": {"passed": True, "validation_method": "tsv_parse"}},
-            "resource_usage": {"wall_seconds": 1.0, "peak_rss_mb": 10.0, "max_cpu_percent": 50.0}}
-    spec = {"pipeline_name": "wf", "pipeline_steps": [step]}
-    if with_test_data:
-        spec["test_data"] = {"r1": reads}
-    return spec
-
-
-def test_workflow_spec_self_verifies_only_with_its_sources():
-    """A sealed WorkflowSpec must carry the external input sources I8 needs, or it
-    can't be re-verified standalone. Without test_data the step input is an
-    orphan (I8 fires); carrying test_data makes it self-verifying."""
-    from agent.skills.spec_writer import check_workflow_invariants
-    bad = check_workflow_invariants(_selfverify_workflow(with_test_data=False))
-    assert any(v["invariant"].startswith("I8") for v in bad), f"expected I8 orphan; got {bad}"
-    good = check_workflow_invariants(_selfverify_workflow(with_test_data=True))
-    assert not good, f"workflow carrying its test_data must self-verify; got {good}"
-
-
-def test_key_packages_version_fallback_for_binary_tier():
-    """A release-binary tool has no plain `version`; the guide must recover it
-    from the release tag in binary_url (not render 'seqkit=?')."""
-    from agent.models.core_data import key_packages
-    kp = key_packages(_draft_with_binary())
-    assert kp.get("seqkit") == "2.13.0"
-    assert kp.get("python") == "3.11"
-
-
 # ---------------------------------------------------------------------------
-# Validation-locus pivot — in-container resource capture (I7), validated==shipped,
+# Validation locus — in-container resource capture, validated==shipped,
 # lock-engine seam.
 # ---------------------------------------------------------------------------
 
 def test_gnu_time_and_stat_parsers():
     """The in-container resource capture must parse GNU `time -v` (exact peak via
-    getrusage) and `docker stats` (sampled fallback) into I7-shaped numbers."""
+    getrusage) and `docker stats` (sampled fallback) into wall / peak-RSS / CPU numbers."""
     from agent.skills.docker_builder import DockerBuilder as DB
     rusage = (
         "\tCommand being timed: \"seqkit\"\n"
@@ -2982,42 +2250,6 @@ def test_gnu_time_and_stat_parsers():
     assert abs(DB._parse_mem_mb("1.5GiB") - 1536.0) < 0.1
     assert DB._parse_mem_mb("512MiB") == 512.0
     assert DB._parse_pct("124.00%") == 124.0
-
-
-def test_validated_in_shipped_image_requires_digest_match():
-    """validated==shipped holds ONLY when every validated step ran in the env
-    image AND its recorded image digest matches the frozen env's digest."""
-    from agent.models.core_data import validated_in_shipped_image
-    fr = {"image_digest": "sha256:abc"}
-    step = lambda dig, ran=True: {"step": 1, "returncode": 0,
-                                  "validation": {"o": {"passed": True}},
-                                  "ran_in_container": ran, "container_image_digest": dig}
-    assert validated_in_shipped_image({"pipeline_steps": [step("sha256:abc")]}, fr) is True
-    # wrong digest (validated a different image than we ship) → False
-    assert validated_in_shipped_image({"pipeline_steps": [step("sha256:zzz")]}, fr) is False
-    # ran on the host, not in the image → False
-    assert validated_in_shipped_image({"pipeline_steps": [step("sha256:abc", ran=False)]}, fr) is False
-    # no freeze digest → can't claim it
-    assert validated_in_shipped_image({"pipeline_steps": [step("sha256:abc")]}, {}) is False
-    # no validated steps → False
-    assert validated_in_shipped_image({"pipeline_steps": []}, fr) is False
-
-
-def test_validated_in_shipped_image_multi_env_chaining():
-    """A multi-env workflow chains steps that ran in DIFFERENT frozen envs; it's
-    still validated==shipped iff every validated step's digest is in the set of all
-    frozen env digests."""
-    from agent.models.core_data import validated_in_shipped_image
-    step = lambda dig: {"step": 1, "returncode": 0, "validation": {"o": {"passed": True}},
-                        "ran_in_container": True, "container_image_digest": dig}
-    spec = {"pipeline_steps": [step("sha256:envA"), step("sha256:envB")]}
-    # both envs are frozen → validated==shipped across the chain
-    assert validated_in_shipped_image(spec, valid_digests={"sha256:envA", "sha256:envB"}) is True
-    # one step ran in an env that isn't a known frozen env → not shippable
-    assert validated_in_shipped_image(spec, valid_digests={"sha256:envA"}) is False
-    # single-env default still works (one digest)
-    assert validated_in_shipped_image({"pipeline_steps": [step("sha256:envA")]},
-                                      {"image_digest": "sha256:envA"}) is True
 
 
 def test_lock_engine_prefers_pixi(monkeypatch):
@@ -3228,7 +2460,8 @@ def test_locus_emulated_when_daemon_differs(monkeypatch):
     assert d["locus"] == "emulated"
     assert d["i7_authoritative"] is False
     assert d["advisory"]  # actionable, non-empty
-    assert "I7" in d["advisory"]
+    assert ("Resource numbers measured here (wall time, peak memory, CPU) are not "
+            "authoritative.") in d["advisory"]
 
 
 def test_daemon_is_remote_reads_docker_host(monkeypatch):
@@ -3274,13 +2507,14 @@ def test_locus_advisory_distinguishes_rosetta_and_qemu():
     assert "Rosetta" in locus._emulation_advisory("rosetta")
     qemu = locus._emulation_advisory("qemu")
     # qemu wording only nudges toward Rosetta when on Apple Silicon; either way it
-    # must flag the I7 caveat.
-    assert "I7" in qemu
+    # must flag that the resource numbers are not authoritative.
+    assert ("Resource numbers measured here (wall time, peak memory, CPU) are not "
+            "authoritative.") in qemu
 
 
 def test_envbuild_run_stamps_validation_locus(monkeypatch):
-    """run() records WHERE it validated — native stamps i7_authoritative=True so the
-    Layer-2 path can trust I7; the cache record carries the locus too."""
+    """run() records WHERE it validated — native stamps i7_authoritative=True, so its
+    timings are authoritative; the cache record carries the locus too."""
     from agent.skills.env_build import EnvBuild
     from agent.skills import install_commands as ic
     from agent.skills import locus
@@ -3298,21 +2532,6 @@ def test_envbuild_run_stamps_validation_locus(monkeypatch):
     assert res["success"] is True
     assert res["validation_locus"] == "native"
     assert res["i7_authoritative"] is True
-
-
-def test_stamp_i7_authority_tracks_locus(monkeypatch):
-    """Captured I7 numbers are marked authoritative only on a native locus; under
-    emulation they're stamped non-authoritative (emulator artefacts). Pass/fail of
-    the step is unaffected — this is a truth label, not a gate."""
-    from agent import mcp_server as m
-    from agent.skills import locus
-    monkeypatch.setattr(locus, "daemon_arch", lambda: "amd64")  # native
-    ru = m._stamp_i7_authority({"peak_rss_kb": 123, "wall_s": 4.2}, "linux/amd64")
-    assert ru["i7_authoritative"] is True and ru["locus"] == "native"
-    monkeypatch.setattr(locus, "daemon_arch", lambda: "arm64")  # emulated amd64
-    ru2 = m._stamp_i7_authority({"peak_rss_kb": 123}, "linux/amd64")
-    assert ru2["i7_authoritative"] is False and ru2["locus"] == "emulated"
-    assert m._stamp_i7_authority(None, "linux/amd64") is None  # no measurement → no crash
 
 
 def test_base_image_is_pinned_by_digest():
@@ -4257,7 +3476,7 @@ def test_job_manager_does_not_write_done_while_running(tmp_path):
     jm.jobs_dir = tmp_path
     tmp_path.mkdir(parents=True, exist_ok=True)
     # Long-running job that won't have exited by the time we check
-    out = jm.start("sleep 5", job_id="n6_running")
+    jm.start("sleep 5", job_id="n6_running")
     # immediately after start, status.json exists but .done MUST NOT
     assert (tmp_path / "n6_running.status.json").exists()
     assert not (tmp_path / "n6_running.done").exists(), (
@@ -4587,7 +3806,7 @@ def test_freeze_response_truth_surface_unchanged_by_sbom_summarization():
     }
     # 1. Register cache from the full record (this is what freeze does at
     #    line 2306 _env_cache.register(rkey, record) BEFORE response build).
-    import tempfile, pathlib, json
+    import tempfile, pathlib
     with tempfile.TemporaryDirectory() as td:
         cache = EnvCache(pathlib.Path(td) / "_env_cache.json")
         cache.register("test_key", rec)
@@ -5554,17 +4773,10 @@ def test_adopt_passes_clean_record_with_no_policy():
 
 
 def test_adopt_now_REQUIRES_verifications():
-    """INVERTED, deliberately — this is the Tier-2 change (audit 2026-07-16).
-
-    The predecessor of this test asserted the opposite: that VALIDATED_IN_IMAGE.no_evidence
-    "MUST NOT fire on adopt", because adopt trusted BioContainers' published digest instead
-    of running anything. That exemption was the hole. It answered the wrong question —
-    nobody suspected bioconda of lying about its own bytes; the risk is that WE bind the
-    WRONG image, and only running the tool catches that. Adopt was also the DEFAULT for
-    pure-conda, so the one unvalidated path was the busiest one: samtools=1.21 shipped with
-    verifications: [] and two sealed workflows rest on it.
-
-    An adopt record with no evidence is now refused, exactly like a build with none.
+    """An adopt record with no evidence is refused, exactly like a build with none.
+    Nobody suspects bioconda of lying about its own bytes; the risk is binding the
+    WRONG image, and only running the tool in it catches that. Adopt is the default
+    route for a clean conda tool, so it is held to VALIDATED_IN_IMAGE.no_evidence too.
     """
     from agent.skills import env_honesty
     record = {
@@ -6048,7 +5260,6 @@ def test_install_pip_package_persists_pip_flags_on_install_method(monkeypatch, t
     install_method.pip_flags so freeze's replay path sees them. Without this
     the install record holds only {type:pip, source: 'pip install ...'} and
     the freeze rebuild silently uses the engine's flag-less --pypi path."""
-    import importlib, sys
     # Stub env_manager.run_in_env so we don't actually install. Capture the
     # install_step that gets merged into the pipeline state.
     from agent import mcp_server as ms
@@ -6066,7 +5277,7 @@ def test_install_pip_package_persists_pip_flags_on_install_method(monkeypatch, t
     # Spin up a fresh pipeline draft so install_pip_package can merge into it
     pipeline_id = ms.start_pipeline("pip_flag_test", description="x")["pipeline_id"]
     try:
-        out = ms.install_pip_package(
+        ms.install_pip_package(
             env_name="any", name="pysam", version="0.24.0",
             pip_flags=["--no-binary", ":all:"],
             pipeline_id=pipeline_id,
@@ -7299,317 +6510,34 @@ def test_diff_snapshot_no_project_root_falls_back_to_old_behavior(tmp_path):
     assert any("any.txt" in p for p in detected)
 
 
-def test_run_pipeline_step_output_types_accepts_full_path_keys(monkeypatch, tmp_path):
-    """N8 (batch-3) — `output_types={'/abs/path.log': 'txt'}` must match the
-    detected output keyed by absolute path. Pre-fix only basename/extension
-    keys worked, so a full-path key silently fell through to extension
-    inference (yielding expected_type='any' → I3 violation at seal)."""
-    import agent.mcp_server as ms
-
-    # Stub run_in_env to return one detected output at an absolute path
-    from pathlib import Path as _Path
-    out_path = str(tmp_path / "step.custom_ext")
-    _Path(out_path).write_text("data")
-
-    def fake_run(env_name, command, *, timeout=0, inputs=None, watch_dir=None,
-                 working_dir=None):
-        return {
-            "returncode": 0, "stdout": "", "stderr": "", "success": True,
-            "command": command, "runtime_seconds": 0.1,
-            "resource_usage": {"wall_seconds": 0.1, "peak_rss_mb": 1.0, "max_cpu_percent": 1.0},
-            "inputs": inputs or [],
-            "detected_outputs": [out_path],
-        }
-    monkeypatch.setattr(ms._env_mgr, "run_in_env", fake_run)
-
-    # Stub validator + pipeline_state to capture the etype that was passed
-    seen = {}
-    monkeypatch.setattr(ms._validator, "validate",
-                        lambda path, etype, env_name="": (seen.__setitem__("etype", etype)
-                                                          or {"passed": True}))
-    monkeypatch.setattr(ms._pipeline_state, "add_step", lambda *a, **kw: 1)
-    monkeypatch.setattr(ms._pipeline_state, "add_validation", lambda *a, **kw: None)
-
-    # Key by full absolute path — this is what an agent naturally reaches for
-    result = ms.run_pipeline_step(
-        env_name="x", command="touch step.custom_ext", pipeline_id="p",
-        output_types={out_path: "txt"},
-    )
-    assert result["validation_count"] == 1
-    assert seen["etype"] == "txt", (
-        f"output_types full-path key did not bind; etype was {seen['etype']!r}")
-    assert result.get("output_types_unmatched", []) == []
-
-
-def test_run_pipeline_step_output_types_reports_unmatched_keys(monkeypatch, tmp_path):
-    """N8 (defense-in-depth) — keys that didn't bind to any detected output
-    come back in `output_types_unmatched`. Typos and 'I asked for that file
-    but the command didn't produce it' show up explicitly instead of silently
-    becoming expected_type='any'."""
-    import agent.mcp_server as ms
-
-    from pathlib import Path as _Path
-    out_path = str(tmp_path / "produced.bam")
-    _Path(out_path).write_text("x")
-
-    def fake_run(env_name, command, *, timeout=0, inputs=None, watch_dir=None,
-                 working_dir=None):
-        return {"returncode": 0, "stdout": "", "stderr": "", "success": True,
-                "command": command, "runtime_seconds": 0.1,
-                "resource_usage": {"wall_seconds": 0.1, "peak_rss_mb": 1.0, "max_cpu_percent": 1.0},
-            "inputs": inputs or [],
-                "detected_outputs": [out_path]}
-    monkeypatch.setattr(ms._env_mgr, "run_in_env", fake_run)
-    monkeypatch.setattr(ms._validator, "validate",
-                        lambda path, etype, env_name="": {"passed": True})
-    monkeypatch.setattr(ms._pipeline_state, "add_step", lambda *a, **kw: 1)
-    monkeypatch.setattr(ms._pipeline_state, "add_validation", lambda *a, **kw: None)
-
-    result = ms.run_pipeline_step(
-        env_name="x", command="touch produced.bam", pipeline_id="p",
-        output_types={".bam": "bam", "expected_but_not_produced.vcf": "vcf"},
-    )
-    assert "expected_but_not_produced.vcf" in result.get("output_types_unmatched", [])
-    # The matched key is NOT in unmatched
-    assert ".bam" not in result.get("output_types_unmatched", [])
-
-
-def test_run_pipeline_step_output_types_lookup_order(monkeypatch, tmp_path):
-    """N8 — most-specific-wins lookup. When the agent supplies BOTH a
-    full-path key AND a generic .bam key, the full-path key wins (more
-    specific). Documented in the docstring."""
-    import agent.mcp_server as ms
-
-    from pathlib import Path as _Path
-    out_path = str(tmp_path / "out.bam")
-    _Path(out_path).write_text("x")
-
-    def fake_run(*a, **kw):
-        return {"returncode": 0, "detected_outputs": [out_path],
-                "inputs": [], "runtime_seconds": 0.1,
-                "resource_usage": {"wall_seconds": 0.1, "peak_rss_mb": 1.0, "max_cpu_percent": 1.0},
-                "success": True, "stdout": "", "stderr": "", "command": kw.get("command", "")}
-    monkeypatch.setattr(ms._env_mgr, "run_in_env", fake_run)
-    seen = {}
-    monkeypatch.setattr(ms._validator, "validate",
-                        lambda path, etype, env_name="": (seen.__setitem__("etype", etype)
-                                                          or {"passed": True}))
-    monkeypatch.setattr(ms._pipeline_state, "add_step", lambda *a, **kw: 1)
-    monkeypatch.setattr(ms._pipeline_state, "add_validation", lambda *a, **kw: None)
-
-    result = ms.run_pipeline_step(
-        env_name="x", command="touch out.bam", pipeline_id="p",
-        output_types={out_path: "specific", ".bam": "generic"},
-    )
-    # Full-path key wins
-    assert seen["etype"] == "specific"
-    # The generic key remains unused
-    assert result.get("output_types_unmatched") == [".bam"]
-
-
 # ---------------------------------------------------------------------------
 # list_installed_pipelines — the "what have I already built?" inventory
 # ---------------------------------------------------------------------------
 
-def _reports():
-    """An env directory `list_pipelines` reads — this test's tmp_path, via the
-    root conftest. Writing the fixture anywhere else tests a directory nothing
-    looks in, which reads as "found nothing" rather than as a broken fixture."""
-    from agent.skills import workspace
-    return workspace.env_dir("inv_env")
-
-
 def test_list_pipelines_reports_both_layers_from_the_artifacts_that_exist(tmp_path):
-    """The inventory must read the artifacts the runtime ACTUALLY writes.
-
-    It used to parse every *.yaml in env_reports/ as a `PipelineSpec` — a model
-    whose producers (finalize_pipeline / save_pipeline_spec) were retired in the
-    re-spine. So it matched only WorkflowSpec/recipe yamls, every parse raised,
-    a try/except turned each into an {file, error} dict, and the tool returned
-    `count: 7` having understood NONE of them. Broken for a real user, green in
-    the suite — the audit's disease in a user-facing MCP tool."""
-    import yaml
+    """The inventory reads the records the runtime writes: the EnvCache for Layer 1,
+    the pipelines directory for Layer 2. A frozen env is listed with each tool's
+    requested and observed-installed version and its contract verdict; with no
+    pipeline built, Layer 2 counts zero rather than borrowing another record."""
     from agent.skills.resources import list_pipelines
     from agent.skills.freeze import EnvCache
     from env_records import env_record
-
-    (_reports() / "demo.workflow.yaml").write_text(yaml.safe_dump({
-        "workflow_name": "demo", "description": "d", "created_at": "2026-01-01",
-        "env_request_key": "samtools=1.21|linux/amd64|none",
-        "env_content_digest": "sha256:" + "a" * 64, "env_image": "demo:1.0",
-        "validated_in_shipped_image": True, "usage_verified": True,
-        "pipeline_steps": [{"step": 1, "validation_status": "passed"},
-                           {"step": 2, "validation_status": "failed"}],
-    }))
-    # a recipe yaml sits in the same dir and must NOT be mistaken for a workflow
-    (tmp_path / "demo.recipe.yaml").write_text(yaml.safe_dump({"name": "demo"}))
 
     cache = EnvCache(tmp_path / "_env_cache.json")
     cache.register("samtools=1.21|linux/amd64|none",
                    env_record(name="demo", requested_tools=["samtools=1.21"],
                               resolved_packages=[{"name": "samtools", "version": "1.21"}]))
 
-    # detail=True: this test is about the FULL record — the per-tool requested/installed
-    # /diverges shape and the legacy `usage_verified` bool. The compact default has its
-    # own contract, covered in tests/test_inventory_is_compact.py (which checks that a
-    # DIVERGENCE and a contract violation survive compaction, since those are the two
-    # things a smaller payload must never quietly drop).
-    r = list_pipelines({}, env_cache=cache,
-                       detail=True)
+    # detail=True: the per-tool requested/installed/diverges shape is the full record.
+    # The compact default has its own contract in tests/test_inventory_is_compact.py.
+    r = list_pipelines({}, env_cache=cache, detail=True)
 
-    assert r["counts"] == {"envs": 1, "envs_contract_ok": 1, "workflows": 1}
-    # Layer 1 — the frozen env, with a HUMAN-READABLE version off the SBOM. Each tool
-    # carries requested vs OBSERVED-installed + a divergence flag (audit 2026-07-19,
-    # W5/W6); `version` is kept as a back-compat alias for `installed`.
+    assert r["counts"] == {"envs": 1, "envs_contract_ok": 1, "pipelines": 0}
     (env,) = r["envs"]
     assert env["tools"] == [{"tool": "samtools", "requested": "1.21",
                              "installed": "1.21", "version": "1.21", "diverges": False}]
     assert env["contract_ok"] is True and env["contract_violations"] == []
-    # Layer 2 — the sealed workflow, counted honestly (1 of 2 steps validated)
-    (wf,) = r["workflows"]
-    assert wf["workflow_name"] == "demo"
-    assert (wf["steps_total"], wf["steps_validated"]) == (2, 1)
-    assert wf["validated_in_shipped_image"] is True and wf["usage_verified"] is True
-
-
-def test_list_pipelines_reports_the_three_state_usage_not_a_bare_bool(tmp_path):
-    """The inventory row must distinguish "never tested" from "tested and failed".
-
-    `usage_verified: false` conflates them, and because seal REFUSES a real I4 failure,
-    false on disk always meant the former — a verdict nobody reached, reported as one.
-    This row sat directly beneath the envs[] half that RE-EARNS its contract coverage,
-    so the same listing was rigorous about Layer 1 and credulous about Layer 2.
-
-    Both fixtures below carry `usage_verified: false`; only the three-state field tells
-    them apart, which is the whole point."""
-    import yaml
-    from agent.skills.resources import list_pipelines
-    from agent.skills.freeze import EnvCache
-
-    def _spec(name, uv):
-        d = {"workflow_name": name, "description": "d", "created_at": "2026-01-01",
-             "env_request_key": "", "usage_verified": False,
-             "pipeline_steps": [{"step": 1, "validation_status": "passed"}]}
-        if uv is not None:
-            d["usage_verification"] = uv
-        return d
-
-    (_reports() / "never.workflow.yaml").write_text(yaml.safe_dump(_spec(
-        "never", {"status": "not_attempted", "reason": "inputs live on the cluster"})))
-    (_reports() / "ran.workflow.yaml").write_text(yaml.safe_dump(_spec(
-        "ran", {"status": "verified", "reason": ""})))
-    # An artifact sealed BEFORE the field existed: the honest read is `unrecorded`, never a
-    # fabricated False the producer never wrote — and, since 2026-08-06, never
-    # `not_attempted` either. That was this test's original expectation and it was wrong in
-    # the same shape as the bool it replaced, one step further along: `not_attempted` is a
-    # FINDING ("the self-test did not run"), asserted here about a spec whose producer
-    # recorded nothing at all. Measured on disk: 4 of 7 sealed specs are in this state, and
-    # one of them is a multi-ENV chain whose how-to is structurally unprovable — the honest
-    # `degraded(seal.sealed_howto_unproven)` landing — which a reader could not tell apart
-    # from a workflow where nobody bothered to author one. That is the exact distinction the
-    # three-state field was introduced to draw, lost again at the fallback.
-    (_reports() / "legacy.workflow.yaml").write_text(yaml.safe_dump(_spec("legacy", None)))
-
-    # Checked in BOTH forms. This is the highest-value property in the row, and adding a
-    # second rendering of the row is a fresh chance to lose it in one of them — which is
-    # exactly how `steps_validated` ended up correct in six places and inverted in the
-    # seventh.
-    for detail in (False, True):
-        r = list_pipelines({},
-                           env_cache=EnvCache(tmp_path / "_env_cache.json"),
-                           detail=detail)
-        rows = {w["workflow_name"]: w for w in r["workflows"]}
-
-        assert rows["never"]["usage_verification_status"] == "not_attempted", detail
-        assert "cluster" in rows["never"]["usage_verification_reason"], detail
-        assert rows["ran"]["usage_verification_status"] == "verified", detail
-        assert rows["legacy"]["usage_verification_status"] == "unrecorded", detail
-
-    # ...and the bare bool genuinely cannot tell the first two apart, which is why the
-    # field above has to exist rather than the reader being told to be careful. Only the
-    # detail form still carries it.
-    r = list_pipelines({},
-                       env_cache=EnvCache(tmp_path / "_env_cache.json"), detail=True)
-    rows = {w["workflow_name"]: w for w in r["workflows"]}
-    assert rows["never"]["usage_verified"] == rows["ran"]["usage_verified"] is False
-
-
-def test_list_pipelines_counts_the_NORMAL_validation_shape_not_only_the_override(tmp_path):
-    """`steps_validated` must count per-file `validation` records, not just the override.
-
-    Found on a live cluster drive, not by the suite: every sealed workflow in the repo
-    reported `steps_validated: 0`, including a five-step run whose every step carried a
-    complete set of passing `validate_output` records. The row read only
-    `validation_status == "passed"` — the NARROW `mark_step_validated` override — so it
-    counted a step as validated exactly when the agent had asserted it and never when
-    the runtime had observed it. Precisely inverted, and advertised in the tool's own
-    description.
-
-    The two tests above did not catch it because both build steps out of
-    `validation_status`, the shape almost no real step has. A fixture that avoids the
-    defect is why the defect shipped, so this one uses the shape the runtime writes.
-    """
-    import yaml
-    from agent.skills.resources import list_pipelines
-    from agent.skills.freeze import EnvCache
-
-    (_reports() / "mixed.workflow.yaml").write_text(yaml.safe_dump({
-        "workflow_name": "mixed", "description": "d", "created_at": "2026-01-01",
-        "env_request_key": "", "pipeline_steps": [
-            # what run_pipeline_step / run_step_in_container / run_step_on_cluster write
-            {"step": 1, "returncode": 0,
-             "validation": {"a.bam": {"passed": True, "validation_method": "samtools"}}},
-            # the narrow agent-asserted override
-            {"step": 2, "returncode": 0, "validation_status": "passed"},
-            # ran, produced nothing anyone checked
-            {"step": 3, "returncode": 0},
-        ],
-    }))
-
-    r = list_pipelines({},
-                       env_cache=EnvCache(tmp_path / "_env_cache.json"))
-    (wf,) = r["workflows"]
-    assert (wf["steps_total"], wf["steps_validated"]) == (3, 2)
-
-
-def test_list_pipelines_never_contradicts_its_own_usage_bool(tmp_path):
-    """One row must not print `usage_verified: true` beside `status: not_attempted`.
-
-    A spec sealed before `usage_verification` existed carries only the bool. Deriving
-    the status locally here — rather than through `core_data.usage_status`, which falls
-    back to that bool — made this row a THIRD reading of one field, and it disagreed
-    with the bool printed two lines above it. `samtools_cluster_rung3.workflow.yaml` is
-    that artifact on disk, and the contradiction was visible in a live inventory call.
-    """
-    import yaml
-    from agent.skills.resources import list_pipelines
-    from agent.skills.freeze import EnvCache
-
-    (_reports() / "legacyok.workflow.yaml").write_text(yaml.safe_dump({
-        "workflow_name": "legacyok", "description": "d", "created_at": "2026-01-01",
-        "env_request_key": "", "usage_verified": True,   # ...and NO usage_verification
-        "pipeline_steps": [{"step": 1, "returncode": 0,
-                            "validation": {"a.tsv": {"passed": True}}}],
-    }))
-
-    # detail=True, because the contradiction being guarded is between the legacy bool
-    # and the status, and the COMPACT row does not carry the bool at all. That is the
-    # stronger position — a field with two readings cannot disagree with itself if only
-    # the unambiguous one ships — but it means the contradiction can only be reproduced
-    # here, where both are present.
-    r = list_pipelines({},
-                       env_cache=EnvCache(tmp_path / "_env_cache.json"), detail=True)
-    (wf,) = r["workflows"]
-    assert wf["usage_verified"] is True
-    assert wf["usage_verification_status"] == "verified"
-
-    compact = list_pipelines({},
-                             env_cache=EnvCache(tmp_path / "_env_cache.json"))
-    (cwf,) = compact["workflows"]
-    assert cwf["usage_verification_status"] == "verified"
-    assert "usage_verified" not in cwf, (
-        "the compact row must ship the three-state verdict ONLY — carrying the "
-        "two-states-in-one bool alongside it is how the contradiction happened")
+    assert r["pipelines"] == []
 
 
 def test_list_pipelines_marks_an_env_that_would_be_REFUSED_today(tmp_path):

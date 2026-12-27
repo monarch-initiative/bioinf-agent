@@ -1,15 +1,12 @@
 """
-The falsifier-drive fix sites (FD1–FD7 + the I4 host-fallback question), pinned.
+Fix sites for three ways a result can misstate what was observed, pinned.
 
-Two drives (DESeq2 → sealed proven; Exomiser + 37 GB cluster data → sealed
-degraded-honest) produced seven findings and one open question. None forced a change
-to `agent/skills/invariants.py` — every defect was primitive-level, renderer-level,
-or a protocol paper-cut. Each test here pins the FIX to the failure that was actually
-observed, so the class cannot quietly return.
+A registry probe that errored is not a registry miss; a library load followed by a
+call is a run while a bare load only finds the tool; and a phenopacket's subject id
+reaches the VCF sample column verbatim, with any forced rewrite disclosed.
 """
 from __future__ import annotations
 
-import textwrap
 from pathlib import Path
 
 import pytest
@@ -95,48 +92,6 @@ class TestEvidenceKindLoadThenWork:
         assert evidence_kind("Rscript -e 'library(DESeq2); dds <- DESeq(dds)'", "bioconductor-deseq2") == EVIDENCE_RAN
 
 
-# ─────────────────────────── FD3 — both truths on the dashboard headline ────────────
-
-def _sealed_spec(failed_step: bool, usage_verified: bool) -> dict:
-    steps = [{
-        "step": 1, "tool": "t", "returncode": 0,
-        "resource_usage": {"wall_seconds": 1.0, "peak_rss_mb": 1.0,
-                           "max_cpu_percent": 1.0, "locus": "host"},
-        "validation": {"/x/out.tsv": {"passed": True}},
-        "detected_outputs": ["/x/out.tsv"],
-    }]
-    if failed_step:
-        steps.insert(0, {"step": 0, "tool": "t", "returncode": 1,
-                         "detected_outputs": [], "validation": {}})
-    spec = {
-        "workflow_name": "fd3_probe",
-        "created_at": "2026-09-15T00:00:00+00:00",
-        "pipeline_steps": steps,
-        "usage": {"command_template": "t {IN} > {OUTPUT_DIR}/out.tsv",
-                  "description": "d", "inputs": [], "outputs": []},
-    }
-    if usage_verified:
-        spec["usage_verification"] = {"status": "verified", "trial_count": 1,
-                                      "passed": 1, "trials": []}
-    return spec
-
-
-class TestDashboardHeadlineBothTruths:
-    def test_failed_iteration_does_not_outvote_a_proven_howto(self):
-        from agent.skills.run_dashboard_html import render_run_dashboard_html
-        html = render_run_dashboard_html(_sealed_spec(failed_step=True, usage_verified=True))
-        assert "do not run this as-is" not in html, (
-            "the drive-1 page led with 'do not run this as-is' over a workflow whose "
-            "how-to the seal had just proven (FD3)")
-        assert "how-to proven by the validated steps" in html
-        assert "failed iteration step(s)" in html, "the failed steps must stay visible"
-
-    def test_without_a_proven_howto_failed_still_headlines_do_not_run(self):
-        from agent.skills.run_dashboard_html import render_run_dashboard_html
-        html = render_run_dashboard_html(_sealed_spec(failed_step=True, usage_verified=False))
-        assert "do not run this as-is" in html
-
-
 # ─────────────────────────── FD4 — the sample name is the subject id ────────────────
 
 def _write_ppkt_meta(tmp_path: Path, subject_id: str) -> dict:
@@ -188,127 +143,3 @@ class TestVcfSampleNameVerbatim:
         assert r["success"], r
         assert r["sample_id"] == "bad_id"
         assert "sample_id_note" in r, "a forced rewrite must be disclosed, never silent"
-
-
-# ─────────────────────────── FD5 — a producer registers its own output ──────────────
-
-class _StubPipelineState:
-    def __init__(self):
-        self.artifacts: list = []
-    def add_authored_artifact(self, pipeline_id, artifact):
-        if pipeline_id != "known":
-            return None
-        self.artifacts.append(artifact)
-        return len(self.artifacts) - 1
-
-
-class TestProducerRegistersItsOutput:
-    def test_record_generated_artifact_anchors_the_file(self, tmp_path, monkeypatch):
-        from agent.mcp_tools import workflow_tools
-        from agent import mcp_server as _ms
-        stub = _StubPipelineState()
-        monkeypatch.setattr(_ms, "_pipeline_state", stub, raising=False)
-        f = tmp_path / "x.vcf"
-        f.write_bytes(b"##fileformat=VCFv4.2\n")
-        idx, art = workflow_tools.record_generated_artifact(
-            "known", str(f), "test_input", "d", "phenopacket_to_vcf(...)")
-        assert idx == 0
-        assert art["sha256"] and art["size_bytes"] == f.stat().st_size
-        assert art["generated_by"].startswith("phenopacket_to_vcf")
-
-    def test_stage_authored_artifact_generated_by_mode_is_the_same_implementation(self):
-        # identity at the source level: the generated_by branch must call the helper,
-        # not re-spell the record construction (the drift this repo keeps paying for)
-        import inspect
-        from agent.mcp_tools import workflow_tools
-        src = inspect.getsource(workflow_tools.stage_authored_artifact)
-        assert "record_generated_artifact(" in src
-
-    def test_phenopacket_to_vcf_merges_when_pipeline_id_given(self, tmp_path, monkeypatch):
-        from agent.mcp_tools import data_tools
-        from agent import mcp_server as _ms
-        stub = _StubPipelineState()
-        monkeypatch.setattr(_ms, "_pipeline_state", stub, raising=False)
-        f = tmp_path / "y.vcf"
-        f.write_bytes(b"##fileformat=VCFv4.2\n")
-        monkeypatch.setattr(_ms, "_phenopacket_to_vcf",
-                            lambda cfg, **k: {"success": True, "output_vcf": str(f),
-                                              "sample_id": "S", "num_variants": 1,
-                                              "genome_assembly": "hg38"},
-                            raising=False)
-        r = data_tools.phenopacket_to_vcf.fn(  # .fn: the undecorated callable
-            phenopacket_id="P", output_vcf=str(f), pipeline_id="known") \
-            if hasattr(data_tools.phenopacket_to_vcf, "fn") else \
-            data_tools.phenopacket_to_vcf(
-                phenopacket_id="P", output_vcf=str(f), pipeline_id="known")
-        assert r["pipeline_merge"]["status"] == "merged"
-        assert stub.artifacts and stub.artifacts[0]["role"] == "test_input"
-
-    def test_unknown_pipeline_is_stated_not_silent(self, tmp_path, monkeypatch):
-        from agent.mcp_tools import data_tools
-        from agent import mcp_server as _ms
-        monkeypatch.setattr(_ms, "_pipeline_state", _StubPipelineState(), raising=False)
-        f = tmp_path / "z.vcf"
-        f.write_bytes(b"x\n")
-        monkeypatch.setattr(_ms, "_phenopacket_to_vcf",
-                            lambda cfg, **k: {"success": True, "output_vcf": str(f),
-                                              "sample_id": "S", "num_variants": 1,
-                                              "genome_assembly": "hg38"},
-                            raising=False)
-        fn = getattr(data_tools.phenopacket_to_vcf, "fn", data_tools.phenopacket_to_vcf)
-        r = fn(phenopacket_id="P", output_vcf=str(f), pipeline_id="nope")
-        assert r["pipeline_merge"]["status"] == "unknown_pipeline"
-
-
-# ─────────────────────────── FD6 — the orphan refusal names the exit ────────────────
-
-class TestOrphanRefusalNamesTheRedrive:
-    def test_i8_orphan_violation_carries_the_remedy(self):
-        from agent.skills.spec_writer import check_workflow_invariants
-        spec = {
-            "pipeline_steps": [{
-                "step": 1, "tool": "t", "returncode": 0,
-                "inputs": [{"path": "/nowhere/orphan.bin"}],
-                "detected_outputs": ["/tmp/x"],
-                "validation": {"/tmp/x": {"passed": True}},
-                "resource_usage": {"wall_seconds": 1, "peak_rss_mb": 1,
-                                   "max_cpu_percent": 1},
-            }],
-        }
-        v = [x for x in check_workflow_invariants(spec)
-             if x.get("invariant") == "I8.composition_coherence"]
-        assert v, "the orphan input must still refuse"
-        assert "discard_pipeline_draft" in v[0].get("remedy", ""), (
-            "the drive had to derive the redrive protocol from first principles at "
-            "this refusal (FD6) — the gate is the guide")
-
-
-# ─────────────────────────── FD7 — the null anchor says what the seal did ───────────
-
-class TestClusterDbAnchorCell:
-    def _spec(self, sha, locus):
-        rdb = {"name": "db1", "sha256": sha, "size_bytes": 42, "local_path": "/w/db1"}
-        if locus:
-            rdb["locus"] = locus
-        return {"workflow_name": "w", "created_at": "2026-09-15T00:00:00+00:00",
-                "pipeline_steps": [], "reference_databases": [rdb],
-                "usage": {"command_template": "", "description": "",
-                          "inputs": [], "outputs": []}}
-
-    def test_cluster_null_anchor_states_the_locus_verification(self):
-        from agent.skills.run_dashboard_html import render_run_dashboard_html
-        html = render_run_dashboard_html(self._spec(None, "cluster"))
-        assert "verified at the cluster locus" in html, (
-            "two 37 GB cluster DBs rendered as a bare dash beside fully-pinned "
-            "artifacts (FD7)")
-
-    def test_local_null_anchor_is_just_unanchored(self):
-        from agent.skills.run_dashboard_html import render_run_dashboard_html
-        html = render_run_dashboard_html(self._spec(None, None))
-        assert "no content anchor recorded" in html
-        assert "cluster locus" not in html
-
-    def test_real_anchor_still_shows(self):
-        from agent.skills.run_dashboard_html import render_run_dashboard_html
-        html = render_run_dashboard_html(self._spec("ab" * 32, "cluster"))
-        assert ("ab" * 32)[:19] in html

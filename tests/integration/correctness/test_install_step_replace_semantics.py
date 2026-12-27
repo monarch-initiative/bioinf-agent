@@ -74,46 +74,30 @@ def test_replace_step_when_prior_succeeded_edits_in_place(tmp_path):
 
 
 @pytest.mark.integration
-def test_a_host_rerun_of_a_container_step_does_not_inherit_the_shipped_image_claim(tmp_path):
-    """A step run inside the frozen image carries `ran_in_container` and the image
-    digest. The agent re-runs the same step on the host with replace_step=N: the
-    host record has neither, so the claim that every validated step ran in the
-    shipped image must fall — on the seal's predicate and on the RUN page."""
-    import re
-    from agent.models.core_data import PipelineStep, validated_in_shipped_image
-    from agent.skills.run_dashboard_html import render_run_dashboard_html
+def test_a_rerun_of_a_pipeline_step_does_not_inherit_the_replaced_record(tmp_path):
+    """A run_in_env step re-run with replace_step=N takes slot N, the draft numbers
+    it, and none of the replaced record's fields survive into it — a record
+    describes ONE execution."""
+    from agent.models.core_data import PipelineStep
 
     out = tmp_path / "out.txt"
     out.write_text("result\n")
     usage = {"wall_seconds": 1.0, "peak_rss_mb": 10.0, "max_cpu_percent": 5.0}
-    ok = {"passed": True, "validation_method": "exists_nonzero", "file": str(out)}
     ps = _state(tmp_path)
     ps.start("p1", "test")
     ps.add_step("p1", PipelineStep.produce(
         tool="samtools", command="samtools view a.bam", returncode=0,
-        detected_outputs=[str(out)], resource_usage=usage,
-        ran_in_container=True, container_image="demo:1.0",
-        container_image_digest="sha256:img"))
-    ps.add_validation("p1", 1, str(out), ok)
-    env = {"image_digest": "sha256:img"}
-    assert validated_in_shipped_image(ps.get_draft("p1"), env) is True
+        outputs=[str(out)], resource_usage=usage,
+        subcommand="view", purpose="first run", runtime_seconds=1.0))
+    assert _state(tmp_path).get_draft("p1")["pipeline_steps"][0]["purpose"] == "first run"
 
     ps.add_step("p1", PipelineStep.produce(
         tool="samtools", command="samtools view a.bam", returncode=0,
-        detected_outputs=[str(out)], resource_usage=usage), replace_step=1)
-    ps.add_validation("p1", 1, str(out), ok)
-    draft = ps.get_draft("p1")
+        outputs=[str(out)], resource_usage=usage), replace_step=1)
+    draft = _state(tmp_path).get_draft("p1")      # as persisted
     step = draft["pipeline_steps"][0]
-    assert len(draft["pipeline_steps"]) == 1
-    assert "ran_in_container" not in step and "container_image_digest" not in step, step
-    assert validated_in_shipped_image(draft, env) is False
-
-    spec = {**draft, "workflow_name": "wf", "created_at": "2026-01-01T00:00:00Z",
-            "env_request_key": "k", "env_image": "demo:1.0", "env_content_digest": "sha256:d",
-            "validated_in_shipped_image": validated_in_shipped_image(draft, env)}
-    html = render_run_dashboard_html(spec, env_record=None)
-    pill = re.search(r'<span class="pill ([a-z]+)">([^<]*)</span>', html)
-    assert pill and "shipped image" not in pill.group(2).lower(), pill.group(0)
+    assert len(draft["pipeline_steps"]) == 1 and step["step"] == 1
+    assert not {"subcommand", "purpose", "runtime_seconds"} & set(step), step
 
 
 @pytest.mark.integration

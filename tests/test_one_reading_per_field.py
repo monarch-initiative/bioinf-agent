@@ -1,22 +1,9 @@
 """Once a field has a designated reader, nothing else may read it raw.
 
 This codebase's most expensive recurring defect is one fact spelled out in N places and
-drifting in N-1. It has been found and fixed at least four separate times:
-
-  * `command_template` — str or list[str], read two different ways     -> usage_commands
-  * `usage_verification` / `usage_verified` — a three-state fact behind a bool, where
-    the dashboard grew a private derivation and the guide printed the raw bool, so two
-    pages disagreed about one workflow                                 -> usage_status
-  * `license_gated` / the legacy `gated` — the deduplication reached four rendering
-    callers and stopped one import short of the contract, so records carrying only the
-    legacy key passed I13 by default                                   -> record_is_gated
-  * `validation` / `validation_status` — hand-spelled in SEVEN places; six had both
-    clauses and the seventh, the row facing the user, kept only the agent's override.
-    It reported `steps_validated: 0` for every workflow ever sealed, including a
-    five-step run with a complete set of passing records               -> step_is_validated
-
-Each time, the fix was the instance plus a paragraph. A paragraph does not find the
-fifth one. This does.
+drifting in N-1: a field read two different ways, a three-state fact flattened to a bool
+on one page and not on another, a legacy spelling one reader forgot. A paragraph in the
+docs does not find the next instance. This does.
 
 The rule is mechanical and narrow: a field listed in OWNED_BY has one reader, and any
 other module in agent/ that reads it directly must appear in ALLOWED with a stated
@@ -25,14 +12,9 @@ would be nonsense. Only READS are the drift surface, because a read is where a s
 interpretation gets invented.
 
 An entry in ALLOWED is not a defeat. Several are correct: passing a whole sub-record
-through to a payload, or reading a sibling key like `reason` or `locus` that the leaf
-does not answer. What the allowlist buys is that each one was LOOKED AT and its reason
-written down, instead of being indistinguishable from the next silent copy.
-
-Written after the lint found two live instances on its first run: `user_guide.py` gated
-its "(self-tested)" label on the raw `usage_verified` bool in two places, and a spec on
-disk already carries `usage_verified: true` beside `status: not_attempted` — the exact
-combination that prints "self-tested" over a command nothing executed.
+through to a payload, or quoting the publisher's own words. What the allowlist buys is
+that each one was LOOKED AT and its reason written down, instead of being
+indistinguishable from the next silent copy.
 """
 from __future__ import annotations
 
@@ -45,57 +27,21 @@ AGENT = Path(__file__).resolve().parent.parent / "agent"
 
 #: field name -> the ONE function in agent/models/core_data.py that reads it.
 OWNED_BY = {
-    "command_template":   "usage_commands",
-    "usage_verification": "usage_status",
-    "usage_verified":     "usage_status",
-    "validation_status":  "step_is_validated",
+    # The legacy `gated` spelling is the reason the leaf exists: a record carrying only
+    # that key must not pass the licence firewall by default.
     "license_gated":      "record_is_gated",
     "gated":              "record_is_gated",
-    # Registered WITH the field, not after it drifted — this one had two readers within
-    # an hour of being introduced (the seal-side check and the production data-pin
-    # check), which is how fast the class recurs when nothing is watching.
-    "content_anchors":    "test_data_anchors",
-    # Also registered on arrival (2026-08-04). `license` has TWO natural readers from
-    # birth — the resolver classifying a registry's published string, and the contract
-    # classifying one observed in the shipped image — and the reading is a keyword match,
-    # the single easiest thing in this codebase to re-spell as `"commercial" in lic`. A
-    # tool that is commercial at freeze and free at resolve is the drift this prevents.
+    # `license` has two natural readers — the resolver classifying a registry's published
+    # string, and the contract classifying one observed in the shipped image — and the
+    # reading is a keyword match, the single easiest thing to re-spell as
+    # `"commercial" in lic`. A tool that is commercial at freeze and free at resolve is
+    # the drift this prevents.
     "license":            "license_disposition",
-    # Registered on arrival too (2026-08-07), and for the reason the file above states:
-    # I10 refuses a seal on it, and the RUN dashboard now badges a service with it, so
-    # it acquired its second reader the moment the dashboard learned to render services
-    # at all. The predicate has two clauses (`healthy is True` OR `returncode == 0`) —
-    # exactly the shape that gets re-typed with one clause missing.
-    "health_check_log":   "service_healthy_probes",
 }
 
 #: "<path>:<field>" -> why reading it raw here is correct.
 #: Every entry is a claim someone checked. Adding one without a reason defeats the lint.
 ALLOWED = {
-    "skills/spec_writer.py:validation_status":
-        "I3's per-output coverage check needs the OVERRIDE specifically, not the "
-        "combined predicate — it asks whether the agent's assertion is standing in for "
-        "absent per-file records, which is a different question from 'is this step "
-        "validated'. Routing it through the leaf would make the clause always true.",
-    "mcp_tools/workflow_tools.py:usage_verification":
-        "Passes the whole usage_verification sub-record through into the seal result "
-        "payload. A pass-through of the record is not a second derivation of the "
-        "verdict; the verdict beside it is read via usage_status.",
-    "skills/resources.py:usage_verified":
-        "Deliberately surfaces the legacy bool ALONGSIDE the three-state status in the "
-        "same inventory row, for readers pinned to the old key. The row's actual "
-        "verdict is usage_status; see the comment at the call site.",
-    "skills/resources.py:usage_verification":
-        "Reads the `reason` sibling, which the leaf does not answer — the leaf returns "
-        "the status only.",
-    "skills/run_dashboard_html.py:usage_verification":
-        "Reads the `locus` and `reason` siblings for display (the how-to panel's "
-        "locus line, and the seal-outcome row's recorded remedy); every status read "
-        "comes from the leaf.",
-    "skills/pipeline_state.py:health_check_log":
-        "The field-MERGE, which concatenates a new probe onto the existing list. It "
-        "reads the old value only to append to it and never asks whether any probe was "
-        "healthy — the thing the leaf decides. Merging is the write path.",
     "mcp_tools/freeze_tools.py:license_gated":
         "Reads a pipeline DRAFT, not an EnvCache record. Drafts are written only by "
         "patch_pipeline, which writes the canonical key — the legacy `gated` spelling "
@@ -209,13 +155,13 @@ def test_the_allowlist_has_no_stale_entries():
 def test_the_lint_catches_a_planted_copy(tmp_path):
     """A lint nobody has seen fire is a lint nobody knows the shape of."""
     f = tmp_path / "sneaky.py"
-    f.write_text('def verdict(spec):\n'
-                 '    return "yes" if spec.get("usage_verified") else "no"\n')
-    assert _raw_reads(f) == [(2, "usage_verified")]
+    f.write_text('def verdict(record):\n'
+                 '    return "gated" if record.get("license_gated") else "free"\n')
+    assert _raw_reads(f) == [(2, "license_gated")]
 
     ok = tmp_path / "fine.py"
-    ok.write_text('def verdict(spec):\n'
+    ok.write_text('def verdict(record):\n'
                   '    d = {}\n'
-                  '    d["usage_verified"] = True      # a WRITE, not a read\n'
-                  '    return usage_status(spec)\n')
+                  '    d["license_gated"] = True      # a WRITE, not a read\n'
+                  '    return record_is_gated(record)\n')
     assert _raw_reads(ok) == [], "a producer writing the field must not be flagged"

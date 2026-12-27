@@ -3023,8 +3023,8 @@ def resolve(
     #   2. that the ENGINE is the installable part, and resolves cleanly today;
     #   3. why we do not just freeze the engine and call the pipeline validated. `nextflow
     #      run` spawns a container PER PROCESS, none of which this system froze, pinned or
-    #      validated. Sealing that would set `validated_in_shipped_image` on the launcher
-    #      while STAR and salmon ran in images nobody here ever looked at — green about the
+    #      validated. Freezing the engine would certify the launcher while STAR and
+    #      salmon ran in images nobody here ever looked at — green about the
     #      thing that did no work, silent about everything that did. That is precisely the
     #      false green the two-layer contract exists to prevent, so the honest landing is to
     #      name the shape of the gap rather than paper it.

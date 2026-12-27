@@ -1,24 +1,15 @@
 """
 The invariant roster is DATA, and the prose tracks it.
 
-The roster was an un-generated, un-linted second copy of itself and drifted in
-every copy at once. Measured 2026-07-31, before `agent/skills/invariants.py`:
-
-  * `check_workflow_invariants` refuses on I0 I3 I5 I6 I7 I8 I10.
-  * CLAUDE.md's Layer-2 table listed I0 I3 I4 I6 I7 I8 — missing I5 and I10
-    entirely, and listing I4, which that function does not emit.
-  * CLAUDE.md's prose asserted TWICE that I5 and I10 were "retired"/"subsumed" —
-    the two live clauses it forgot to list.
-  * spec_writer's own docstring said I0/I3/I6/I7/I8 in four places while the
-    constant six lines below said seven ids.
-
-CLAUDE.md is the agent's PROMPT, so this is a runtime defect, not a docs one: the
-agent plans against invariants it was told do not exist and gets refused by a gate
-it had no reason to expect.
+A hand-written roster is a second copy of the code's own list, and it drifts in every
+copy at once: the enforcer, CLAUDE.md's table, CLAUDE.md's prose and a module docstring
+can each carry a different id set while the suite stays green. CLAUDE.md is the agent's
+PROMPT, so that is a runtime defect, not a docs one: the agent plans against invariants
+it was told do not exist and gets refused by a gate it had no reason to expect.
 
 These tests are the ratchet. Adding a clause without registering it, removing one
-without deregistering it, or editing the roster in the prose without editing the
-data — each is a build break.
+without deregistering it, or editing the roster in the prose without editing the data —
+each is a build break.
 """
 from __future__ import annotations
 
@@ -68,11 +59,20 @@ def _emitted_ids(module_rel: str) -> set[str]:
     return found
 
 
+def _module_rel(enforced_by: str) -> str:
+    """The source file of the module an `enforced_by` path names."""
+    return enforced_by.rsplit(".", 1)[0].replace(".", "/") + ".py"
+
+
+#: Every module the registry names as an enforcer, ACTIVE or RETIRED: where an invariant
+#: id could be emitted.
+_ENFORCER_MODULES = sorted({_module_rel(i.enforced_by) for i in reg.REGISTRY.values()})
+
+
 def test_every_emitted_invariant_id_is_registered():
     """A clause that raises an id nobody wrote down is an invariant the roster — and
     therefore the agent's prompt — does not know about."""
-    emitted = (_emitted_ids("agent/skills/spec_writer.py")
-               | _emitted_ids("agent/skills/env_honesty.py"))
+    emitted = set().union(*(_emitted_ids(m) for m in _ENFORCER_MODULES))
     assert emitted, "harvested no invariant ids at all — the AST walk has drifted"
     unknown = sorted(emitted - set(reg.REGISTRY))
     assert not unknown, (
@@ -83,31 +83,15 @@ def test_every_emitted_invariant_id_is_registered():
 
 def test_every_registered_active_invariant_is_actually_enforced():
     """The other direction: a roster that advertises a gate nothing runs is exactly the
-    claim this codebase exists not to make."""
-    emitted_l2 = _emitted_ids("agent/skills/spec_writer.py")
-    emitted_l1 = _emitted_ids("agent/skills/env_honesty.py")
-
-    declared_l2 = reg.enforced_by("agent.skills.spec_writer.check_workflow_invariants")
-    assert declared_l2 == emitted_l2, (
-        f"registry says check_workflow_invariants enforces {sorted(declared_l2)}, "
-        f"the source emits {sorted(emitted_l2)}")
-
-    declared_l1 = reg.enforced_by("agent.skills.env_honesty.check_build")
-    active_l1 = {i.id for i in reg.active(reg.LAYER_ENV)}
-    assert declared_l1 == active_l1 == emitted_l1, (
-        f"registry {sorted(declared_l1)} vs source {sorted(emitted_l1)}")
-
-
-def test_i4_is_a_walk_clause_over_the_derived_howto():
-    """The how-to is derived from the steps, so I4 no longer needs a runner: it is a
-    structural clause the walk emits, and the seal's own refusal names what stopped the
-    derivation."""
-    i4 = reg.REGISTRY["I4"]
-    assert i4.status == reg.ACTIVE
-    assert i4.enforced_by.endswith("check_workflow_invariants")
-    assert "I4" in _emitted_ids("agent/skills/spec_writer.py")
-    wf = (ROOT / "agent" / "mcp_tools" / "workflow_tools.py").read_text()
-    assert "seal.howto_underivable" in wf and "derive_usage" in wf
+    claim this codebase exists not to make. Per enforcer module, the ACTIVE ids the
+    registry files under it are the ids its source can emit; a RETIRED id is emitted
+    nowhere."""
+    for module in _ENFORCER_MODULES:
+        declared = {i.id for i in reg.active() if _module_rel(i.enforced_by) == module}
+        emitted = _emitted_ids(module)
+        assert declared == emitted, (
+            f"registry says {module} enforces {sorted(declared)}, the source emits {sorted(emitted)}")
+    assert {i.id for i in reg.active(reg.LAYER_ENV)} == _emitted_ids("agent/skills/env_honesty.py")
 
 
 def test_registry_entries_are_well_formed():
@@ -118,6 +102,7 @@ def test_registry_entries_are_well_formed():
         assert inv.statement and not inv.statement.endswith("."), \
             f"{inv.id}: statement should be one line, no trailing period"
         assert inv.enforced_by.startswith("agent."), inv.id
+        assert (ROOT / _module_rel(inv.enforced_by)).is_file(), f"{inv.id}: {inv.enforced_by} names no module"
         if inv.status == reg.RETIRED:
             assert inv.note, f"{inv.id} is retired without saying what absorbed it"
 
@@ -127,19 +112,19 @@ def test_registry_entries_are_well_formed():
 # ---------------------------------------------------------------------------
 
 def _claude_table_ids() -> list[str]:
-    """The ids in CLAUDE.md's Layer-2 invariant table (rows beginning `| I<n> |`)."""
+    """The ids in CLAUDE.md's invariant table (rows beginning `| I<n> |`)."""
     return re.findall(r"^\| (I\d+) \|", CLAUDE_MD.read_text(), re.M)
 
 
-def test_claude_md_layer2_table_matches_the_registry():
-    """THE ONE THAT MATTERS. This table is what the agent reads to know which gates it
-    must satisfy; omitting a live one costs a refused seal and a wasted turn."""
+def test_claude_md_invariant_table_matches_the_registry():
+    """THE ONE THAT MATTERS. A table of numbered invariants in CLAUDE.md is what the
+    agent reads to know which gates it must satisfy: it lists exactly the ACTIVE
+    pipeline-layer invariants, so a retired one is not planned against and a live one
+    is not omitted."""
     table = _claude_table_ids()
-    expected = [i.id for i in reg.active(reg.LAYER_WORKFLOW)
-                if i.enforced_by.endswith("check_workflow_invariants")
-                or i.id == "I4"]
+    expected = [i.id for i in reg.active(reg.LAYER_WORKFLOW)]
     assert sorted(set(table), key=lambda s: int(s[1:])) == expected, (
-        f"CLAUDE.md's Layer-2 table lists {table}, the registry says {expected}. "
+        f"CLAUDE.md's invariant table lists {table}, the registry says {expected}. "
         f"Update the table (or the registry, if the code really changed).")
 
 
@@ -190,9 +175,9 @@ def _roster_runs(text: str) -> list[str]:
 
 @pytest.mark.parametrize("path", [
     "CLAUDE.md",
-    "agent/skills/spec_writer.py",
     "agent/skills/env_honesty.py",
-    "agent/mcp_tools/workflow_tools.py",
+    "agent/skills/pipeline_description.py",
+    "agent/mcp_tools/pipeline_tools.py",
     "agent/mcp_tools/data_tools.py",
 ])
 def test_no_hand_written_invariant_roster_survives(path):
@@ -245,8 +230,8 @@ def _per_item_rosters(module_rel: str) -> list[tuple[int, set[str]]]:
 
 @pytest.mark.parametrize("path", [
     "agent/mcp_tools/data_tools.py",
-    "agent/mcp_tools/workflow_tools.py",
-    "agent/skills/spec_writer.py",
+    "agent/mcp_tools/pipeline_tools.py",
+    "agent/skills/pipeline_description.py",
     "agent/skills/env_honesty.py",
 ])
 def test_a_per_item_roster_is_complete_for_its_layer(path):
@@ -285,39 +270,27 @@ def test_the_single_line_lint_alone_would_have_missed_the_per_item_shape():
            if isinstance(el, ast.Constant)
            for m in [_ROSTER_ITEM.match(el.value)] if m}
     assert len(ids) >= 3, "the per-item walk failed to recognise a roster at all"
-    layer2 = {i.id for i in reg.active(layer=reg.LAYER_WORKFLOW)}
-    assert sorted(layer2 - ids) == ["I5", "I10"] or set(layer2 - ids) == {"I5", "I10"}, (
-        f"expected the per-item walk to find I5 and I10 missing; got {sorted(layer2 - ids)}")
-
-
-def test_brief_hints_never_outlive_their_invariant():
-    """`_BRIEF_HINTS` adds the practical how-to the registry deliberately omits. A hint
-    for an id that no longer exists is the same stale-copy problem one level down."""
-    from agent.mcp_tools.data_tools import _BRIEF_HINTS
-    unknown = sorted(set(_BRIEF_HINTS) - set(reg.REGISTRY))
-    assert not unknown, f"_BRIEF_HINTS explains {unknown}, which the registry does not declare"
-    retired = sorted(k for k in _BRIEF_HINTS if reg.REGISTRY[k].status != reg.ACTIVE)
-    assert not retired, f"_BRIEF_HINTS still explains retired invariant(s) {retired}"
+    whole = {"I0", "I3", "I4", "I5", "I6", "I7", "I8", "I10"}
+    assert whole - ids == {"I5", "I10"}, (
+        f"expected the per-item walk to find I5 and I10 missing; got {sorted(whole - ids)}")
 
 
 def test_install_pipeline_brief_roster_matches_the_registry():
-    """The brief handed to an autonomous subagent must name every live Layer-2 invariant.
-
-    It named six of eight — I5 and I10 missing — so an agent following it would omit the
-    reference-DB and service records those clauses refuse on, and be rejected by a gate
-    the brief told it did not exist."""
+    """The brief handed to an autonomous subagent names every ACTIVE pipeline-layer
+    invariant and no retired one: an agent following it is neither refused by a gate
+    the brief left out nor sent to satisfy one that is gone."""
     from agent.mcp_tools import data_tools
     brief = data_tools.install_pipeline_brief("samtools")
     listed = {m.group(1) for line in brief["invariants"]
               for m in [re.match(r"(I\d+)\s*:", line)] if m}
     expected = {i.id for i in reg.active(layer=reg.LAYER_WORKFLOW)}
     assert listed == expected, (
-        f"the brief's Layer-2 roster is {sorted(listed)} but the registry's is "
+        f"the brief's numbered roster is {sorted(listed)} but the registry's is "
         f"{sorted(expected)} (missing {sorted(expected - listed)}, "
         f"extra {sorted(listed - expected)})")
 
 
-@pytest.mark.parametrize("live_id", ["I5", "I10"])
+@pytest.mark.parametrize("live_id", [i.id for i in reg.active()])
 def test_claude_md_does_not_call_a_live_invariant_retired(live_id):
     """A live invariant must never be described as 'retired' or 'subsumed' in any
     steering doc — prose saying a gate is dead reads exactly like a gate being dead.
@@ -329,7 +302,7 @@ def test_claude_md_does_not_call_a_live_invariant_retired(live_id):
             # Allowed only when the sentence is explicitly about its history at Layer 1.
             assert "Layer 2" in sentence or "restored" in sentence.lower(), (
                 f"CLAUDE.md calls {live_id} retired/subsumed, but it is ACTIVE and refuses "
-                f"real seals today:\n    {sentence.strip()}")
+                f"real builds today:\n    {sentence.strip()}")
 
 
 # ---------------------------------------------------------------------------------------

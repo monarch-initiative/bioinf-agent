@@ -27,10 +27,10 @@ Usage — wrap the terminal dict; existing fields are preserved verbatim, two ke
 a top-level `error`: when the builder set none, `derive_error` fills it from the
 fields it did set (reason, the first violation, the last informative stderr line):
 
-    return refused("seal.no_frozen_env", success=False, error="...")
-    return proven("seal.sealed", success=True, workflow_name=wname, ...)
+    return refused("pipeline.env_not_frozen", success=False, error="...")
+    return proven("pipeline.built", dir=str(out_dir), ...)
 
-`code` convention: "<subsystem>.<reason>" (e.g. "seal.usage_self_test_failed").
+`code` convention: "<subsystem>.<reason>" (e.g. "pipeline.description_invalid").
 Keep it stable — it is an identifier tests and callers key off, not prose.
 
 When the outcome is RUNTIME-CONDITIONAL, use an explicit if/else with a constant
@@ -236,7 +236,7 @@ def call_verdict(result: object) -> bool | None:
     convention, still emitted by most tools and still honoured here.
 
     `None` is the case that has to exist. Most terminals in this codebase carry
-    neither key — the outcome-tag lint is scoped to the seal subsystem — so a
+    neither key — the outcome-tag lint is scoped to pipeline_tools — so a
     reader that treats `.get("success")` as the whole answer converts *no
     statement* into *failure*, which is a verdict manufactured from a field
     nobody wrote. Callers must branch on all three; `if not call_verdict(r)`

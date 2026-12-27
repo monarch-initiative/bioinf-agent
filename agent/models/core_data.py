@@ -1,28 +1,24 @@
 """
 Core data models for the bioinformatics agent.
 
-SCOPE NOTE (read before adding to this file). `WorkflowSpec` is the only spec
-model with a real producer; the sealed artifacts are the EnvCache and
-`*.workflow.yaml`.
-
-Five models are unreferenced by any other model — `Accelerator`, `InstallStep`,
-`PackageRecord`, `RuntimeEnvironment`, `ServiceDependency` (and `InstallMethod`
-under PackageRecord). They are NOT dead weight in the ordinary sense: they are
-the declared SHAPE of records the runtime really does produce and gate on (I12
-reads accelerator dicts, I10 reads service_dependencies, freeze reads
-install_method dicts) — the runtime just passes plain dicts and never validates
-against these classes. So they are schema-as-documentation whose drift nothing
-catches. Deleting them, or wiring them in as real validators, is a deliberate
-call that needs its own verification pass — NOT a quiet cleanup.
+SCOPE NOTE (read before adding to this file). Four models are unreferenced by any
+other model — `Accelerator`, `InstallStep`, `PackageRecord`, `RuntimeEnvironment`
+(and `InstallMethod` under PackageRecord). They are NOT dead weight in the
+ordinary sense: they are the declared SHAPE of records the runtime really does
+produce and gate on (I12 reads accelerator dicts, freeze reads install_method
+dicts) — the runtime passes plain dicts, and only the draft's `install_steps` and
+`packages` are checked against their class (`typed_nouns`, in shadow). Deleting
+them, or wiring them in as real validators, is a deliberate call that needs its
+own verification pass — NOT a quiet cleanup.
 
 Single source of truth for:
   - Controlled vocabulary (ReadType, EndType, AssayType, FileType, Database)
   - InstallMethod      (conda | jar | pip | r_install | source | binary | perl |
                         cargo | go | synthesized)
-  - ReferenceDatabase  (large external databases beyond the genome FASTA)
   - RuntimeEnvironment (conda | jar-in-conda | r | docker | native; GPU fields)
-  - RuntimeConfig      (config files the tool needs at runtime)
-  - ServiceDependency  (companion processes: web server, database, Spark)
+  - Install-draft records (PackageRecord, InstallStep; PipelineStep: a command
+                        run_in_env ran in a host env)
+  - Content anchors    (ContentAnchor, anchor_for_path: what a shared file was at build)
   - Provenance schema  (one pipeline run on one sample; AssemblyInput for scaffolding)
   - SampleMeta schema  (source metadata for a sequencing run)
   - PhenopacketMeta    (GA4GH phenopacket clinical/genomic record)
@@ -30,17 +26,14 @@ Single source of truth for:
 Used by:
   - scripts/gen_provenance.py   (setup script path)
   - scripts/gen_manifest.py     (manifest rebuilder)
-  - agent/skills/spec_writer.py (write_workflow_spec + write_provenance)
   - agent/skills/resources.py   (list_available_resources reader)
 """
 
 from __future__ import annotations
 
-import fnmatch
 import re
-from pathlib import Path, PurePosixPath
-from collections.abc import Mapping
-from typing import Any, Literal, Optional, Union
+from pathlib import Path
+from typing import Any, Literal, Optional
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -195,61 +188,6 @@ class Accelerator(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Reference databases
-# ---------------------------------------------------------------------------
-
-class ReferenceDatabase(BaseModel):
-    """
-    A large external database required by a tool beyond the genome FASTA
-    (e.g. Exomiser data bundle, VEP cache, Kraken2 database, STAR genome index).
-
-    These are tracked separately from the genome reference because they:
-      - Can be very large (tens to hundreds of GB)
-      - Are versioned independently of the tool
-      - Must often match the tool version exactly (coupled_to_version)
-      - Are mounted at runtime rather than baked into the Docker image
-
-    THE GENOME FASTA GOES IN `test_data`, and `select_test_data` puts it there —
-    `reference_fasta` + `fai`, anchored, so I8 traces an aligner's reference input.
-    (That producer is what keeps this disclaimer from being a dead end: "not here"
-    only works because something actually writes the slot it points at.) Use this for
-    what the sentence above says: data BEYOND the genome FASTA. A reference this system
-    did not bootstrap (another build, another species) still belongs here or in
-    `authored_artifacts`, because `select_test_data` only knows the core manifests.
-    """
-    model_config = ConfigDict(extra="forbid")
-
-    name:               str            # e.g. "exomiser_hg38_2402", "vep_cache_111_hg38"
-    version:            str            # data bundle version, e.g. "2402", "111"
-    size_gb:            Optional[float] = None
-    source_url:         Optional[str] = None   # where it was downloaded from; None for a
-                                               # reference built or staged here with no
-                                               # download origin (a fabricated file:// URL
-                                               # is worse than an honest absent one). I5
-                                               # pins content by sha256, not by URL.
-    local_path:         str                    # absolute path of the file or directory the
-                                               # tool reads — on this machine, or on the
-                                               # cluster when locus="cluster". REQUIRED: a
-                                               # record without a path anchors nothing (I5
-                                               # cannot check it, I8 cannot trace to it).
-    locus:              Optional[Literal["local", "cluster"]] = None   # cluster: local_path
-                                               # is a path on `compute_env`, verified over ssh
-    compute_env:        Optional[str] = None   # the compute env a cluster-locus DB lives on
-    recipe:             Optional[str] = None   # acquire_reference_via_recipe: the recipe file
-    recipe_sha256:      Optional[str] = None   # … and its content hash
-    files:              Optional[list] = None  # … per-file {name, url, version, …} manifest
-    available:          bool = False
-    description:        Optional[str] = None
-    coupled_to_version: Optional[str] = None   # tool version this data bundle is designed for
-    sha256:             Optional[str] = None   # content hash of the downloaded artifact —
-                                               # the reproducibility anchor: a bundle named
-                                               # "vep_cache_111_hg38" is not self-verifying
-                                               # (the URL can serve different bytes over time),
-                                               # so downstream re-runs pin the DB by this hash.
-    size_bytes:         Optional[int] = None   # exact byte size of the downloaded artifact
-
-
-# ---------------------------------------------------------------------------
 # Runtime environment
 # ---------------------------------------------------------------------------
 
@@ -285,198 +223,6 @@ class RuntimeEnvironment(BaseModel):
     # resource hints
     min_ram_gb:     Optional[float] = None
     min_cpu:        Optional[int] = None
-
-
-# ---------------------------------------------------------------------------
-# Runtime configuration files
-# ---------------------------------------------------------------------------
-
-class RuntimeConfig(BaseModel):
-    """
-    A configuration file the tool needs at runtime.
-
-    Examples:
-      - Exomiser analysis YAML  (per-run: HPO terms, VCF path, filters)
-      - Exomiser application.properties  (per-installation: data dir, memory)
-      - Bismark genome preparation config
-      - GATK scatter-gather interval list
-
-    Stored at the PipelineSpec level (global) and/or PipelineStep level (per-step).
-    """
-    model_config = ConfigDict(extra="allow")
-
-    name:    str   # logical name, e.g. "analysis_yaml", "application_properties"
-    format:  Literal["yaml", "properties", "java_properties", "ini", "json", "xml", "tsv", "txt"]
-    path:    str   # absolute path to the written config file
-    content: Optional[str] = None   # inline content snapshot (for small configs)
-
-
-# ---------------------------------------------------------------------------
-# Authored artifacts — captures the "agent went outside MCP to write a file"
-# blind spot. Driver scripts, synthetic test inputs, hand-staged transformations,
-# generated data, sed/awk-massaged configs all live here. Recording them in the
-# spec makes the entire pipeline reproducible: every artifact consumed by a
-# step traces to a real source.
-#
-# Honesty invariant (I8): the universe of external sources includes
-# `authored_artifacts[*].path`, so a step may name one of these files as an input,
-# and the seal re-hashes each file against its recorded sha256
-# (`I8.authored_artifact_mutated`) before a spec is written.
-# ---------------------------------------------------------------------------
-
-class AuthoredArtifact(BaseModel):
-    """
-    A file the agent wrote into existence during the install — the spec's
-    record of "I generated this." Two modes:
-
-      content mode    — agent supplies the full text content; the runtime
-                        writes the file AND records the verbatim content in
-                        the spec so a reviewer can audit what the agent
-                        authored.
-      generated_by    — the file was produced by a shell command the agent
-                        ran (a BAM slice, an index, an existing script copied
-                        in). The primitive records the genesis command; a
-                        script's text is kept as in content mode, any other
-                        file's bytes are not.
-
-    In both cases the runtime computes sha256(file_on_disk) at stage-time;
-    finalize re-computes and refuses to write the spec if it has drifted.
-    """
-    model_config = ConfigDict(extra="allow")
-
-    path:                  str         # absolute path to the on-disk artifact
-    role:                  str         # free-form: "driver_script", "synthetic_test_input", "config", "staged_input", ...
-    description:           str         # WHY this file exists (audit trail)
-    sha256:                str         # hex digest of the bytes on disk at stage-time
-    size_bytes:            int
-    created_at:            str
-    language:              Optional[str] = None   # hint: "r", "python", "bash", "tsv", "json", ...
-    content_excerpt:       Optional[str] = None   # the text (content mode, a generated_by script) or a preview
-    content_full_in_spec:  bool = False           # True if content fit fully in spec
-    generated_by:          Optional[str] = None   # shell command that produced the file (generated_by mode)
-
-
-# ---------------------------------------------------------------------------
-# Service dependencies — companion processes required during a pipeline run
-# ---------------------------------------------------------------------------
-
-class HealthCheckProbe(BaseModel):
-    """
-    A single observed health-check probe for a ServiceDependency.
-
-    Runtime-captured by `start_service` (initial readiness probe) and
-    `verify_service_dependency` (manual re-probes). The honesty contract (I10)
-    requires every declared service to have ≥1 entry here with healthy=true —
-    a declaration without a successful probe is an unverified claim.
-    """
-    model_config = ConfigDict(extra="allow")
-
-    timestamp:      str
-    command:        str           # the exact health-check command run
-    returncode:     int
-    healthy:        bool
-    output_excerpt: Optional[str] = None   # last ~500 chars of stdout+stderr
-
-
-def service_probe_log(service: Any) -> list[dict]:
-    """THE one reading of a ServiceDependency's `health_check_log` — every observed
-    probe, normalized to dicts, whatever shape the record arrived in.
-
-    Its companion `service_healthy_probes` answers which of them counted. Both are
-    needed together (a message that says "3 probe(s), 0 healthy" reads both), which is
-    precisely why they are two leaves and not one predicate plus a raw `len()` at the
-    call site."""
-    if service is None:
-        return []
-    get = (service.get if isinstance(service, dict)
-           else lambda k, d=None: getattr(service, k, d))
-    log = get("health_check_log") or []
-    if not isinstance(log, list):
-        return []
-    out: list[dict] = []
-    for e in log:
-        if isinstance(e, dict):
-            out.append(e)
-        elif hasattr(e, "model_dump"):
-            out.append(e.model_dump())
-    return out
-
-
-def service_healthy_probes(service: Any) -> list[dict]:
-    """THE one reading of "did this service dependency ever come up" — the HEALTHY
-    subset of a ServiceDependency's `health_check_log`.
-
-    Two clauses, and both have to be read: a probe counts when `healthy` is True OR
-    when its `returncode` is 0. `start_service` and `verify_service_dependency` both
-    set `healthy` explicitly, but the rc fallback is what makes the predicate robust
-    to a probe recorded by anything that only captured an exit status.
-
-    Registered as a leaf ON ARRIVAL rather than after it drifted. It is the second
-    reader that creates the defect, and this fact was one line away from having one:
-    I10 asks it to refuse a seal, and the RUN dashboard asks it to badge a service on
-    the page a human reads before committing an allocation. Re-spelling `healthy is
-    True or returncode == 0` at the render site would put the strict form in the gate
-    and whatever got typed second in front of the user — the exact asymmetry that made
-    `steps_validated: 0` ship for every workflow ever sealed.
-
-    Note the question is "did it EVER come up", not "is it up now": a service that was
-    healthy and then cleanly stopped passes. Accepts a dict or a ServiceDependency."""
-    return [e for e in service_probe_log(service) if probe_is_healthy(e)]
-
-
-def probe_is_healthy(probe: Any) -> bool:
-    """Did ONE health-check probe count as healthy — the two-clause rule itself.
-
-    Split out from `service_healthy_probes` because the RUN dashboard renders the probe
-    log row by row and needs to badge each line. Matching rows against the aggregate
-    list by identity would work today and break the moment a probe arrives as a model
-    rather than a dict (the leaf dumps those, so the objects differ). Re-typing
-    `healthy is True or returncode == 0` at the render site is the other option, and it
-    is the one this file exists to refuse."""
-    if probe is None:
-        return False
-    get = (probe.get if isinstance(probe, dict)
-           else lambda k, d=None: getattr(probe, k, d))
-    return get("healthy") is True or get("returncode") == 0
-
-
-class ServiceDependency(BaseModel):
-    """
-    A background process that must be running while the pipeline executes.
-
-    Examples:
-      - OpenCRAVAT web server (type="web_server")
-      - Cromwell + MySQL backend (type="database")
-      - Hail / Spark driver (type="spark")
-      - Redis cache (type="cache")
-
-    start_command is run inside the conda env before the pipeline; stop_command
-    is run after.  health_check_command is polled until healthy or timeout.
-    The PID file lives at /tmp/bioinf_services/{name}.pid (managed by EnvManager).
-
-    Honesty-related fields are populated by the runtime, NOT the agent:
-      - health_check_log: every observed probe; I10 requires ≥1 healthy
-      - pid / started_at / stopped_at: lifecycle observation
-      - status: derived from the lifecycle (declared → running → stopped/failed)
-    """
-    model_config = ConfigDict(extra="allow")
-
-    type:                         Literal["web_server", "database", "spark", "cache", "custom"]
-    name:                         str             # e.g. "opencravat", "mongodb", "mysql"
-    version:                      Optional[str] = None
-    start_command:                str
-    stop_command:                 str
-    health_check_command:         str
-    health_check_timeout_seconds: int = 30
-    port:                         Optional[int] = None
-    env_vars:                     dict[str, str] = {}
-    data_dir:                     Optional[str] = None
-    # Runtime-captured (do NOT hand-supply via patch_pipeline)
-    pid:                          Optional[int] = None
-    started_at:                   Optional[str] = None
-    stopped_at:                   Optional[str] = None
-    status:                       Literal["declared", "running", "stopped", "failed"] = "declared"
-    health_check_log:             list[HealthCheckProbe] = []
 
 
 # ---------------------------------------------------------------------------
@@ -895,17 +641,8 @@ class PhenopacketMeta(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Pipeline spec — one installed + validated pipeline
+# Install records — the draft's packages and steps, the frozen env's tools
 # ---------------------------------------------------------------------------
-
-PipelineStatus = Literal[
-    "fully_validated",       # every step's outputs passed validate_output
-    "partially_validated",   # some steps validated, others ran but were not validated
-    "complete",              # all steps ran cleanly but no validation was recorded
-    "in_progress",
-    "failed",                # any step exited non-zero, or validate_output failed
-    "timeout",
-]
 
 
 class PackageRecord(BaseModel):
@@ -941,8 +678,7 @@ class ShippedBinary(BaseModel):
     ever), so this record is the only place their identity exists.
 
     THIS MODEL IS A GATE, NOT DOCUMENTATION. It is validated at the Layer-1 disk
-    seam (`EnvCache.register`), the analog of `spec_writer.py`'s `model_validate` for
-    Layer 2. Read it through `freeze.shipped_binaries(record)` — never `.get()` a key
+    seam (`EnvCache.register`). Read it through `freeze.shipped_binaries(record)` — never `.get()` a key
     off the raw dict, which is how the drift below happened.
 
     Two design rules, both bought with a real defect:
@@ -952,9 +688,9 @@ class ShippedBinary(BaseModel):
        extras turns a producer's private dialect into a write-time error.
 
     2. NO FABRICATING DEFAULTS — every field is REQUIRED, and `None` is a legal value
-       a producer must state explicitly. `WorkflowSpec` is the counter-example in this
-       repo: its `outputs: list[str] = []` stamps an empty list into every sealed spec
-       while the truth lives elsewhere. A permissive model with defaults does not catch
+       a producer must state explicitly. A default like `outputs: list[str] = []`
+       stamps an empty list into every record while the truth lives elsewhere. A
+       permissive model with defaults does not catch
        drift, it AUTHORS it. "I did not capture this" is a fact; it must be written
        down, not defaulted into existence.
 
@@ -1191,7 +927,7 @@ def license_disposition(license_text: str) -> str:
     every tool with a bespoke-but-fine licence. bioconda's `medaka` is the measured case:
     "Oxford Nanopore Technologies PLC. Public License Version 1.0" asserts no restriction
     and matches no OSI identifier, and the honest answer is that we do not know. Same
-    shape as `test_data_integrity`'s `unanchored` — a state that is STATED, never rounded.
+    shape as `data_pins`' `unverified` — a state that is STATED, never rounded.
 
     RESTRICTED WINS a tie: "GPL-3.0 with a commercial exception" names both, and the one
     that should reach a human is the restriction. An empty string is `unrecognized` —
@@ -1238,12 +974,13 @@ def _packages_where(record: dict, disposition: str) -> list[dict]:
 
 
 class ContentAnchor(BaseModel):
-    """What an external input's bytes WERE when the runtime selected it.
+    """What a shared file's bytes WERE when the pipeline was built.
 
-    An ANCHOR, not an observation: it is a claim about the past, written once by the
-    producer and thereafter only ever compared against. Seal must never refresh it —
-    a refresh would overwrite the pin moments before the check reads it and
-    manufacture perfect agreement with itself (invariant I5).
+    `build_pipeline` anchors every shared file a description names, and a production
+    launch compares what it binds against those anchors (`data_pins`). An ANCHOR, not
+    an observation: a claim about the past, written once and thereafter only ever
+    compared against. Nothing refreshes it — a refresh would overwrite the pin moments
+    before the check reads it and manufacture perfect agreement with itself.
 
     `extra="forbid"` and NO defaults, per the typed-record-seam rule: every field is
     required and `None` is a value the producer has to STATE. A directory has no single
@@ -1258,22 +995,11 @@ class ContentAnchor(BaseModel):
     size_bytes: Optional[int]        # None iff kind == "directory"
 
 
-#: Above this we record size + existence instead of reading the whole file. Same value
-#: as the caps in `spec_writer._check_reference_database_availability` and
-#: `data_pins.HASH_CAP_BYTES` — an artifact that is size-anchored by one of them must be
-#: size-anchored by all of them, or two checks disagree merely because one gave up sooner.
+#: Above this we record size + existence instead of reading the whole file. The one cap:
+#: `data_pins.HASH_CAP_BYTES` is this value, so an artifact size-anchored at the build is
+#: size-anchored at the launch, and two checks never disagree merely because one gave up
+#: sooner.
 ANCHOR_HASH_CAP_BYTES = 2 * 1024 ** 3
-
-#: File suffixes that mark a path as a SCRIPT rather than data. One vocabulary for the
-#: two readers that need the distinction: the seal's orphan-input walk exempts scripts
-#: (an interpreter's argument is not a data input), and the pipeline derivation carries
-#: an authored script into bin/ while leaving an authored data file as a path.
-SCRIPT_SUFFIXES = (".sh", ".bash", ".py", ".r", ".rscript", ".pl", ".nf", ".smk")
-
-
-def is_script_path(path: object) -> bool:
-    return isinstance(path, str) and path.lower().endswith(SCRIPT_SUFFIXES)
-
 
 def frozen_image_ref(image: str, image_digest: str) -> str:
     """The handle a frozen image is run, inspected and saved by: a ref already pinned by
@@ -1282,27 +1008,12 @@ def frozen_image_ref(image: str, image_digest: str) -> str:
     return image if "@sha256:" in (image or "") else (image_digest or image)
 
 
-def staged_sif_steps(spec: Any) -> list:
-    """THE one reading of "is this workflow's container already delivered to the
-    cluster": every pipeline_step that records a cluster-staged .sif fingerprint.
-
-    Exists because two renderers answer it: a step-recorded staged .sif must
-    OUTRANK a freeze record's stored `get_image` advice — stored text on older
-    records tells the reader to build on the head node, which is both forbidden
-    and moot once the artifact is on the cluster. A rule wired into one renderer
-    while the other keeps its own hand-spelling is how two pages come to
-    contradict each other about one fact."""
-    steps = (spec or {}).get("pipeline_steps") or []
-    return [st for st in steps if isinstance(st, dict) and st.get("cluster_sif_sha256")]
-
-
 def sha256_file(path: Any) -> str:
     """THE streaming file hash — 1 MiB chunks, raises on an unreadable path.
 
     The ONE implementation — never a per-module copy of the loop: copies come
     to differ only in whether an OSError raises or becomes None, which is
-    caller POLICY, not hashing. `sha256_file_or_none` is the tolerant
-    spelling. Cap policy stays with the CALLER (see ANCHOR_HASH_CAP_BYTES
+    caller POLICY, not hashing. Cap policy stays with the CALLER (see ANCHOR_HASH_CAP_BYTES
     above — a cap inside the hasher would let two checks disagree merely
     because one gave up sooner)."""
     import hashlib
@@ -1311,14 +1022,6 @@ def sha256_file(path: Any) -> str:
         for chunk in iter(lambda: fh.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
-
-
-def sha256_file_or_none(path: Any) -> Optional[str]:
-    """sha256_file, with unreadable/missing → None (for observe-don't-crash sites)."""
-    try:
-        return sha256_file(path)
-    except OSError:
-        return None
 
 
 def sha256_text(text: str) -> str:
@@ -1352,29 +1055,11 @@ def human_size(n: Any) -> Optional[str]:
     return str(n)
 
 
-def resolve_data_path(path: Any, data_root: Optional[Path] = None) -> Path:
-    """Turn a `test_data` path — relative or absolute — into the file it names.
-
-    Relative paths anchor at the RESOURCES zone, never at the CWD: the manifest
-    builds them from `core_dir`, and the MCP server's CWD is not guaranteed.
-
-    The other half of `test_data_paths`'s one-reading job. `_check_composition_coherence`
-    already knew relative paths needed an anchor and did it inline; every other
-    reader either assumed absolute or silently resolved against the CWD."""
-    p = Path(str(path)).expanduser()
-    if p.is_absolute():
-        return p
-    if data_root is None:
-        from agent.skills import workspace
-        data_root = workspace.resources_root()
-    return data_root / p
-
-
 def anchor_for_path(path: Any) -> Optional[ContentAnchor]:
     """Observe `path` NOW and describe it as a ContentAnchor, or None if it is not there.
 
-    The producer's half of the anchor contract. The comparer (seal) calls this too and
-    diffs the result against what was recorded — so both sides see the same artifact
+    The producer's half of the anchor contract. The comparer (`data_pins`) calls this too
+    and diffs the result against what was recorded — so both sides see the same artifact
     through the same eyes, including the hash cap. Two implementations of "what are these
     bytes" is how a check ends up comparing a capped observation with an uncapped pin."""
     p = Path(str(path)).expanduser()
@@ -1391,185 +1076,15 @@ def anchor_for_path(path: Any) -> Optional[ContentAnchor]:
         return None
 
 
-#: Keys in a `test_data` block whose value is a filesystem path.
-#:
-#: THE one reading — see `test_data_paths`. Suffix rules cover the open-ended cases
-#: (`*_path`, `*_dir`, `*_fasta`, …) so a producer adding `pod5_dir` or `truth_vcf` is
-#: covered without editing this tuple; the explicit names are the ones whose spelling
-#: gives no hint (`r1`, `bam`, `file`).
-TEST_DATA_PATH_KEYS = (
-    "r1", "r2", "phenopacket", "vcf", "tbi", "bam", "bai", "cram", "crai", "ped", "bed", "gtf",
-    "reference_fasta", "fasta", "fai", "file", "provenance", "core_data_dir",
-)
-_TEST_DATA_PATH_SUFFIXES = ("_path", "_dir", "_file", "_fasta", "_vcf", "_bam", "_bed")
-
-
-def test_data_paths(test_data: Any) -> dict[str, str]:
-    """THE reader for "which values in a `test_data` block are filesystem paths?".
-
-    Returns {field_key: path}, empty for a block with none (or a non-dict).
-
-    Written out twice before this existed, and the two spellings disagreed on BOTH
-    axes — which is how the gap stayed invisible while each half looked fine:
-      * `spec_writer._check_composition_coherence` matched a fixed key list and
-        accepted relative paths (resolving them against the project root);
-      * `data_pins.sealed_anchors` matched ANY key but only values starting with "/".
-    `select_test_data` records paths built from the manifest's `core_dir`, which is
-    RELATIVE in the shipped config — so on both sealed specs that carry test_data,
-    the second reader saw zero of it. A production run's data check reported
-    "17 anchors" over a spec whose actual sequencing inputs it could not see at all.
-
-    Deliberately key-driven rather than "any string containing a slash": this set
-    feeds I8's external-source universe (where a wrong extra entry WIDENS what counts
-    as traceable) as well as the integrity check (where it narrows). A heuristic that
-    promotes `platform: "illumina/nextseq"` to an external source would loosen the
-    invariant, and loosening is the direction that fails silently."""
-    if not isinstance(test_data, Mapping):
-        return {}
-
-    def _path_entry(key: Any, val: Any) -> bool:
-        if not isinstance(key, str) or not isinstance(val, str) or not val:
-            return False
-        if val.startswith(("http://", "https://", "ftp://", "s3://", "{", "$", "<")):
-            return False
-        return key in TEST_DATA_PATH_KEYS or key.endswith(_TEST_DATA_PATH_SUFFIXES)
-
-    out: dict[str, str] = {}
-    for key, val in test_data.items():
-        if _path_entry(key, val):
-            out[key] = val
-    # Every further sample's paths, keyed `samples.<i>.<field>`. The first sample is
-    # the flat block above (TestDataRef keeps them mirrored), so it is not repeated.
-    samples = test_data.get("samples")
-    if isinstance(samples, list):
-        for i, smp in enumerate(samples):
-            if i == 0 or not isinstance(smp, Mapping):
-                continue
-            for key, val in smp.items():
-                if _path_entry(key, val):
-                    out[f"samples.{i}.{key}"] = val
-    return out
-
-
-def test_data_anchors(test_data: Any) -> dict[str, dict]:
-    """THE reader for a test_data block's recorded content anchors, {field_key: anchor}.
-
-    A leaf: `verify_test_data` and `data_pins.sealed_anchors` both need it, and a
-    fact with two hand-copies eventually disagrees with itself."""
-    if not isinstance(test_data, Mapping):
-        return {}
-    raw = test_data.get("content_anchors")
-    if not isinstance(raw, Mapping):
-        return {}
-    return {str(k): dict(v) for k, v in raw.items() if isinstance(v, Mapping)}
-
-
-class TestSample(BaseModel):
-    """One selected sample of a test dataset. `TestDataRef.samples` holds every
-    sample `select_test_data` recorded for the workflow; the block's flat per-sample
-    fields mirror the first one, so a reader of the single-sample shape reads the
-    first sample and a reader of `samples` reads them all."""
-    model_config = ConfigDict(extra="forbid")
-
-    sample:          Optional[str] = None
-    accession:       Optional[str] = None
-    subset:          Optional[str] = None
-    num_reads:       Optional[int] = None
-    r1:              Optional[str] = None
-    r2:              Optional[str] = None
-    phenopacket:     Optional[str] = None   # the patient's phenopacket JSON (assay_type phenopacket)
-    file_format:     Optional[str] = None
-    chemistry:       Optional[str] = None
-    suggested_model: Optional[str] = None
-
-
-#: The per-sample fields of a test_data block — the ones `TestSample` carries and the
-#: flat block mirrors from its first sample.
-TEST_SAMPLE_FIELDS = tuple(TestSample.model_fields)
-
-
-class TestDataRef(BaseModel):
-    """Reference to the test dataset used during pipeline validation.
-
-    One block per workflow, any number of samples: `samples` lists each selected
-    sample and the flat per-sample fields (`sample`, `accession`, `r1`, …) mirror
-    `samples[0]`, enforced on construction. `test_data_paths` walks the flat fields
-    and every further sample (`samples.<i>.r1`), so the seal traces and re-anchors
-    all of them."""
-    model_config = ConfigDict(extra="allow")
-
-    genome_build:       str
-    chromosome_subset:  Optional[str] = None
-    read_type:          Optional[ReadType] = None
-    end_type:           Optional[EndType] = None
-    assay_type:         Optional[AssayType] = None
-    platform:           Optional[Platform] = None
-    sample:             Optional[str] = None
-    accession:          Optional[str] = None
-    subset:             Optional[str] = None
-    num_reads:          Optional[int] = None
-    r1:                 Optional[str] = None
-    r2:                 Optional[str] = None
-    phenopacket:        Optional[str] = None
-    file_format:        Optional[str] = None
-    chemistry:          Optional[str] = None
-    suggested_model:    Optional[str] = None
-    reference_fasta:    Optional[str] = None
-    fai:                Optional[str] = None
-    core_data_dir:      Optional[str] = None
-    samples:            list[TestSample] = []
-    upstream_pipelines: list[str] = []
-    #: {field_key: ContentAnchor} for every path in `test_data_paths(self)`, written by
-    #: the runtime (`select_test_data`) at SELECTION time and re-verified at seal. This
-    #: was the last external input source with no content anchor at all: every other one
-    #: is pinned (reference_databases by I5, authored_artifacts by I8's re-hash, runtime
-    #: configs by their sha256), so the documented happy path — step 3 of the protocol —
-    #: was the one that produced inputs nothing pinned. A `test_data.r1` could be deleted
-    #: or swapped for entirely different reads between selection and seal and the spec
-    #: sealed green, because the only thing ever checked was whether the path appeared in
-    #: I8's universe of strings.
-    content_anchors:    dict[str, ContentAnchor] = {}
-
-    @model_validator(mode="after")
-    def _flat_fields_mirror_the_first_sample(self):
-        """The flat per-sample fields ARE `samples[0]`: a missing one is filled from
-        it, a contradicting one is refused, so the block never holds two answers to
-        "which reads"."""
-        if not self.samples:
-            return self
-        first = self.samples[0]
-        for f in TEST_SAMPLE_FIELDS:
-            mine, theirs = getattr(self, f), getattr(first, f)
-            if mine is None:
-                setattr(self, f, theirs)
-            elif theirs is not None and mine != theirs:
-                raise ValueError(
-                    f"test_data.{f}={mine!r} contradicts samples[0].{f}={theirs!r}; the "
-                    f"flat fields mirror the first sample")
-        return self
-
-
-def test_data_block(ref: "TestDataRef") -> dict:
-    """The dict form of a TestDataRef as the draft stores it: unset fields and empty
-    lists absent, every anchor complete (an anchor's `sha256: None` is a statement,
-    not an absence, so anchors are never thinned)."""
-    out = {k: v for k, v in ref.model_dump().items() if v not in (None, [], {})}
-    if "samples" in out:
-        out["samples"] = [{k: v for k, v in smp.items() if v is not None}
-                          for smp in out["samples"]]
-    return out
-
-
 class InstallStep(BaseModel):
     """One environment-install command in the pipeline build journey.
 
     Distinct from PipelineStep: install_steps record HOW the environment was
     built (conda create, conda install, BiocManager::install, remotes::install_github,
-    apt-get install, downloading reference databases, etc.). They do not have a
-    validation_status because installs don't produce data outputs to validate —
-    install success is captured by returncode==0 in `status`, and the functional
-    check that the installed package actually works is captured separately in
-    each PackageRecord's verify_command / verify_output.
+    apt-get install, downloading reference databases, etc.). Install success is
+    captured by returncode==0 in `status`, and the functional check that the
+    installed package actually works is captured separately in each
+    PackageRecord's verify_command / verify_output.
 
     installed_packages records which package(s) this command installed, so the
     HTML report can show "command → packages installed" side-by-side."""
@@ -1592,56 +1107,22 @@ class InstallStep(BaseModel):
         return self
 
 
-class ValidationRecord(BaseModel):
-    """One output file's validate_output result, filed under the step.
-
-    Produced by OutputValidator (and by validate_output's malformed-entry
-    refusals); keyed in PipelineStep.validation by pipeline_state.validation_key.
-    `passed` is the one load-bearing field — I3 refuses a seal on passed=False
-    and counts coverage on the record's existence — so it is REQUIRED and
-    NON-NULLABLE: a record that cannot say pass/fail is not a validation, and a
-    nullable `passed` would count as I3 coverage while asserting nothing.
-    Everything else is the validator's own observation vocabulary (num_seqs for
-    fasta, top_keys for json, …), which varies by file type by design, hence
-    extra="allow"."""
-    model_config = ConfigDict(extra="allow")
-
-    passed: bool
-
-
 class ResourceUsage(BaseModel):
-    """Observed resource consumption of one pipeline_step subprocess.
+    """Observed resource consumption of one command `run_in_env` ran.
 
-    Three producers, one shape: env_manager._run_monitored (host psutil),
-    DockerBuilder.run_in_container (GNU time -v in-image, docker-stats
-    fallback), cluster_jobs.cluster_job_resources (sacct). These are
-    observations of a real execution; the agent cannot synthesize them without
-    bypassing the run primitive.
-
-    rc=0 steps must carry one (PipelineStep._rc0_has_resource_usage — the typed
-    form of I7.resource_usage_recorded); I7.resource_usage_captured stays a walk
-    check because zeros-vs-sampling-limit is a value judgement only the producer
-    context can make.
+    The producer is env_manager._run_monitored, which samples the process with
+    psutil while it runs. An observation of a real execution: the agent cannot
+    supply one without bypassing the run primitive. A step that exited 0 must
+    carry one (PipelineStep._rc0_has_resource_usage).
     """
     model_config = ConfigDict(extra="forbid")
 
     wall_seconds:    float
     peak_rss_mb:     float
     max_cpu_percent: float
-    # How many polls fed the peaks; 0 means monitoring failed. Absent on the
-    # sacct path, which accounts rather than samples.
+    # How many polls fed the peaks; 0 means monitoring failed.
     sample_count:    Optional[int] = None
-    peak_gpu_mb:     Optional[float] = None   # set only when nvidia-smi is available
-    # Authority of the numbers, in THREE states (read via
-    # core_data.resource_usage_authority, never as a bare bool): True = native
-    # locus, False = measured under emulation (wrong by ~2 orders of magnitude),
-    # absent = recorded before authority was captured.
-    i7_authoritative: Optional[bool] = None
-    locus:            Optional[str] = None
-    # sacct provenance (cluster locus only).
-    sacct_job_id: Optional[str] = None
-    sacct_rows:   Optional[list[dict[str, Any]]] = None
-    sacct_error:  Optional[str] = None
+    peak_gpu_mb:     Optional[float] = None   # declared; no producer writes it
 
 
 class StepInput(BaseModel):
@@ -1652,7 +1133,7 @@ class StepInput(BaseModel):
     open(), source(), etc.) go in `references`. Same shape works for a tool config
     that points at reference FASTAs, a workflow YAML that names other inputs, etc.
 
-    Tool calls may pass either a string (treated as path-only) or a dict; the
+    `run_in_env` takes either a string (treated as path-only) or a dict; the
     PipelineStep validator coerces strings to StepInput(path=s).
     """
     model_config = ConfigDict(extra="forbid")
@@ -1666,8 +1147,7 @@ def is_path_like(s: Any) -> bool:
 
     The predicate the absolute-paths rule is scoped by: `{INPUT_VCF}` / `$HOME` /
     `<stdin>` are slots, `samtools` is a token, `out/x.bam` is a path. ONE
-    reading — PipelineStep enforces absoluteness through this at construction
-    (this is where the I6.absolute_paths clause is enforced)."""
+    reading — PipelineStep enforces absoluteness through this at construction."""
     if not isinstance(s, str) or not s:
         return False
     if s.startswith(("{", "$", "<")):
@@ -1677,207 +1157,78 @@ def is_path_like(s: Any) -> bool:
     return True
 
 
-def prefix_family(path: Any) -> list[str]:
-    """The files a bound value names as a PREFIX — an aligner index, `/ref/idx/chr22` for
-    `chr22.1.ht2` … `chr22.8.ht2` — when nothing exists at the value itself: every sibling
-    FILE named `<stem>.<more>`, sorted; [] for a file, a directory, a bare token, a slot or
-    a stem with no family. ONE reading: the run tools admit the bound value as an input by
-    it (the family's directory, which the step reads and a container must see), the render
-    classifies the placeholder as a prefix by it, and the proof checks its presence by it."""
-    if not is_path_like(path) or not str(path).startswith("/"):
-        return []
-    p = Path(str(path))
-    if not p.name or p.exists() or not p.parent.is_dir():
-        return []
-    stem = p.name + "."
-    try:
-        return sorted(str(c) for c in p.parent.iterdir() if c.name.startswith(stem) and c.is_file())
-    except OSError:
-        return []
-
-
 def violates_absolute_rule(p: Any) -> bool:
     """True when a path-like string is RELATIVE — the one reading of the
     absoluteness rule. PipelineStep._paths_are_absolute enforces it at
-    construction; the run primitives call it PRE-FLIGHT on caller-supplied
-    inputs, so a bad path refuses before the command executes instead of
-    crashing record construction after the work is already done."""
+    construction; `run_in_env` calls it PRE-FLIGHT on caller-supplied inputs,
+    so a bad path refuses before the command executes instead of crashing
+    record construction after the work is already done."""
     return is_path_like(p) and not p.startswith("/")
 
 
 class PipelineStep(BaseModel):
-    """One algorithm / analysis step within a pipeline run.
+    """One command `run_in_env` ran in a host conda env, recorded in an install
+    draft's `pipeline_steps`.
 
-    Distinct from InstallStep: pipeline_steps are the data-producing steps
-    of the pipeline itself (bwa mem, GATK HaplotypeCaller, GAPIT::GAPIT, etc.).
+    Distinct from InstallStep: an install step records how the environment was
+    built; a pipeline step records a command run in it. Freeze reads each step's
+    `command` (`freeze.env_mutating_pipeline_steps`) to learn whether one changed
+    the env.
 
-    Two orthogonal status fields:
-      - status: did the command exit cleanly? Derived from returncode.
-      - validation_status: did validate_output confirm the produced files?
-        None means validate_output was never called for this step's outputs.
-
-    A pipeline can only claim PipelineStatus.fully_validated if every step
-    has validation_status="passed" — exited 0 alone is not enough.
-
-    extra="forbid" + every producer key DECLARED: the
-    five producers (run_pipeline_step / run_step_in_container / run_in_env /
-    run_step_on_cluster success+failure) construct through this model, the
-    draft funnel enforces it on write, and seal re-validates via WorkflowSpec.
-    Two walk clauses are absorbed here and deleted from the walk:
-    I6.absolute_paths (_paths_are_absolute) and I7.resource_usage_recorded
-    (_rc0_has_resource_usage)."""
+    `extra="forbid"`: `run_in_env` constructs through `produce`, and the draft's
+    write funnel (`typed_nouns.check_draft`) validates every write against this
+    model, so an undeclared key is a write-time error. Three rules hold at
+    construction: `status` is derived from `returncode`, a step that exited 0
+    carries the runtime monitor's `resource_usage`, and every input path is
+    absolute."""
     model_config = ConfigDict(extra="forbid")
 
-    step:              int
-    tool:              str
-    subcommand:        Optional[str] = None
-    purpose:           Optional[str] = None
-    command:           str
-    # Two states, not three: "skipped" was in this Literal while the validator
-    # below overwrites status from returncode unconditionally, so no record
-    # could ever hold it — dead vocabulary advertising an unreachable state.
-    status:            Literal["validated", "failed"] = "validated"
-    validation_status: Optional[Literal["passed", "failed"]] = None
-    # REQUIRED: every producer observes an exit code (env_manager returns -1
-    # even when the spawn itself failed; the cluster failure recorder states -1
-    # explicitly). An optional rc would fall through to the "validated" status
-    # default — a fabricating default for the one field that decides whether
-    # I3/I7 examine the step at all.
-    returncode:        int
+    step:            int                    # 1-based; the draft assigns it (see `produce`)
+    tool:            str
+    subcommand:      Optional[str] = None
+    purpose:         Optional[str] = None
+    command:         str
+    # Derived from returncode by `_derive_status_from_returncode`; a value passed in
+    # is overwritten.
+    status:          Literal["validated", "failed"] = "validated"
+    # Required: env_manager reports an exit code for every run (-1 when the spawn
+    # itself failed). An optional rc would fall through to the "validated" default.
+    returncode:      int
+    inputs:          list[StepInput] = []   # files the caller declared the command consumes
+    # The files the run's directory snapshot saw created or modified. None, not
+    # `= []`: an empty-list default would state "produced nothing" for a record
+    # that observed nothing.
+    outputs:         Optional[list[str]] = None
+    runtime_seconds: Optional[float] = None
+    resource_usage:  Optional[ResourceUsage] = None   # observed wall / peak RSS / peak CPU
 
     @model_validator(mode="after")
     def _derive_status_from_returncode(self) -> "PipelineStep":
         self.status = "validated" if self.returncode == 0 else "failed"
         return self
 
-    inputs:            list[StepInput] = []   # files consumed (with optional script-references); deliberately [] on the cluster failure recorder — a step that never ran is not an I8 graph node (it records attempted_inputs instead)
-    # Filenames produced, as DECLARED by the caller (run_in_env's channel).
-    # None, not `= []`: an empty-list default would stamp itself into every
-    # sealed spec while the truth lives in detected_outputs — a permissive
-    # default doesn't catch drift, it authors it.
-    outputs:           Optional[list[str]] = None
-    # Step numbers this step depends on (1-based). None until finalize derives
-    # it from input/output overlap; [] after derivation means "derived: none".
-    depends_on:        Optional[list[int]] = None
-    runtime_seconds:   Optional[float] = None
-    # Legacy: no producer writes this today; declared so pre-Seam-A records
-    # (which carry it as null) still parse under extra="forbid".
-    output_size_bytes: Optional[int] = None
-    # Per-output validate_output results, keyed by pipeline_state.validation_key
-    # (resolved path — basenames collide across a fan-out). Written out-of-band
-    # by add_validation, after the step lands.
-    validation:        Optional[dict[str, ValidationRecord]] = None
-    resource_usage:    Optional[ResourceUsage] = None   # I7 — observed wall/RSS/CPU
-
     @model_validator(mode="after")
     def _rc0_has_resource_usage(self) -> "PipelineStep":
-        """The typed form of I7.resource_usage_recorded: a step that exited 0
-        must carry the runtime monitor's observation. Downstream HPC users size
-        jobs from these numbers; absence would make the cost data fabricable.
-        (Whether the VALUES are a real observation — zeros, sacct_error — stays
-        a walk check: I7.resource_usage_captured.)"""
+        """A step that exited 0 must carry the runtime monitor's observation;
+        without it the step's cost could be written by anyone."""
         if self.returncode == 0 and self.resource_usage is None:
             raise ValueError(
                 "a pipeline_step with returncode=0 must record resource_usage — "
-                "the runtime monitor observes it on every run primitive "
-                "(run_pipeline_step / run_step_in_container / run_step_on_cluster)")
+                "run_in_env's runtime monitor observes it on every run")
         return self
 
     @model_validator(mode="after")
     def _paths_are_absolute(self) -> "PipelineStep":
-        """The typed form of I6.absolute_paths: relative paths in a recorded
-        step are reproducibility landmines (they depend on the agent's CWD).
+        """Relative input paths depend on the recorder's CWD and do not reproduce.
         Scoped by is_path_like — placeholders and bare tokens pass through."""
-        offenders = [
-            f"{field}: {p}"
-            for field, values in (
-                ("inputs", [i.path for i in self.inputs]),
-                ("detected_outputs", self.detected_outputs or []),
-                ("remote_outputs", self.remote_outputs or []),
-            )
-            for p in values
-            if violates_absolute_rule(p)
-        ]
+        offenders = [i.path for i in self.inputs if violates_absolute_rule(i.path)]
         if offenders:
             raise ValueError(
                 f"pipeline_step paths must be absolute (relative paths depend on "
-                f"the recorder's CWD and don't reproduce): {offenders}")
+                f"the recorder's CWD and don't reproduce): inputs: {offenders}")
         return self
 
-    # THE HOW-TO, AS THE STEP RAN IT. `template` is the command with its `{UPPER_SNAKE}`
-    # slots, `bindings` the value each input slot took, `formats` the slots that are not
-    # paths (threads / value / samplesheet), `work_dir` the directory the step ran in and
-    # wrote into (an output slot fills with it). The seal derives `usage` from these
-    # (spec_writer.derive_usage); a step recorded without them (run_in_env, or a record
-    # that predates bindings) carries None and cannot seal.
-    template:          Optional[str] = None
-    bindings:          Optional[dict[str, str]] = None
-    formats:           Optional[dict[str, str]] = None
-    work_dir:          Optional[str] = None
-
-    # L11 universal-lineage anchor: sha256 of each detected_output at
-    # production time. Hash is computed by env_manager.hash_outputs after
-    # the step completes; seal-time _check_lineage_integrity uses it to
-    # verify same-path-same-bytes across consumer steps. Optional for
-    # back-compat with older recorded runs.
-    output_sha256:     Optional[dict[str, str]] = None
-    # What the runtime's filesystem snapshot OBSERVED the step produce — the
-    # field I3 validates and L11 hashes. Distinct from `outputs` (declared).
-    detected_outputs:  Optional[list[str]] = None
-    # Where an OFF-HOST step's outputs live at the locus that produced them.
-    # `detected_outputs` above holds the DOWNLOADED LOCAL copies — right for
-    # validation, since those are the bytes we hashed and typed — but a second
-    # cluster step consumes the remote originals, and no local path can match
-    # one. I8 unions this into the lineage universe and the absoluteness rule
-    # above holds it to the same standard. Optional/None, NOT `= []`: a local
-    # step does not carry a meaningless empty key.
-    remote_outputs:    Optional[list[str]] = None
-    # The scheduler's verdict on the job that produced this step, STATED rather
-    # than left to be re-derived from cluster_state + cluster_exit_code. Deriving
-    # it is the defect: SLURM reports a signal death as `<rc>:<signal>`, so a
-    # reader who checks the exit code first reads every scheduler-killed job as
-    # clean. Absent on a step that did not run off-host.
-    cluster_job_verdict: Optional[str] = None
-
-    # validated == shipped (run_step_in_container / run_step_on_cluster):
-    # which image the step really ran in. container_image_digest is OBSERVED
-    # off the daemon at run time, never copied from the EnvCache record;
-    # container_digest_nominal is set only when the two disagreed.
-    ran_in_container:        Optional[bool] = None
-    container_image:         Optional[str] = None
-    container_image_digest:  Optional[str] = None
-    container_digest_nominal: Optional[str] = None
-
-    # Cluster locus (run_step_on_cluster). The failure recorder writes
-    # attempted_inputs INSTEAD of inputs — a step that never consumed anything
-    # must not become an I8 graph node — plus failure_code/failure_error.
-    validation_locus:        Optional[str] = None
-    attempted_inputs:        Optional[list[StepInput]] = None
-    failure_code:            Optional[str] = None
-    failure_error:           Optional[str] = None
-    cluster_job_id:          Optional[str] = None
-    cluster_workflow_dir:    Optional[str] = None
-    cluster_node:            Optional[str] = None
-    cluster_state:           Optional[str] = None
-    cluster_job_state:       Optional[str] = None   # failure-recorder forensics
-    cluster_exit_code:       Optional[str] = None
-    cluster_sacct_reason:    Optional[str] = None
-    cluster_stdout_log:      Optional[str] = None
-    cluster_stderr_log:      Optional[str] = None
-    cluster_sif_sha256:      Optional[str] = None
-    cluster_image_verified:  Optional[bool] = None
-    cluster_image_digest_match: Optional[bool] = None
-    cluster_apptainer_module: Optional[str] = None
-    cluster_nextflow_module:  Optional[str] = None
-    cluster_slurm:            Optional[dict[str, Any]] = None
-    cluster_rendered_files:   Optional[dict[str, str]] = None
-    # submit_workflow.resolve_gpu_placement's dict — {gpus, partition, qos,
-    # state, ...} with state ∈ not_applicable/declared/partially_declared/
-    # undeclared. A dict, not the bare state string: the step records WHAT
-    # resolved, not just which case it was.
-    gpu_placement:            Optional[dict[str, Any]] = None
-
-    @field_validator("inputs", "attempted_inputs", mode="before")
+    @field_validator("inputs", mode="before")
     @classmethod
     def _coerce_inputs(cls, v: Any) -> Any:
         """Accept either ['foo.R', ...] or [{path, references}, ...] from the wire."""
@@ -1893,71 +1244,15 @@ class PipelineStep(BaseModel):
 
     @classmethod
     def produce(cls, **fields) -> dict:
-        """A validated draft record, for producers. `step` is OMITTED on
+        """A validated draft record, for `run_in_env`. `step` is OMITTED on
         purpose: the funnel owns numbering (PipelineState._add_to_step_list
-        assigns and re-numbers on smart-replace), so producers cannot know it —
+        assigns and re-numbers on smart-replace), so the producer cannot know it —
         it is validated here with a placeholder, stripped from the dump, and
         re-validated with the real number at the enforced write gate."""
         rec = cls.model_validate({"step": 0, **fields})
         out = rec.model_dump(exclude_none=True)
         out.pop("step")
         return out
-
-
-class UsageInput(BaseModel):
-    """One named slot in a usage command template."""
-    model_config = ConfigDict(extra="allow")
-
-    name:        str                          # placeholder name, e.g. "INPUT_GENOTYPE"
-    format:      Optional[str] = None         # e.g. "hapmap", "vcf", "fastq"
-    description: Optional[str] = None
-    required:    bool = True
-
-
-class UsageOutput(BaseModel):
-    """One named output slot in a usage command template."""
-    model_config = ConfigDict(extra="allow")
-
-    name:        str                          # placeholder, e.g. "OUTPUT_DIR"
-    files:       list[str] = []               # expected output filename patterns
-    description: Optional[str] = None
-
-
-class UsageTrial(BaseModel):
-    """One sample the how-to ran on: the values its slots took.
-
-    The seal derives one trial per sample from the recorded steps (grouped by agreeing
-    bindings, every fixed value filled in), named after the sample-name slot. Its
-    `substitutions` are the bindings the steps ran with; the rendered pipeline's
-    samplesheet has one row per trial.
-    """
-    model_config = ConfigDict(extra="allow")
-
-    name:          str                       # human label, e.g. "paired_gz", "single_uncompressed"
-    substitutions: dict[str, str]            # {PLACEHOLDER: absolute_path_or_value}
-    description:   Optional[str] = None
-
-
-class UsageTemplate(BaseModel):
-    """How to invoke the pipeline on new data — DERIVED by the seal from the recorded
-    steps (spec_writer.derive_usage), never authored.
-
-    `command_template` holds the steps' templates in step order (a str or a list[str];
-    one entry per command, run IN ORDER in one working directory, so command 2 consumes
-    command 1's output — read either shape through `usage_commands()`, never by branching
-    on the type at the call site). `inputs` are the slots with their declared or inferred
-    format, `outputs[*].files` the steps' observed outputs with the sample's values put
-    back as slots, `trials` one per sample. The record shape predates the derivation, so
-    every reader of an authored block reads a derived one unchanged.
-    """
-    model_config = ConfigDict(extra="allow")
-
-    description:      str
-    command_template: Union[str, list[str]]
-    inputs:           list[UsageInput] = []
-    outputs:          list[UsageOutput] = []
-    trials:           list[UsageTrial] = []   # I4 — one per sample the steps ran
-    example:          Optional[str] = None    # concrete invocation example
 
 
 #: Shell words that set the stage without naming the work — a step whose command
@@ -1983,12 +1278,12 @@ _WRAPPER_VALUE_FLAGS = {
 
 
 def default_step_tool(command: str) -> str:
-    """The fallback `tool` for a recorded step whose producer was not told one —
-    THE one reading, for every run primitive that stamps a step record.
+    """The tool a command runs — THE one reading, for the step `run_in_env` records
+    when its caller named no tool, a pipeline stage's title (`pipeline_description`)
+    and the evidence check's command word (`env_honesty`).
 
     The command's bare first token is not the answer: it titles a
-    `mkdir -p … && samtools flagstat …` step "mkdir" on the RUN dashboard, where
-    the heading is the scannable part of the page and would name shell plumbing.
+    `mkdir -p … && samtools flagstat …` step "mkdir", naming shell plumbing.
     Walk the &&/;/| segments: unwrap wrapper commands (their argument
     is the real command, minus the wrapper's own flags and flag values), skip
     VAR=value assignments, and return the first command word that is not
@@ -2020,704 +1315,22 @@ def default_step_tool(command: str) -> str:
     return first
 
 
-def usage_commands(usage: Any) -> list[str]:
-    """The ordered, non-empty commands in a usage block — THE one reading of
-    `command_template`, for every consumer (the I4 and I6 walks, the record derivation,
-    the RUN dashboard).
-
-    `command_template` accepts a str or a list[str]. That is two shapes, and two
-    shapes invite two readings: the moment a renderer does `usage["command_template"]
-    .strip()` and the walk does something subtly different, they disagree about
-    what the workflow is — which is this project's entire disease (one truth, N
-    definitions, the stale one in the load path). So the shape is normalized in
-    exactly one function and nothing else may branch on the type.
-
-    Accepts a dict or a UsageTemplate; tolerates None/garbage by returning []."""
-    if usage is None:
-        return []
-    ct = (usage.get("command_template") if isinstance(usage, dict)
-          else getattr(usage, "command_template", None))
-    if isinstance(ct, str):
-        ct = [ct]
-    if not isinstance(ct, list):
-        return []
-    return [c.strip() for c in ct if isinstance(c, str) and c.strip()]
-
-
 # ---------------------------------------------------------------------------
-# The slot grammar of a how-to — THE one spelling.
+# A record's placeholders — THE one spelling.
 #
-# A how-to names its variable parts as `{UPPER_SNAKE}` slots; the run tools fill them from
-# the call's bindings and record the template, the seal derives the how-to from the
-# templates, the I6 walk checks the slots are declared, the record derivation turns them
-# into samplesheet columns and params, the Nextflow renderer rewrites them, and the run
-# call refuses a command none of those could use. Every one of those readers imports the
-# regex, the output-slot rule and the fill from HERE. `tests/test_usage_slot_grammar.py`
-# fails the build on a second spelling.
+# A pipeline record names the variable parts of a command as `{UPPER_SNAKE}`
+# placeholders, the upper case of the names its description declares. The record
+# builder, the Nextflow generator, the page and the proof import the regex from HERE.
 # ---------------------------------------------------------------------------
 
-#: A slot: `{NAME}` with NAME in UPPER_SNAKE (`{R1}`, `{OUTPUT_DIR}`, `{THREADS}`).
+#: A placeholder: `{NAME}` with NAME in UPPER_SNAKE (`{READS}`, `{GTF}`, `{CPUS}`).
 SLOT_RE = re.compile(r"\{([A-Z][A-Z0-9_]*)\}")
-#: Any identifier in single braces — the shape of a slot written in the wrong case.
-_BRACE_IDENT_RE = re.compile(r"(?<!\{)\{([A-Za-z_][A-Za-z0-9_]*)\}(?!\})")
-#: `{{NAME}}` — not an escape here; the fill rewrites the inner `{NAME}` and leaves
-#: literal braces around the value.
-_DOUBLE_BRACE_RE = re.compile(r"\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}")
-#: `${NAME}` — shell parameter syntax wrapped around a slot; the fill rewrites the inner
-#: `{NAME}`, so the shell then reads `$<value>` and expands an unset variable to nothing.
-_SHELL_VAR_SLOT_RE = re.compile(r"\$\{([A-Z][A-Z0-9_]*)\}")
-
-#: An absolute path written into a template or a filled command (`/data/idx/chr22`,
-#: `/Users/x/ref.fa`); a slot's own `{OUTPUT_DIR}/x.bam` is not one.
-ABS_PATH_RE = re.compile(r"(?<![\w{}])/(?:[\w.@%+-]+/)*[\w.@%+-]+")
-
-
-def machine_paths_in(template: str) -> list[str]:
-    """Absolute paths in a template that lie under this machine's workspace, resources or
-    conda envs: the zones a slot would be bound from. A path inside the image (`/opt/tool/db`)
-    is not one of them and is left alone."""
-    from agent.skills import workspace
-    roots: list[str] = []
-    for fn in (workspace.workspace_root, workspace.resources_root, workspace.conda_envs_dir):
-        try:
-            roots.append(str(fn()).rstrip("/"))
-        except Exception:
-            pass
-    return [tok for tok in dict.fromkeys(ABS_PATH_RE.findall(template))
-            if any(tok == r or tok.startswith(r + "/") for r in roots)]
-
-
-#: Stated once so every refusal and hint describes the same rule.
-OUTPUT_SLOT_RULE = ("a slot named {OUTPUT_DIR} or {OUTDIR}, or whose name contains OUTPUT, "
-                    "is the output DIRECTORY: the run fills it with the step's working "
-                    "directory (watch_dir) and detects what the command wrote there, so every "
-                    "output file is written through it as {OUTPUT_DIR}/<name>")
-
-#: The slots that name the sample: the row key of a rendered pipeline's samplesheet and
-#: the name of a derived trial.
-SAMPLE_SLOT_NAMES = frozenset({"SAMPLE", "SAMPLE_ID", "SAMPLE_NAME", "ID"})
-#: The formats a slot that is not a path declares (`formats={SLOT: …}` at the run call,
-#: `usage.inputs[*].format` in the record). A `threads` slot renders as the stage's cpu
-#: request; a `value` is text the tool reads (a URL, a path inside the image) and is never
-#: staged as a file; a `samplesheet` is the pipeline's own samples.csv.
-THREADS_FORMAT = "threads"
-VALUE_FORMAT = "value"
-SAMPLESHEET_FORMAT = "samplesheet"
-SLOT_FORMATS = (THREADS_FORMAT, VALUE_FORMAT, SAMPLESHEET_FORMAT)
 
 
 def slots_in(text: str) -> list[str]:
-    """Every slot in `text`, first-occurrence order, no duplicates."""
+    """Every placeholder in `text`, first-occurrence order, no duplicates."""
     seen: list[str] = []
     for m in SLOT_RE.finditer(text or ""):
         if m.group(1) not in seen:
             seen.append(m.group(1))
     return seen
-
-
-def usage_slots(usage: Any) -> list[str]:
-    """The slots of a usage block, across every command, first-occurrence order."""
-    return slots_in("\n".join(usage_commands(usage)))
-
-
-def is_output_slot(name: str) -> bool:
-    """Is this slot the output directory? See OUTPUT_SLOT_RULE. The underscore is folded
-    so OUTDIR, OUT_DIR, OUTPUT_DIR and OUTPUTDIR all read as what they obviously are."""
-    t = (name or "").lower().replace("_", "")
-    return "output" in t or "outdir" in t
-
-
-def is_output_dir_slot(name: str) -> bool:
-    """An output slot whose name says it is a directory (OUTPUT_DIR, OUTDIR, OUT_FOLDER).
-    Every output slot is FILLED with a directory; one whose name says otherwise
-    (OUTPUT_FASTQ, OUTPUT_PREFIX) hands the tool a directory where it wants a file."""
-    t = (name or "").lower().replace("_", "")
-    return is_output_slot(name) and ("dir" in t or "folder" in t)
-
-
-def fill_slots(text: str, substitutions: Mapping[str, Any]) -> str:
-    """`text` with every `{SLOT}` replaced by its bound value — textual, no shell."""
-    out = text or ""
-    for slot, val in substitutions.items():
-        out = out.replace("{" + str(slot) + "}", str(val))
-    return out
-
-
-def output_pattern(pattern: str, substitutions: Mapping[str, Any]) -> str:
-    """One `usage.outputs[*].files` pattern as the render reads it: relative to the
-    output directory (a leading `{OUTPUT_DIR}/`, however that slot is spelled, is
-    dropped) and every other slot filled from `substitutions` — the glob a file the
-    how-to wrote, by its path under that directory or by its name, is matched against."""
-    p = pattern or ""
-    m = SLOT_RE.match(p)
-    if m and is_output_slot(m.group(1)) and p[m.end():].startswith("/"):
-        p = p[m.end() + 1:]
-    return fill_slots(p, {k: v for k, v in substitutions.items() if not is_output_slot(str(k))})
-
-
-def output_matches(rel_path: str, pattern: str) -> bool:
-    """Whether a file the how-to wrote — by its path under the output directory — is one
-    an `output_pattern` names: by that path, or by its name."""
-    return fnmatch.fnmatch(rel_path, pattern) or fnmatch.fnmatch(PurePosixPath(rel_path).name, pattern)
-
-
-def step_template_problems(template: str, bindings: Mapping[str, Any],
-                           formats: Mapping[str, str]) -> list[str]:
-    """Why a step's command cannot be the how-to it will be recorded as, said at the run
-    call, one line per problem, empty when it fits. ONE refusal names everything.
-
-    The rules are the derivation's and the render's own, stated before the step runs:
-    slots are `{UPPER_SNAKE}`; `${SLOT}` and `{{SLOT}}` are the two ways a shell-minded
-    author wraps a slot so the fill breaks it; a brace token in another case that the call
-    binds is named with its rename; an output slot is a directory (OUTPUT_SLOT_RULE), so a
-    file-shaped one (`{OUTPUT_TSV}`) is refused with the directory idiom; every other slot
-    is bound in `bindings` and every binding names a slot (`""` is a value: an option left
-    empty); `formats` names bound slots and one of SLOT_FORMATS; a path on this machine
-    written into the command is a slot that was not declared; a write into the image or a
-    package install inside the command is a patch, not a how-to. A command with no slot
-    and no binding is a legal fixed step."""
-    template = template or ""
-    bindings = dict(bindings or {})
-    formats = dict(formats or {})
-    slots = set(slots_in(template))
-    bound = {str(k) for k in bindings}
-    problems: list[str] = []
-
-    shell_wrapped = list(dict.fromkeys(_SHELL_VAR_SLOT_RE.findall(template)))
-    if shell_wrapped:
-        fixes = ", ".join(f"`${{{s}}}` → `{{{s}}}`" for s in shell_wrapped)
-        problems.append(f"slots are filled textually, not through the shell: `${{{shell_wrapped[0]}}}` "
-                        f"becomes `$<value>`, which the shell reads as an unset variable — "
-                        f"write the slot bare: {fixes}")
-    doubled = list(dict.fromkeys(_DOUBLE_BRACE_RE.findall(template)))
-    if doubled:
-        fixes = ", ".join(f"`{{{{{s}}}}}` → `{{{s.upper()}}}`" for s in doubled)
-        problems.append(f"double braces are not an escape: `{{{{{doubled[0]}}}}}` fills to "
-                        f"`{{<value>}}` — write the slot once: {fixes}")
-    # Brace tokens the call treats as slots but the grammar cannot see.
-    meant = [tok for tok in dict.fromkeys(_BRACE_IDENT_RE.findall(template))
-             if tok not in slots and (tok in bound or tok in formats or (not slots and bound))]
-    if meant:
-        renames = ", ".join(f"`{{{t}}}` → `{{OUTPUT_DIR}}/<name>`"
-                            if is_output_slot(t) and not is_output_dir_slot(t)
-                            else f"`{{{t}}}` → `{{{t.upper()}}}`" for t in meant)
-        problems.append(f"slots must be UPPER_SNAKE `{{SLOT}}` — the record, the seal and the render "
-                        f"recognise nothing else: rename {renames} in the command and in bindings")
-    stray_bindings = sorted(b for b in bound if b not in slots and b not in meant)
-    if stray_bindings:
-        problems.append(f"bindings name {', '.join('{' + b + '}' for b in stray_bindings)}, which the "
-                        f"command does not contain — write the slot into the command or drop the binding")
-    if not slots:
-        return problems
-
-    outputs = {s for s in slots if is_output_slot(s)}
-    needed = sorted(slots - outputs)
-    file_shaped = sorted(s for s in outputs if not is_output_dir_slot(s))
-    if file_shaped:
-        fixes = ", ".join(f"`{{{s}}}` → `{{OUTPUT_DIR}}/<name>`" for s in file_shaped)
-        problems.append(f"output slots are directories: the run fills {', '.join('{' + s + '}' for s in file_shaped)} "
-                        f"with the step's working directory and the tool is handed a directory where it "
-                        f"wants a file — write each output file through the one directory slot ({fixes})")
-    bound_out = sorted(s for s in outputs if s in bound)
-    if bound_out:
-        problems.append(f"{', '.join('{' + s + '}' for s in bound_out)} is an output slot: it is filled with "
-                        f"the step's working directory (watch_dir), never bound — drop it from bindings")
-    unbound = [s for s in needed if s not in bound]
-    if unbound:
-        problems.append(f"{', '.join('{' + s + '}' for s in unbound)} not bound — every slot but the output "
-                        f"directory takes its value from bindings={{SLOT: value}} ("" is a value)")
-    bad_format = sorted(k for k in formats if k not in needed)
-    if bad_format:
-        problems.append(f"formats name {', '.join('{' + k + '}' for k in bad_format)}, which is not a bound "
-                        f"input slot of the command")
-    bad_values = sorted(f"{k}={v!r}" for k, v in formats.items() if v not in SLOT_FORMATS)
-    if bad_values:
-        problems.append(f"formats take one of {', '.join(SLOT_FORMATS)}: {', '.join(bad_values)}")
-    machine = machine_paths_in(template)
-    if machine:
-        named = ", ".join(f"`{m}`" for m in machine[:3])
-        problems.append(f"the command names a path on this machine: {named} — a how-to that carries a "
-                        "machine path cannot be re-run anywhere else: write it as a slot (`{INDEX}`, "
-                        "`{GTF}`) and bind the path in bindings")
-    from agent.skills.env_honesty import image_mutation
-    patch = image_mutation(template)
-    if patch:
-        problems.append(f"the command modifies the image before running the tool (`{patch}`): a how-to "
-                        "runs in the shipped image as it is, and a patch applied at run time proves the "
-                        "patched container and degrades the tool anywhere else. Build the fix into the "
-                        "image (build_env_from_authors_recipe with a patch, or a Dockerfile layer) and "
-                        "freeze that, or say the host cannot run the tool as shipped")
-    return problems
-
-
-def output_slots_of(template: str) -> list[str]:
-    """The output slots of a command, first-occurrence order — the ones the run fills with
-    the step's working directory."""
-    return [s for s in slots_in(template) if is_output_slot(s)]
-
-
-def fill_template(template: str, bindings: Mapping[str, Any], work_dir: str) -> str:
-    """The literal command a step runs: every input slot from `bindings`, every output slot
-    the step's working directory. THE one fill the run tools and the cluster step share."""
-    return fill_slots(template, {**{k: str(v) for k, v in (bindings or {}).items()},
-                                 **{s: work_dir for s in output_slots_of(template)}})
-
-
-def step_is_validated(step: Any) -> bool:
-    """THE one reading of "did this pipeline_step's outputs get validated" — for every
-    consumer (the I3 walk, the RUN dashboard, the markdown guide, the inventory row,
-    the seal's own step accounting).
-
-    Two things can discharge it, and BOTH must be read:
-      - `validation` — the per-file records `validate_output` produced. This is the
-        normal path and the one almost every real step takes.
-      - `validation_status == "passed"` — the narrow agent-asserted override written
-        only by `mark_step_validated`, for outputs that aren't `validate_output`-able
-        but were verified another way.
-
-    A leaf because the drift already happened and shipped. This predicate was written
-    out by hand in SEVEN places; six spelled both halves and the seventh —
-    `resources.py`, the one that answers `list_installed_pipelines` — kept only the
-    override. So the inventory counted a step as validated ONLY when the agent had
-    asserted it, the exact inverse of the intended meaning, and reported
-    `steps_validated: 0` for every workflow ever sealed, including a five-step run with
-    a complete set of passing per-file records. Nothing was broken enough to fail: the
-    number was plausible, the field was advertised in the tool's own description, and
-    no test pinned it.
-
-    That is this project's recurring disease in its purest form — one truth, N
-    hand-copies, and the drifted copy is the one facing the user. Read it here; do not
-    re-spell it.
-
-    Accepts a dict or a PipelineStep; anything else is not validated."""
-    if step is None:
-        return False
-    get = (step.get if isinstance(step, dict)
-           else lambda k, d=None: getattr(step, k, d))
-    return bool(get("validation")) or get("validation_status") == "passed"
-
-
-def step_validation_failed(step: Any) -> bool:
-    """THE one reading of "did this step actually FAIL" — the sibling of
-    `step_is_validated`, and NOT its negation.
-
-    A step can be validated (it HAS validation records) and still have failed: the
-    records exist and say `passed: False`, or the command exited non-zero. Those are
-    different questions, and `step_is_validated` only ever answered the first. Every
-    consumer that wanted "is this step OK" read the validated predicate alone and got
-    `True` for a failed run.
-
-    Measured on the RUN dashboard, which is the panel the user reads to decide whether to
-    run a workflow on real data. For a sealed spec containing one step that exited
-    non-zero, the whole page went green:
-      * the header said "Steps validated 2/2" — counting the failed step,
-      * the H1 pill said "✓ validated in shipped image",
-      * the locus group holding ONLY the failed step was badged "✓ validated here",
-      * and the sealed spec ITSELF carried `pipeline_status: failed`, computed correctly
-        by `derive_pipeline_status`, which the dashboard never rendered at all.
-    The single red mark anywhere on the page was one ✗ glyph in a per-output table below
-    the fold.
-
-    This is a leaf rather than an expression at the call site for the reason spelled out
-    above in `step_is_validated`: that predicate was hand-copied into seven places, the
-    seventh drifted, and the drifted copy was the one facing the user. Read it here.
-
-    NOTE the rc=0 route is genuinely closed — `I3.validation_passed` refuses a step whose
-    validation says False and is not overridable by `mark_step_validated`. The reachable
-    shape is a step that exited NON-ZERO, which the run primitives record faithfully and
-    seal copies through. So this predicate has to read the returncode, not just the
-    validation records.
-
-    Accepts a dict or a PipelineStep; anything else has not failed (it is not a step)."""
-    if step is None:
-        return False
-    get = (step.get if isinstance(step, dict)
-           else lambda k, d=None: getattr(step, k, d))
-    rc = get("returncode")
-    if isinstance(rc, int) and rc != 0:
-        return True
-    for v in (get("validation") or []):
-        vget = (v.get if isinstance(v, dict) else lambda k, d=None: getattr(v, k, d))
-        if vget("passed") is False:
-            return True
-    return False
-
-
-#: What the seal concluded about the how-to. `""` only for a spec so malformed it has
-#: neither field. A derived block is always `verified` (source `steps`); the other states
-#: are those of blocks authored and self-tested before the derivation.
-USAGE_VERIFIED = "verified"
-USAGE_FAILED = "failed"
-USAGE_NOT_ATTEMPTED = "not_attempted"
-#: FOUR states, because "nobody tried" and "we have no record of whether anybody tried"
-#: are different facts and only one of them is a finding. A spec sealed before the
-#: producer was required to state its I4 outcome carries no `usage_verification` block
-#: at all, and `usage_verified: False` on it has never meant anything — seal refuses a
-#: real failure, so the bool could only ever be a default. Rendering that as "not
-#: attempted" is the meter's own sin one layer down: absence rounded up into a verdict,
-#: printed in the artifact the user reads to decide whether to trust the how-to — and it
-#: makes a how-to nothing could run at its locus indistinguishable from a workflow
-#: where nobody bothered.
-USAGE_UNRECORDED = "unrecorded"
-
-
-#: How each state is SHOWN. In the leaf with `usage_status` for the same reason the
-#: status is: the dashboard rendered "not attempted" while the markdown guide printed
-#: the raw enum, so two artifacts about one workflow read differently. One fact, one
-#: reading, one wording.
-USAGE_LABELS = {
-    USAGE_VERIFIED:      "yes",
-    USAGE_FAILED:        "NO — self-test failed",
-    USAGE_NOT_ATTEMPTED: "not attempted",
-    USAGE_UNRECORDED:    "unrecorded — this spec predates the I4 outcome being stated",
-    "":                  "unrecorded",
-}
-
-
-#: `usage_verification.source` of a how-to the seal DERIVED from the recorded steps. A spec
-#: sealed before the derivation carries an authored block (source `trials` / `inferred`,
-#: or none): the I4 walk clause asks only derived blocks to match their steps.
-USAGE_SOURCE_STEPS = "steps"
-
-
-def usage_source(spec: Any) -> str:
-    """THE one reading of where a sealed how-to came from: `steps` for one the seal derived
-    from the recorded run, else whatever the producer recorded (`""` when nothing did)."""
-    if spec is None:
-        return ""
-    get = (spec.get if isinstance(spec, dict)
-           else lambda k, d=None: getattr(spec, k, d))
-    uv = get("usage_verification") or {}
-    src = uv.get("source") if isinstance(uv, dict) else getattr(uv, "source", None)
-    return str(src or "")
-
-
-def usage_label(spec: Any) -> str:
-    """The human wording for a spec's I4 verdict — what a REPORT should print."""
-    st = usage_status(spec)
-    return USAGE_LABELS.get(st, st)
-
-
-def usage_status(spec: Any) -> str:
-    """THE one reading of whether a sealed workflow's how-to was actually proven —
-    for every consumer (the RUN dashboard, the markdown guide, the inventory row).
-
-    Same rule, same reason as `usage_commands` directly above: one field, one reading.
-    `usage_verified` is a bool over a THREE-state fact, and the collapse is not
-    symmetric — seal REFUSES a genuine I4 failure, so `false` on a sealed spec has only
-    ever meant "never attempted", a verdict nobody reached being rendered as one.
-    `usage_verification.status` carries the truth; the bool is the fallback for specs
-    sealed before that field existed.
-
-    This exists as a leaf because the alternative was measured, not imagined: the
-    dashboard had already grown its own private derivation while the guide printed the
-    raw bool, so one page said "not attempted — <reason>" and another said `False`
-    about the same workflow. A shared fact belongs in a leaf, or it is not shared.
-
-    AND THE FALLBACK IS `unrecorded`, NOT `not_attempted`. The bool's asymmetry cuts one
-    way only: `True` is a positive claim the producer made, so it still reads as verified;
-    `False` is what the field defaults to, and on a spec with no `usage_verification` block
-    it has never carried information. Reading it as "nobody attempted the self-test" states
-    a finding on evidence that does not exist — the same rounding this codebase refuses at
-    Layer 1, where a clause with no observation is UNOBSERVED rather than a pass.
-
-    Accepts a dict or a WorkflowSpec."""
-    if spec is None:
-        return ""
-    get = (spec.get if isinstance(spec, dict)
-           else lambda k, d=None: getattr(spec, k, d))
-    uv = get("usage_verification") or {}
-    status = uv.get("status") if isinstance(uv, dict) else getattr(uv, "status", None)
-    if status:
-        return str(status)
-    return USAGE_VERIFIED if get("usage_verified") else USAGE_UNRECORDED
-
-
-def usage_proven_trials(spec: Any) -> list[dict]:
-    """THE one reading of *what the how-to's proof actually ran* — the per-trial record
-    of the literal commands executed, the substitutions they were executed with, and
-    which of those substitutions were the output directory.
-
-    `usage_status` above answers "was the how-to proven". This answers "proven with
-    WHAT" — and it is a separate fact, because the panel a human reads to decide
-    whether to run a pipeline on real data shows `hisat2 -x {OUTPUT_DIR}/idx -1 {R1}`
-    and nothing about which genome, which GTF, which reads. The steps ran every one of
-    those slots as a concrete path; a seal that keeps only the count of trials drops
-    exactly the answer that panel needs.
-
-    This is an OBSERVATION carried through, never a re-derivation. A renderer could in
-    principle re-substitute `usage.trials[*].substitutions` into `command_template`
-    itself — and that would be a second spelling of a command the step already ran
-    exactly. The producer captures; the reader must not scrape.
-
-    Returns `[]` for a spec sealed before the record existed, which is the UNRECORDED
-    state — indistinguishable here from "no trials ran", so a caller that needs to tell
-    those apart must read `usage_status` too. Accepts a dict or a WorkflowSpec."""
-    if spec is None:
-        return []
-    get = (spec.get if isinstance(spec, dict)
-           else lambda k, d=None: getattr(spec, k, d))
-    uv = get("usage_verification") or {}
-    trials = (uv.get("trials") if isinstance(uv, dict)
-              else getattr(uv, "trials", None)) or []
-    if not isinstance(trials, list):
-        return []
-    return [t for t in trials if isinstance(t, dict)]
-
-
-#: What `resource_usage.i7_authoritative` means, as three states rather than a bool.
-RESOURCES_AUTHORITATIVE = "authoritative"      # measured natively; size a job from these
-RESOURCES_EMULATED = "not_authoritative"       # measured under emulation; wrong by ~100x
-RESOURCES_UNRECORDED = "unrecorded"            # sealed before the flag existed
-
-
-def resource_usage_authority(step: Any) -> str:
-    """THE one reading of *whether a step's resource numbers can be trusted*.
-
-    `locus.detect_locus` sets `i7_authoritative` False whenever the run was
-    emulated (an amd64 image on an arm64 host under QEMU), and both producers —
-    `run_tools.py` for a host step and `env_build.py` for an in-container one —
-    write it into `resource_usage`. Every renderer reads this before printing a
-    step's numbers: the RUN dashboard is the page a human opens to review
-    parameters before committing real data, the number it teaches is
-    `#SBATCH --mem`, and under emulation the timings are wrong by roughly two
-    orders of magnitude (over-request, so it wastes allocation rather than
-    crashing jobs — but wrong and actionable).
-
-    THREE states, never two. A spec sealed before the flag existed carries no
-    opinion, and `False` is the default a bool would hand back for it — which
-    would stamp "not authoritative" onto every historical record as if someone
-    had measured that. Absence is UNRECORDED and says so.
-    """
-    if step is None:
-        return RESOURCES_UNRECORDED
-    get = (step.get if isinstance(step, dict)
-           else lambda k, d=None: getattr(step, k, d))
-    ru = get("resource_usage")
-    if not isinstance(ru, Mapping):
-        ru = getattr(ru, "__dict__", None) if ru is not None else None
-        if not isinstance(ru, Mapping):
-            return RESOURCES_UNRECORDED
-    flag = ru.get("i7_authoritative")
-    if flag is True:
-        return RESOURCES_AUTHORITATIVE
-    if flag is False:
-        return RESOURCES_EMULATED
-    return RESOURCES_UNRECORDED
-
-
-def usage_output_validations(spec: Any) -> list[dict]:
-    """THE one reading of *what each produced file was validated AS*.
-
-    The run tools validate every detected output against a declared or inferred type,
-    and the derivation carries each record into the trial as `{pattern, file,
-    expected_type, passed, method}`. So the record knows the type of every file the
-    how-to produced.
-
-    The how-to panel's `Type` column read `usage.outputs[*].type`, the AUTHORED
-    field, which is empty on every spec in the corpus — so a declared column
-    rendered blank while the observed answer sat one level down. It looked
-    cosmetic. It is the same defect as the ENV report's prose: the artifact
-    printing what someone typed instead of what the runtime saw.
-
-    Returns `[]` when nothing was recorded — which covers both "sealed before
-    the field was carried through" and "no trial ran". A caller that must tell
-    those apart reads `usage_status` too, exactly as `usage_proven_trials` says.
-    """
-    out: list[dict] = []
-    for t in usage_proven_trials(spec):
-        vrs = t.get("validation_results")
-        if not isinstance(vrs, list):
-            continue
-        for v in vrs:
-            if isinstance(v, Mapping):
-                out.append(dict(v))
-    return out
-
-
-def usage_output_type(spec: Any, output: Any) -> str:
-    """The type to SHOW for one `usage.outputs[*]` entry: what the author
-    declared if they declared one, else what the steps actually validated
-    those files as, else `""` — which a renderer must show as unrecorded rather
-    than as an empty cell."""
-    get = (output.get if isinstance(output, Mapping)
-           else lambda k, d=None: getattr(output, k, d))
-    declared = (get("type") or "").strip()
-    if declared:
-        return declared
-    patterns = [p for p in (get("files") or []) if isinstance(p, str)]
-    observed = {v.get("expected_type") for v in usage_output_validations(spec)
-                if v.get("pattern") in patterns and v.get("expected_type")}
-    observed.discard("any")
-    return ", ".join(sorted(str(o) for o in observed))
-
-
-# ---------------------------------------------------------------------------
-# What the seal records about a run — THE one reading of each.
-# ---------------------------------------------------------------------------
-
-def installed_version_of(pkg: Mapping) -> str:
-    """Best-known INSTALLED version of a package record. `version` is what the package
-    manager recorded installing; a release binary records its version only in the
-    release tag of `binary_url` — the asset actually downloaded, an install fact.
-
-    It must NOT scrape the `conda_spec` / `pip_spec` string: that is the REQUESTED
-    constraint (`samtools=1.21`, or even `>=1.10`), not what resolved. Absence returns
-    '?' — never a borrowed request."""
-    v = pkg.get("version")
-    if v:
-        return str(v)
-    im = pkg.get("install_method") if isinstance(pkg.get("install_method"), dict) else {}
-    url = im.get("binary_url") or im.get("source") or ""
-    m = re.search(r"/releases/download/([^/]+)/", url)   # .../download/v2.13.0/asset
-    if m:
-        return m.group(1).lstrip("vV")
-    return "?"
-
-
-def key_packages(spec: Mapping) -> dict[str, str]:
-    """name → installed version for the tools in this env, from a draft OR a sealed
-    spec. Drafts carry install_steps[].installed_packages; sealed specs a derived
-    packages[] (authoritative)."""
-    out: dict[str, str] = {}
-    for st in spec.get("install_steps", []) or []:
-        for ip in (st.get("installed_packages") or []):
-            if isinstance(ip, dict) and ip.get("name") and ip["name"] not in out:
-                out[ip["name"]] = installed_version_of(ip)
-    for p in spec.get("packages", []) or []:
-        if isinstance(p, dict) and p.get("name"):
-            out[p["name"]] = installed_version_of(p)
-    return out
-
-
-def executed_commands(spec: Mapping) -> list[dict]:
-    """The commands a record may show as having run: each `{command, outputs, source}`,
-    drawn only from pipeline_steps that ran (returncode 0) AND passed validation, plus
-    the usage commands iff the seal proved them — so every command surfaced is
-    provably executed and checked. Gated on `usage_status`, not the raw bool: a spec on
-    disk can carry `usage_verified: true` beside `status: not_attempted`."""
-    out: list[dict] = []
-    for s in spec.get("pipeline_steps", []) or []:
-        if not isinstance(s, dict):
-            continue
-        if s.get("returncode") not in (0, None):
-            continue
-        cmd = s.get("command")
-        if not cmd or not step_is_validated(s):
-            continue
-        outs = s.get("detected_outputs") or list((s.get("validation") or {}).keys())
-        out.append({"command": cmd, "outputs": outs, "source": f"pipeline_step {s.get('step')}"})
-    if usage_status(spec) == USAGE_VERIFIED:
-        cmds = usage_commands(spec.get("usage") or {})
-        for i, c in enumerate(cmds, 1):
-            src = ("usage.command_template (proven by the steps)" if len(cmds) == 1
-                   else f"usage.command_template step {i}/{len(cmds)} (proven by the steps)")
-            out.append({"command": c, "outputs": [], "source": src})
-    return out
-
-
-def validated_in_shipped_image(spec: Mapping, freeze_record: Optional[Mapping] = None,
-                               valid_digests: Optional[set] = None) -> bool:
-    """True iff EVERY validated step ran inside a SHIPPED frozen env image, matched by
-    digest — the bytes the user will run are the exact bytes we validated. The
-    strongest honesty claim the two-layer model can make.
-
-    A multi-env workflow chains several frozen envs; pass `valid_digests` = every frozen
-    env image digest (from the EnvCache). Single-env is the default: omit it and the one
-    freeze_record's digest is the set."""
-    if valid_digests is None:
-        dig = (freeze_record or {}).get("image_digest")
-        valid_digests = {dig} if dig else set()
-    valid_digests = {d for d in valid_digests if d}
-    if not valid_digests:
-        return False
-    steps = [s for s in (spec.get("pipeline_steps") or []) if isinstance(s, dict)]
-    validated = [s for s in steps if step_is_validated(s)]
-    if not validated:
-        return False
-    return all(_step_ran_in_shipped_image(s, valid_digests) for s in validated)
-
-
-def _step_ran_in_shipped_image(s: Mapping, valid_digests: set) -> bool:
-    """One validated step's shipped-image claim: it ran in a container whose digest is
-    one of the frozen envs'. A CLUSTER-locus step's recorded digest is the EnvCache's
-    NOMINAL one, copied from the freeze record and never observed on the cluster, so
-    matching it alone is circular: the step must also carry `cluster_image_verified`,
-    proof that run_step_on_cluster fingerprinted the .sif that ran. A local
-    run_step_in_container step captured its digest from the image that really ran."""
-    if not (s.get("ran_in_container")
-            and s.get("container_image_digest") in valid_digests):
-        return False
-    is_cluster = (s.get("validation_locus") == "cluster"
-                  or (s.get("resource_usage") or {}).get("locus") == "cluster")
-    if is_cluster:
-        return bool(s.get("cluster_image_verified"))
-    return True
-
-
-class WorkflowSpec(BaseModel):
-    """Layer 2 — a workflow that runs on a FROZEN environment, pinned by digest.
-
-    The two-layer split: an ENVIRONMENT is solved once (Layer 1 — finalize +
-    freeze + EnvCache, content-addressed) and a WORKFLOW *consumes* it. The
-    workflow is the run-many, per-experiment artifact; pinning the env by
-    content_digest is the wall that lets the biology layer ignore install
-    concerns entirely. Where PipelineSpec embeds the env build (packages,
-    install_steps, docker), a WorkflowSpec only REFERENCES the env by digest and
-    carries the validated run + usage contract + the rendered user guide + the
-    driver env (the env that runs the workflow — the gap nf-core/Snakemake
-    leave open).
-    """
-    model_config = ConfigDict(extra="allow")
-
-    workflow_name:      str
-    description:        str
-    created_at:         str
-    # The environment this workflow runs on — pinned by digest (Layer-1 artifact).
-    env_request_key:    str
-    env_content_digest: str
-    env_image:          str                       # adopt/built shipping handle (by digest)
-    env_hpc_delivery:   dict = {}                  # how to get the env onto the HPC
-    # The validated run. REQUIRED, no default: the producer (seal) must DERIVE and
-    # STATE the real run status from the steps — a defaulted "in_progress" stamped
-    # into every sealed spec is the "permissive model with defaults authors drift"
-    # anti-pattern. seal computes it via
-    # spec_writer.derive_pipeline_status; a spec that omits it fails model_validate.
-    pipeline_status:    PipelineStatus
-    usage_verified:     bool = False
-    # WHY usage_verified is what it is. The bool alone conflates "tested and it FAILED"
-    # with "never tested" — and since seal REFUSES the former, every usage_verified=False
-    # that reached disk meant the latter, while dashboards rendered it as a verdict on the
-    # how-to. {status: verified|failed|not_attempted, reason, locus, trial_count, passed}.
-    # Renderers must consult this before making any claim about the how-to.
-    usage_verification: Optional[dict] = None
-    # validated == shipped: every validated step ran INSIDE the pinned env image
-    # (matched by digest), so the bytes the user runs are the bytes we tested.
-    validated_in_shipped_image: bool = False
-    usage:              Optional[UsageTemplate] = None
-    pipeline_steps:     list[PipelineStep] = []
-    # External input sources the run consumes. Carried so the WorkflowSpec is
-    # SELF-VERIFYING: I8 (every step input traces to a prior output or an external
-    # source) can be re-checked against the artifact alone, not just the draft it
-    # was sealed from.
-    test_data:            Optional[TestDataRef] = None
-    # {status: verified|unanchored|not_attempted, checked, anchored}. Same reason
-    # `usage_verification` exists beside `usage_verified`: the invariant only ever emits
-    # a violation, so silence conflates "every input re-verified against the anchor
-    # recorded when it was selected" with "nothing was anchored, so nothing was compared".
-    # Renderers must consult this before claiming anything about the run's inputs.
-    test_data_integrity:  Optional[dict] = None
-    reference_databases:  list[ReferenceDatabase] = []
-    runtime_configs:      list[RuntimeConfig] = []
-    authored_artifacts:   list[AuthoredArtifact] = []
-    # Not an input SOURCE — a runtime PREREQUISITE, carried so seal's standalone I10
-    # re-check has the services to verify.
-    service_dependencies: list[ServiceDependency] = []
-    # Driver env: what runs the workflow (records the orchestrator's env, too).
-    driver_env:         dict = {}                  # {conda_env, python_version, key_packages}
-
-    def to_yaml(self) -> str:
-        return yaml.dump(self.model_dump(exclude_none=True),
-                         default_flow_style=False, sort_keys=False)
-
-

@@ -1,4 +1,4 @@
-"""REPORT VERSION HONESTY (audit 2026-07-19, Phase 3 / W1·W3·W5·W6).
+"""REPORT VERSION HONESTY: the installed version shown is observed, never the request.
 
 The user's non-negotiable: an install deliverable must NEVER lie about what is
 actually in the shipped image. "Worst case: it says installed 7.0.2 but actually
@@ -13,7 +13,6 @@ unlabelled, on a green validated row.
 Each test here fails on the pre-fix code:
   W1  ENV.html Installed cell echoed `req_v`               -> now observed-or-absent
   W6  list_installed `resolved or pinned`                  -> now observed-or-None
-  W3  GUIDE.md title/key-packages from the request spec    -> now observed
   W5  divergence (requested != observed) was never flagged -> now ⚠ on every surface
 
 The rule the fixes encode: the installed column is sourced ONLY from observations of
@@ -31,7 +30,6 @@ from env_records import shipped_binary
 from agent.skills.attestation import build_attestation
 from agent.skills.env_report_html import render_env_report_html
 from agent.skills.resources import _semantic_versions
-from agent.models.core_data import installed_version_of as _version_of
 
 
 # ── fixtures: a freeze_from_image ADOPT of the authors' own published image ──────
@@ -295,14 +293,3 @@ def test_recipe_yaml_observed_sbom_uses_resolved_packages_not_a_colliding_key():
     assert "resolved_packages" in r and r["resolved_packages"], "observed SBOM missing"
     assert "installed_packages" not in r, (
         "top-level installed_packages collides with the per-step request pin")
-
-
-def test_version_of_does_not_scrape_the_request_spec():
-    # only the requested conda_spec is present (no resolved `version`) — the honest
-    # answer is 'unknown', never the request constraint parsed back out.
-    pkg = {"name": "samtools", "install_method": {"conda_spec": "samtools=1.21"}}
-    assert _version_of(pkg) == "?", "scraped the requested spec string as the version (W3)"
-    # a real release-binary tag IS an install fact and stays
-    rel = {"name": "mosdepth", "install_method": {
-        "binary_url": "https://github.com/brentp/mosdepth/releases/download/v0.3.6/mosdepth"}}
-    assert _version_of(rel) == "0.3.6"

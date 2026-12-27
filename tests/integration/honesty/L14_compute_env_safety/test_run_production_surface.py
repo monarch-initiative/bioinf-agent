@@ -3,7 +3,7 @@ L14 cheat-guards — run_production_pipeline, the production verb for a RENDERED
 
 The verb copies a rendered pipeline directory into `run_dir` on the env named, makes the
 caller's samplesheet its samples.csv, checks the images and every bound path AT THE
-LOCUS and the references against the seal, then launches the one way a rendered
+LOCUS and the references against the build, then launches the one way a rendered
 pipeline runs (sbatch launcher.sh / nextflow run -profile local). Pure/surface tests —
 no real docker, no ssh: every remote probe is a fake that records what it was asked.
 
@@ -32,11 +32,9 @@ from pathlib import Path
 import pytest
 import yaml
 
-from agent.models.core_data import WorkflowSpec
 from agent.skills import cluster_jobs, run_production, stage_apptainer, submit_workflow, transfer, workspace
-from agent.skills.pipeline_record import derive_pipeline_record
 from agent.skills.pipeline_render import MANIFEST_PATH, RECORD_PATH, parse_manifest, render_pipeline_dir
-from pipeline_fixtures import sealed_rnaseq_spec
+from pipeline_fixtures import rnaseq_record
 
 
 @pytest.fixture(autouse=True)
@@ -52,15 +50,12 @@ def _proof_is_faked(monkeypatch):
 # ===========================================================================
 
 def _render(tmp_path: Path, name: str = "rnaseq_counts", *, compute_env=None, sif_paths=None,
-            spec=None, resources=None, overwrite=False) -> Path:
-    """A rendered pipeline under the (sandboxed) pipelines zone. Its sealed spec is
-    written where the record points so the data-pin check can read it."""
-    spec = spec if spec is not None else sealed_rnaseq_spec()
-    spec_path = tmp_path / f"{name}.workflow.yaml"
-    spec_path.write_text(yaml.safe_dump(spec.model_dump()))
-    record = derive_pipeline_record(
-        spec, name=name, spec_path=str(spec_path),
-        sif_paths=sif_paths, compute_env=compute_env, resources=resources,
+            samples=None, sized=None, inputs=None, overwrite=False) -> Path:
+    """A built pipeline under the (sandboxed) pipelines zone, generated from the fixture
+    description; `inputs` are the shared files anchored when it was built."""
+    record = rnaseq_record(
+        samples, name=name, sized=sized, inputs=inputs,
+        sif_paths=sif_paths, compute_env=compute_env,
         modules=["apptainer/1.5.0", "nextflow/25.04.7"] if compute_env else None,
         local_runtime=_local_runtime(tmp_path))
     out = workspace.pipelines_dir() / name
@@ -163,12 +158,12 @@ def _run_local(tmp_path, pipeline, run_dir, *, samplesheet="", params=None, acce
 
 class TestGates:
     @pytest.mark.integration
-    def test_unknown_pipeline_refused_with_what_is_rendered(self, tmp_path, local_ok):
+    def test_unknown_pipeline_refused_with_what_is_built(self, tmp_path, local_ok):
         _render(tmp_path, "have")
         d = tmp_path / "proj"; d.mkdir()
         r = _run_local(tmp_path, "nope", d / "run1", access=_local_access(tmp_path, str(d)))
-        assert r["outcome"] == "refused" and r["code"] == "run_production.no_rendered_pipeline"
-        assert r["rendered_pipelines"] == ["have"]
+        assert r["outcome"] == "refused" and r["code"] == "run_production.no_built_pipeline"
+        assert r["built_pipelines"] == ["have"]
 
     @pytest.mark.integration
     @pytest.mark.parametrize("bad", ["relative/run", "/run;rm -rf /", "/run dir"])
@@ -441,7 +436,7 @@ class TestLocalLaunch:
         jm = _FakeJobManager()
         r = _run_local(tmp_path, "rnaseq_counts", d / "run1", samplesheet=_sheet(tmp_path, [str(fq)]),
                        params={"stranded": "yes"}, access=_local_access(tmp_path, str(d)), jm=jm)
-        # launched; and said so: the seal never ran stranded=yes
+        # launched; and said so: the proof never ran stranded=yes
         assert (r["outcome"], r["code"]) == ("degraded", "run_production.values_unproven"), r
         run = d / "run1"
         for rel in ("main.nf", "nextflow.config", "params.yaml", "launcher.sh", "samples.csv", MANIFEST_PATH):
@@ -474,7 +469,7 @@ class TestLocalLaunch:
             project_name="demo", compute_env_name="laptop", pipeline="rnaseq_counts", run_dir=str(d / "run1"),
             samplesheet=_sheet(tmp_path, [str(fq)]), params=_refs(tmp_path), launch_params={"stranded": "yes"},
             access_path=_local_access(tmp_path, str(d)), _job_manager=jm)
-        assert r["code"] == "run_production.values_unproven", r       # the seal never ran stranded=yes
+        assert r["code"] == "run_production.values_unproven", r       # the proof never ran stranded=yes
         assert jm.calls[0]["command"].endswith("-params-file params.yaml -resume --stranded yes")
         assert "\nstranded: reverse\n" in (d / "run1" / "params.yaml").read_text()   # the directory's own default
         assert r["params"]["stranded"] == "yes" and r["launch_params"] == {"stranded": "yes"}
@@ -487,9 +482,9 @@ class TestLocalLaunch:
         assert bad["code"] == "run_production.unknown_param"
 
     @pytest.mark.integration
-    def test_a_value_the_seal_never_ran_is_named_beside_the_launch(self, tmp_path, local_ok):
-        """The sealed self-test ran STRANDED=reverse only: a launch in another mode is a
-        legitimate run of a how-to that was never proven in it, and the result says so
+    def test_a_value_the_proof_never_ran_is_named_beside_the_launch(self, tmp_path, local_ok):
+        """The build's proof ran stranded=reverse only: a launch in another mode is a
+        legitimate run of a pipeline that was never proven in it, and the result says so
         (paths and sample names are not modes and are never named)."""
         _render(tmp_path)
         d = tmp_path / "proj"; d.mkdir()
@@ -499,7 +494,7 @@ class TestLocalLaunch:
                        params={"stranded": "yes"}, access=ap)
         assert (r["outcome"], r["code"]) == ("degraded", "run_production.values_unproven"), r
         assert r["value_check"] == {"status": "checked",
-                                    "unproven": [{"param": "STRANDED", "values": ["yes"], "proven": ["reverse"]}]}
+                                    "unproven": [{"param": "stranded", "values": ["yes"], "proven": ["reverse"]}]}
         manifest = __import__("json").loads(Path(r["manifest_path"]).read_text())
         assert manifest["value_check"] == r["value_check"]
         again = _run_local(tmp_path, "rnaseq_counts", d / "run1", access=ap)     # the run's own params.yaml
@@ -606,13 +601,13 @@ class TestLocalLaunch:
     @pytest.mark.integration
     def test_a_directory_holding_another_render_is_refused(self, tmp_path, local_ok):
         _render(tmp_path, "a")
-        _render(tmp_path, "b", spec=sealed_rnaseq_spec(["SRR1039508"]))
+        _render(tmp_path, "b", samples=["SRR1039508"])
         d = tmp_path / "proj"; d.mkdir()
         fq = d / "r1.fq"; fq.write_text("x")
         ap = _local_access(tmp_path, str(d))
         assert _run_local(tmp_path, "a", d / "run1", samplesheet=_sheet(tmp_path, [str(fq)]), access=ap)["success"]
         r = _run_local(tmp_path, "b", d / "run1", access=ap)
-        assert r["code"] == "run_production.run_dir_holds_another_render"
+        assert r["code"] == "run_production.run_dir_holds_another_pipeline"
 
     @pytest.mark.integration
     def test_a_re_render_of_the_same_pipeline_relaunches_in_place(self, tmp_path, local_ok):
@@ -631,10 +626,10 @@ class TestLocalLaunch:
         # a key the run's params.yaml lacks (as when the new render added a parameter) is
         # appended as the render writes it, comment included; the run's values stay
         lacking = "".join(ln for ln in params_before.splitlines(keepends=True)
-                          if not ln.startswith("gtf:") and not ln.startswith("# GTF "))
+                          if not ln.startswith("gtf:") and not ln.startswith("# gtf "))
         assert "gtf:" not in lacking and lacking != params_before
         (d / "run1" / "params.yaml").write_text(lacking)
-        _render(tmp_path, resources={"HISAT2": {"cpus": 8, "mem": "16G", "time": "01:00:00"}}, overwrite=True)
+        _render(tmp_path, sized={"hisat2": {"cpus": 8, "mem": "16G", "time": "01:00:00"}}, overwrite=True)
         assert (pdir / "nextflow.config").read_text() != (d / "run1" / "nextflow.config").read_text()
         r = _run_local(tmp_path, "rnaseq_counts", d / "run1", access=ap)
         assert r["outcome"] in ("proven", "degraded") and r["reused_run_dir"] is True, r
@@ -644,7 +639,7 @@ class TestLocalLaunch:
         assert r["params_added"] == ["gtf"] and r["files_rewritten"] == ["params.yaml"]
         after = (d / "run1" / "params.yaml").read_text()
         assert after.startswith(lacking) and after.endswith("gtf: " + r["params"]["gtf"] + "\n")
-        assert "\n# GTF " in after and "\nstranded: 'yes'\n" in after
+        assert "\n# gtf " in after and "\nstranded: 'yes'\n" in after
         assert launcher.read_text().endswith("# mine\n") and r["edited_since_render"] == ["launcher.sh"]
         again = _run_local(tmp_path, "rnaseq_counts", d / "run1", access=ap)
         assert "render_refreshed" not in again and "params_added" not in again
@@ -660,7 +655,7 @@ class TestLocalLaunch:
                           access=ap)["success"]
         cfg = d / "run1" / "nextflow.config"
         cfg.write_text(cfg.read_text() + "// mine\n")
-        _render(tmp_path, resources={"HISAT2": {"cpus": 8, "mem": "16G", "time": "01:00:00"}}, overwrite=True)
+        _render(tmp_path, sized={"hisat2": {"cpus": 8, "mem": "16G", "time": "01:00:00"}}, overwrite=True)
         r = _run_local(tmp_path, "rnaseq_counts", d / "run1", access=ap)
         assert (r["outcome"], r["code"]) == ("refused", "run_production.run_dir_edited"), r
         assert "nextflow.config" in r["error"] and cfg.read_text().endswith("// mine\n")
@@ -789,20 +784,20 @@ def _run_ssh(tmp_path, pipeline, run_dir, *, samplesheet="", params=None, wallti
 
 class TestClusterLaunch:
     @pytest.mark.integration
-    def test_rendered_for_another_env_refused(self, tmp_path, monkeypatch):
+    def test_built_for_another_env_refused(self, tmp_path, monkeypatch):
         _Remote().install(monkeypatch)
         _render(tmp_path, compute_env="other_cluster", sif_paths=_SIF)
         r = _run_ssh(tmp_path, "rnaseq_counts", "/work/pipelines/run1",
                      samplesheet=_sheet(tmp_path, ["/data/r1.fq"]))
-        assert r["code"] == "run_production.rendered_for_other_env"
+        assert r["code"] == "run_production.built_for_other_env"
 
     @pytest.mark.integration
-    def test_rendered_without_a_cluster_refused(self, tmp_path, monkeypatch):
+    def test_built_without_a_cluster_refused(self, tmp_path, monkeypatch):
         _Remote().install(monkeypatch)
         _render(tmp_path)
         r = _run_ssh(tmp_path, "rnaseq_counts", "/work/pipelines/run1",
                      samplesheet=_sheet(tmp_path, ["/data/r1.fq"]))
-        assert r["code"] == "run_production.rendered_without_cluster" and "env='hpc'" in r["remedy"]
+        assert r["code"] == "run_production.built_without_cluster" and "env='hpc'" in r["remedy"]
 
     @pytest.mark.integration
     def test_sif_not_staged_refused_with_the_staging_call(self, tmp_path, monkeypatch):
@@ -814,7 +809,7 @@ class TestClusterLaunch:
         assert "stage_apptainer_image(project_name='demo', compute_env_name='hpc', freeze_request_key=" in r["remedy"]
 
     @pytest.mark.integration
-    def test_rendered_for_a_zone_the_env_no_longer_uses_says_rerender(self, tmp_path, monkeypatch):
+    def test_built_for_a_zone_the_env_does_not_use_says_build_again(self, tmp_path, monkeypatch):
         """The access file moved the env's container zone after the render. Staging writes
         into the NEW zone, so a "stage it" refusal would never be satisfied; the remedy is
         the re-render, named with the record's own arguments."""
@@ -823,9 +818,10 @@ class TestClusterLaunch:
         _render(tmp_path, compute_env="hpc", sif_paths=old)
         r = _run_ssh(tmp_path, "rnaseq_counts", "/work/pipelines/run1",
                      samplesheet=_sheet(tmp_path, ["/data/r1.fq"]))
-        assert r["code"] == "run_production.rendered_for_other_zone" and r["container_zone"] == "/work/containers"
+        assert r["code"] == "run_production.built_for_other_zone" and r["container_zone"] == "/work/containers"
         assert r["sif_paths"] == ["/old/containers/rnaseq_counts_abc.sif"]
-        assert "render_pipeline(sealed_workflow='rnaseq_counts_workflow', name='rnaseq_counts', env='hpc', overwrite=True)" in r["remedy"]
+        assert r["remedy"].endswith(f"build_pipeline(description=<the `description` in {RECORD_PATH}>, compute_env='hpc', "
+                                    f"overwrite=True)")
 
     @pytest.mark.integration
     def test_a_sheet_path_missing_on_the_cluster_refused(self, tmp_path, monkeypatch):
@@ -954,7 +950,7 @@ class TestClusterLaunch:
         # params= and walltime= are IN the run directory, so a launch by hand runs the same
         params_yaml = remote.sent["/work/pipelines/run1/params.yaml"].decode()
         assert "\nstranded: reverse\n" in params_yaml and "\noutdir: /work/pipelines/run1/out\n" in params_yaml
-        assert params_yaml.startswith("# rendered from sealed workflow"), "comments are kept"
+        assert params_yaml.startswith("# pipeline rnaseq_counts, generated from its description (.pipeline/pipeline.yaml)"), "comments are kept"
         launcher = remote.sent["/work/pipelines/run1/launcher.sh"].decode()
         assert "\n#SBATCH --time=1-00:00:00\n" in launcher
         assert remote.sbatch == {"dir": "/work/pipelines/run1", "sbatch_args": [], "launcher_args": []}
@@ -963,11 +959,12 @@ class TestClusterLaunch:
         assert r["samplesheet"]["rows"] == 2
         assert Path(r["manifest_path"]).is_file()
         # The index prefix names a family of files: observed as such (compgen), never as a
-        # file that is "not there"; and the seal's own step built it, which the finding says.
+        # file that is "not there"; a path the build did not anchor says so.
         by_slot = {f["slot"]: f for f in r["reference_check"]["findings"]}
         assert by_slot["hisat2_index"]["exists"] is True
         assert by_slot["hisat2_index"]["verdict"] == "unanchored"
-        assert by_slot["hisat2_index"]["reason"].startswith("produced by the sealed workflow's own step ")
+        assert by_slot["hisat2_index"]["reason"] == ("this path is not one the pipeline was built with — the run "
+                                                     "may be correct, but nothing pins it")
 
     @pytest.mark.integration
     def test_a_project_directory_needs_exec_too(self, tmp_path, monkeypatch):
@@ -1026,7 +1023,7 @@ class TestClusterLaunch:
         old_sums = {rel: hashlib.sha256((pdir / rel).read_bytes()).hexdigest()
                     for rel in parse_manifest(old[MANIFEST_PATH]) if (pdir / rel).is_file()}
         _render(tmp_path, compute_env="hpc", sif_paths=_SIF, overwrite=True,
-                resources={"HISAT2": {"cpus": 8, "mem": "16G", "time": "01:00:00"}})
+                sized={"hisat2": {"cpus": 8, "mem": "16G", "time": "01:00:00"}})
         assert (pdir / MANIFEST_PATH).read_text() != old[MANIFEST_PATH], "the re-render changed the pipeline"
         texts = {**old, "samples.csv": "sample,reads\nS1,/data/r1.fq\n"}
         remote = _Remote(existing={"/work/pipelines", "/data/r1.fq"} | _REFS, sifs=set(_SIF.values()),
@@ -1045,7 +1042,7 @@ class TestClusterLaunch:
         remote.writes.clear()
         _render(tmp_path, "other", compute_env="hpc", sif_paths=_SIF)
         o = _run_ssh(tmp_path, "other", "/work/pipelines/run1")
-        assert o["code"] == "run_production.run_dir_holds_another_render" and remote.writes == {}
+        assert o["code"] == "run_production.run_dir_holds_another_pipeline" and remote.writes == {}
 
     @pytest.mark.integration
     def test_a_run_the_scheduler_still_holds_is_never_launched_over(self, tmp_path, monkeypatch):
@@ -1061,7 +1058,7 @@ class TestClusterLaunch:
 
     @pytest.mark.integration
     def test_a_bad_param_is_refused_before_anything_is_asked_of_the_cluster(self, tmp_path, monkeypatch):
-        remote = _Remote().install(monkeypatch)
+        _Remote().install(monkeypatch)
         probed = []
         monkeypatch.setattr(run_production, "_remote_run_dir_state",
                             lambda *a, **kw: probed.append(1) or {})
@@ -1083,20 +1080,18 @@ class TestClusterLaunch:
 # ===========================================================================
 
 class TestReferencePins:
-    """The shared reference a run binds against what the workflow was sealed with. The
+    """The shared reference a run binds against what the pipeline was built with. The
     fixture's GTF is a shared path parameter; when the run binds the SAME path as the
-    seal, the bytes decide: same → proven, changed → degraded, never a refusal."""
+    build anchored, the bytes decide: same → proven, changed → degraded, never a refusal."""
 
     def _setup(self, tmp_path, *, gtf_text: str, rebind_text: str | None):
         gpath = tmp_path / "chr22.gtf"
         gpath.write_text(gtf_text)
-        data = sealed_rnaseq_spec().model_dump()
-        data["reference_databases"].append({
-            "name": "gtf", "version": "v47", "local_path": str(gpath), "available": True,
-            "sha256": hashlib.sha256(gtf_text.encode()).hexdigest(), "size_bytes": len(gtf_text)})
+        anchored = [{"param": "gtf", "path": str(gpath), "kind": "file",
+                     "sha256": hashlib.sha256(gtf_text.encode()).hexdigest(), "size_bytes": len(gtf_text)}]
         if rebind_text is not None:
             gpath.write_text(rebind_text)
-        _render(tmp_path, spec=WorkflowSpec.model_validate(data))
+        _render(tmp_path, inputs=anchored)
         d = tmp_path / "proj"; d.mkdir()
         fq = d / "r1.fq"; fq.write_text("x")
         return d, fq
@@ -1111,9 +1106,8 @@ class TestReferencePins:
 
     @pytest.mark.integration
     def test_the_matching_reference_is_a_clean_proven_run(self, tmp_path, local_ok):
-        """The pinned GTF matches by content; the index was never pinned by the seal
-        (it was built by a recorded step), which is STATED as unanchored and is no
-        downgrade — the run is proven, and the manifest says exactly which is which."""
+        """The anchored GTF matches by content; the index is a path the build did not
+        anchor, which is STATED as unanchored and is no downgrade — the run is proven, and the manifest says exactly which is which."""
         d, fq = self._setup(tmp_path, gtf_text="chr22\tv47\n", rebind_text=None)
         r = _run_local(tmp_path, "rnaseq_counts", d / "run1", samplesheet=_sheet(tmp_path, [str(fq)]),
                        access=_local_access(tmp_path, str(d)))
@@ -1123,7 +1117,7 @@ class TestReferencePins:
                                                                         "unanchored": 1, "unverified": 0}
         by_slot = {f["slot"]: f["verdict"] for f in check["findings"]}
         assert by_slot == {"gtf": "match", "hisat2_index": "unanchored"}
-        assert check["summary"] == "1 matched, 1 not pinned by the sealed workflow"
+        assert check["summary"] == "1 matched, 1 not among the files the pipeline was built with"
         manifest = __import__("json").loads(Path(r["manifest_path"]).read_text())
         assert manifest["reference_check"]["status"] == "unanchored"
 

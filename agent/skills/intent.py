@@ -24,8 +24,9 @@ they always were: at the EXIT (the honesty contract).
 
 THE MODELS ARE A SEAM, NOT DOCUMENTATION. `RequestIntent` mirrors `core_data.ShippedBinary`
 — `extra="forbid"` + NO fabricating defaults — for the same reason that model earned it:
-a permissive model with defaults does not CATCH missing intent, it AUTHORS a fake one (the
-`WorkflowSpec.outputs=[]` scar). "The user did not say" is a FACT the producer must state
+a permissive model with defaults does not CATCH missing intent, it AUTHORS a fake one (a
+default `outputs=[]` states "no outputs" for a record that observed none). "The user did
+not say" is a FACT the producer must state
 (`version=None`, a gap in `unknowns[]`), never a value invented by a default (`"latest"`).
 Read an intent in through `parse_intent()` — the input-side analog of
 `core_data.shipped_binaries()` — so a malformed intake fails at the seam, loudly, rather

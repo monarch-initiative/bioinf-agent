@@ -31,8 +31,7 @@ Honesty guarantees, made structural:
 Self-contained: the shared shell's CSS plus the picture's own (scoped inside the
 <svg>), one inline SVG, and a few lines of inline JS that only toggle CSS classes on
 hover — with JS off the page reads the same, minus the highlighting. Same shell,
-banner and palette as the ENV report and the RUN dashboard, so the three pages are
-one family. One public fn: render_pipeline_page; `picture_layout` is the picture's
+banner and palette as the ENV report, so the two pages are one family. One public fn: render_pipeline_page; `picture_layout` is the picture's
 geometry and `directory_tree` the directory's entries, exposed so a test can measure
 them.
 """

@@ -1,7 +1,7 @@
 """
 L14 cheat-guards — the sbatch leg's parsing and validation surface (agent/skills/
-submit_workflow.py), shared by run_production_pipeline, run_step_on_cluster and the
-reference-data download job:
+submit_workflow.py), shared by run_production_pipeline and the reference-data
+download job:
 
   - the remote run directory is validated (abs path, no `..`, no shell metachars)
     BEFORE any I/O
@@ -9,8 +9,6 @@ reference-data download job:
     and refuses anything else with the raw stdout surfaced
 """
 from __future__ import annotations
-
-from pathlib import Path
 
 import pytest
 

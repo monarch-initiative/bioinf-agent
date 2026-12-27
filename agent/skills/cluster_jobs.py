@@ -43,7 +43,7 @@ from pathlib import Path
 from typing import Optional
 
 from agent.skills import compute_access
-from agent.skills.outcomes import refused, broke, loop
+from agent.skills.outcomes import refused, broke
 from agent.skills.snapshot import _SEEN_FN, _login_shell, _ssh_argv, _ssh_failure_hint
 
 
@@ -119,7 +119,7 @@ def classify_sacct_row(row: dict) -> tuple[str, str]:
     A killed job is not harmless just because nothing downstream noticed. It
     dies mid-write, so its outputs are TRUNCATED rather than absent: a TIMEOUT
     during a BAM write leaves a file that exists, is non-empty, and validates.
-    That is the shape that seals green.
+    That is the shape an existence-and-size check passes.
 
     SUCCEEDED therefore requires BOTH a COMPLETED state and a `0:0` exit code.
     A COMPLETED row carrying a non-zero rc is a contradiction, and the honest
@@ -605,16 +605,12 @@ def jobs_in_dir(lines: list[str]) -> tuple[list[str], Optional[str]]:
 
 
 # ---------------------------------------------------------------------------
-# remote_paths_exist — loud input precondition for run_step_on_cluster
+# remote_paths_exist — the paths a launch names, checked at the cluster
 # ---------------------------------------------------------------------------
 #
-# run_step_on_cluster uploads only the 3 rendered workflow files; it does NOT
-# stage input DATA (unlike run_step_in_container, which bind-mounts local
-# paths). So a declared input that isn't already on the cluster fails DEEP
-# inside the Nextflow run — an opaque, wasted SLURM submission. This does a
-# single ssh `seen` batch BEFORE sbatch so the caller gets the offending
-# path immediately instead. Fail-loud, no auto-staging (the user's rails say
-# where data may go; we don't invent an upload).
+# A path that is not on the cluster fails deep inside the Nextflow run, an opaque
+# and wasted SLURM submission. One ssh batch before sbatch names the missing
+# path instead. Nothing is staged here: where data may go is the user's to say.
 
 # An absolute path made only of filesystem-safe chars. Anything else is
 # refused BEFORE it reaches the shell — no metacharacter can ride in.
@@ -659,197 +655,7 @@ def remote_paths_exist(env: dict, paths: list[str], *,
     if missing:
         return refused("cluster.inputs_missing", error=
             f"{len(missing)} declared input(s) do not exist on the cluster: "
-            f"{missing[:5]}. run_step_on_cluster does NOT stage input DATA — "
-            f"upload them into scratch (or point at data already on the "
-            f"cluster) before calling.",
+            f"{missing[:5]}. A launch stages no input data: upload them (or "
+            f"point at data already on the cluster) before calling.",
             missing_paths=missing)
     return {"ok": True, "checked": clean}
-
-
-# ---------------------------------------------------------------------------
-# cluster_job_resources — I7 evidence (wall_seconds + peak_rss_mb)
-# ---------------------------------------------------------------------------
-#
-# The job-summary row (returned by cluster_job_status's `-X` query) is
-# correct for state + exit code, but SLURM doesn't populate MaxRSS at
-# the summary level — that lives on the batch step (`<job_id>.batch`).
-# We do a SECOND sacct query that omits `-X` and reads the batch row's
-# Elapsed + MaxRSS + AveCPU, then return them in the shape
-# (`wall_seconds`, `peak_rss_mb`, `max_cpu_percent`) that the I7
-# invariant in spec_writer expects — drop-in compatible with
-# run_pipeline_step's psutil-monitor output.
-
-
-_RES_KEYS = {"JobID": "job_id", "Elapsed": "elapsed", "MaxRSS": "max_rss", "AveCPU": "ave_cpu",
-             "TotalCPU": "total_cpu"}
-_RES_FIELDS = tuple(_RES_KEYS)
-
-
-def _build_sacct_resource_cmd(job_id: str) -> str:
-    fields = ",".join(_RES_FIELDS)
-    inner = f"sacct -j {shlex.quote(job_id)} -P --noheader -o {fields}"
-    return _login_shell(inner)
-
-
-def _parse_hhmmss(t: str) -> float:
-    """Parse SLURM's Elapsed (`HH:MM:SS` or `D-HH:MM:SS`) into seconds."""
-    if not isinstance(t, str) or not t:
-        return 0.0
-    days = 0
-    if "-" in t:
-        d, t = t.split("-", 1)
-        days = int(d)
-    parts = t.split(":")
-    if len(parts) != 3:
-        return 0.0
-    try:
-        h, m, s = int(parts[0]), int(parts[1]), float(parts[2])
-        return days * 86400 + h * 3600 + m * 60 + s
-    except (ValueError, TypeError):
-        return 0.0
-
-
-def _parse_max_rss_mb(rss: str) -> Optional[float]:
-    """Parse SLURM's MaxRSS (`123456K` / `1.5G`) into MB, or None when sacct accounted
-    NOTHING (empty / any spelling of zero / unparseable).
-
-    None vs 0.0 is the honesty distinction: collapsing "we don't know" to 0.0 makes
-    it indistinguishable from a real observation of zero — and no process that
-    actually ran has a zero peak RSS, so on a cluster without cgroup memory
-    accounting that fabricates a 0.0 that I7 then seals as honest cost data.
-    Callers must translate None into an explicit `sacct_error`, never into a number.
-
-    The zero test is NUMERIC and happens after the parse, because a cluster with no
-    memory accounting writes `0K` / `0M` / `0.00M`, not `0`. A string-literal
-    comparison (`"" | "0"`) accepts `0K` — the shape a real SLURM actually emits —
-    and parses it to 0.0 with no error marker, sealing straight through I7 the very
-    defect this function exists to close. Compare the value, never its spelling."""
-    if not isinstance(rss, str) or not rss.strip():
-        return None
-    rss = rss.strip()
-    suffix = rss[-1] if rss[-1].isalpha() else ""
-    num = rss[:-1] if suffix else rss
-    try:
-        v = float(num)
-    except (ValueError, TypeError):
-        return None
-    mult = {"K": 1 / 1024, "M": 1, "G": 1024, "T": 1024 * 1024}.get(
-        suffix.upper(), 1 / 1024 if not suffix else 1)
-    mb = round(v * mult, 1)
-    # <= 0 is not a measurement. A negative is nonsense; a zero means unaccounted.
-    return mb if mb > 0 else None
-
-
-def cluster_job_resources(project_name: str,
-                          compute_env_name: str,
-                          job_id: str,
-                          *,
-                          access_path: Optional[str] = None,
-                          timeout: int = 60) -> dict:
-    """Fetch resource_usage for a completed SLURM job in the shape the
-    I7 invariant in spec_writer expects: {wall_seconds, peak_rss_mb,
-    max_cpu_percent, locus, sacct_rows}.
-
-    sacct without `-X` returns both the job-summary row (Elapsed,
-    nothing for MaxRSS) AND the `<job_id>.batch` row (Elapsed + MaxRSS
-    + AveCPU populated). We take the batch-row evidence — that's the
-    only place MaxRSS lives — and surface them in the standard shape.
-
-    `peak_rss_mb` is real (SLURM's cgroup accounting; same accuracy as
-    `time -v`'s "Maximum resident set size"). `max_cpu_percent` is a
-    derived estimate from AveCPU/Elapsed × 100 — coarser than psutil's
-    sampling but the only thing sacct offers; spec_writer accepts a
-    rough number. `locus: "cluster"` tags the evidence so a
-    sanity-check downstream knows this didn't come from a host psutil
-    monitor.
-
-    Auth: same gate as cluster_job_status (project on env, ssh-only,
-    job_id validated as `\\d{1,12}(_\\d{1,12})?`)."""
-    try:
-        norm_id = _validate_job_id(job_id)
-
-        access = compute_access.load_access(
-            Path(access_path) if access_path else None)
-        project = compute_access.get_project(project_name, access)
-        env = compute_access.get_compute_env(compute_env_name, access)
-
-        has_access = any(
-            isinstance(b, dict) and b.get("compute_env") == compute_env_name
-            for b in (project.get("compute_env_access") or []))
-        if not has_access:
-            return refused("cluster.res_no_env_access", error=
-                f"PermissionDenied: project {project_name!r} has no "
-                f"compute_env_access entry for compute_env "
-                f"{compute_env_name!r}")
-
-        env_type = env.get("type")
-        if env_type != "ssh":
-            return refused("cluster.res_not_ssh_env", error=
-                f"cluster_job_resources only supports ssh compute envs; "
-                f"got type={env_type!r}")
-
-        remote_cmd = _build_sacct_resource_cmd(norm_id)
-        argv = _ssh_argv(env, remote_cmd)
-        res = subprocess.run(argv, capture_output=True, text=True,
-                             timeout=timeout)
-        if res.returncode != 0:
-            hint = _ssh_failure_hint(res.stderr or "", env.get("host", "?"))
-            return broke("cluster.res_ssh_failed", error=
-                f"ssh invocation failed (rc={res.returncode}): "
-                f"{(res.stderr or '').strip()[:500]}",
-                **({"hint": hint} if hint else {}))
-
-        rows = _sacct_rows(res.stdout or "", tuple(_RES_KEYS.values()))
-
-        if not rows:
-            return loop("cluster.res_no_rows_retry", error=
-                f"sacct returned no rows for job_id={norm_id!r} — "
-                f"job may not yet be in slurmdbd, or never existed.")
-
-        # The batch row is the source of truth for MaxRSS. Some SLURM
-        # builds emit it as `<id>.batch`, others as `<id>.0`. Take the
-        # last row carrying a REAL MaxRSS; if none, fall back to the
-        # job-summary row's Elapsed-only evidence.
-        #
-        # "Real" is decided by the parser, not by string equality: `!= "0"` accepts
-        # `0K` — the spelling a cluster with no cgroup memory accounting actually
-        # emits — and promotes that row to authoritative, handing I7 a fabricated
-        # zero. One definition of "did sacct measure this?", and it lives in
-        # _parse_max_rss_mb.
-        batch = next((r for r in reversed(rows)
-                      if _parse_max_rss_mb(r["max_rss"]) is not None), rows[-1])
-        summary = rows[0]
-
-        wall_seconds = _parse_hhmmss(batch["elapsed"] or summary["elapsed"])
-        peak_rss_mb = _parse_max_rss_mb(batch["max_rss"])
-        ave_cpu_seconds = _parse_hhmmss(batch["ave_cpu"])
-        max_cpu_percent = (
-            round((ave_cpu_seconds / wall_seconds) * 100.0, 1)
-            if wall_seconds > 0 else 0.0)
-
-        out = {
-            "wall_seconds":    wall_seconds,
-            # a placeholder ONLY when paired with the sacct_error below — the schema
-            # types this float, so "unknown" is carried by the marker, not by the number.
-            "peak_rss_mb":     peak_rss_mb if peak_rss_mb is not None else 0.0,
-            "max_cpu_percent": max_cpu_percent,
-            "locus":           "cluster",
-            "sacct_job_id":    norm_id,
-            "sacct_rows":      rows,
-        }
-        if peak_rss_mb is None:
-            # No row carried a usable MaxRSS (the `batch` pick above fell back to the
-            # summary row). Say so LOUDLY rather than reporting 0.0 as an observation:
-            # I7 already refuses to seal a step carrying a sacct_error, which is exactly
-            # the right outcome — we have no honest peak-RSS evidence for this job.
-            out["sacct_error"] = (
-                f"sacct returned no MaxRSS for job {norm_id} (cgroup memory accounting "
-                f"disabled on this cluster, or no batch/step row reported it) — peak RSS "
-                f"is a placeholder zero, not an observation")
-        return out
-
-    except (ValueError, compute_access.PermissionDenied,
-            compute_access.ConfigError, FileNotFoundError, KeyError) as e:
-        return refused("cluster.res_bad_arg", error=f"{type(e).__name__}: {e}")
-    except subprocess.TimeoutExpired as e:
-        return broke("cluster.res_timeout", error=f"sacct timed out after {e.timeout}s")

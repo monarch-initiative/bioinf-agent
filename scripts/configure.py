@@ -995,7 +995,7 @@ def show(cfg: Config) -> None:
     rule(f"{cfg.path.name}")
     if not cfg.path.exists():
         print(YELLOW("  not created yet — the HPC bridge is disabled until it exists"))
-        print(DIM("  (everything local — install, freeze, seal — works without it)"))
+        print(DIM("  (everything local — installing, freezing, building a pipeline — works without it)"))
     if cfg.load_error:
         print(YELLOW(f"  {cfg.load_error}"))
     for env in cfg.envs:
@@ -1015,7 +1015,7 @@ def show(cfg: Config) -> None:
     if state == "absent":
         print(YELLOW(f"  {msg}"))
         print(DIM("  nothing is configured — the HPC bridge is unavailable. Local "
-                  "install, freeze and seal do not need this file."))
+                  "installs, freezes and pipeline builds do not need this file."))
     elif state == "valid":
         print(GREEN("  valid — the agent's loader accepts this configuration"))
     else:
@@ -1036,7 +1036,7 @@ def offer_template(cfg: Config) -> None:
     print("  projects_access.yaml declares where the agent may RUN and TOUCH things:")
     print("  compute environments (this machine, an HPC cluster, or both) and — for")
     print("  remote machines — exactly which of your directories it may reach.")
-    print(DIM("  Nothing local depends on it — install, freeze and seal work without it."))
+    print(DIM("  Nothing local depends on it — installs, freezes and pipeline builds work without it."))
     print()
     if ask_yes_no("build one now?", True):
         try:

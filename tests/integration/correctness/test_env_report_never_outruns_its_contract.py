@@ -1,9 +1,7 @@
 """F2 — the ENV report claiming more than the contract established.
 
-The Layer-1 half of `test_run_dashboard_shows_what_was_gated.py`. That file
-enforces "a field the seal gated on must appear on the page"; this one enforces
-the opposite direction, which turned out to be the more expensive one: **the
-page must not assert what the contract did not establish.**
+The rule these tests hold: **the page must not assert what the contract did
+not establish.**
 
 The defect, measured on three records on disk during the 2026-08 sea trial:
 `env_report_html` carried a hand-written paragraph per `build_method`, emitted

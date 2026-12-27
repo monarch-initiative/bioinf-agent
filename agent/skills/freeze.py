@@ -717,7 +717,7 @@ class EnvCache:
 
     def register(self, key: str, record: dict) -> dict:
         """Write a freeze record to the cache — and the ONE place Layer 1 asserts the
-        record's SHAPE, the analog of `spec_writer.py`'s `model_validate` for Layer 2.
+        record's SHAPE.
 
         Never a pure passthrough (`data[key] = record; self._save(data)`): an
         unasserted seam is how N producers come to write N key-dialects of
@@ -753,12 +753,9 @@ class EnvCache:
         data = self._load()
         # Keyed by request_key (the REQUEST's content address): re-freezing an
         # identical request refreshes its own cache entry with an equivalent record
-        # — a solve-once refresh, not provenance loss. What a sealed WorkflowSpec
-        # actually depends on is the env IMAGE, pinned BY DIGEST (immutable in the
-        # Docker daemon), independent of this cache. So Layer 1 needs no analog of
-        # the seal write-guard here; Layer-2 provenance is protected at the seal
-        # WRITE (workflow_tools._guard_spec_overwrite), where re-sealing over a
-        # DIFFERENT-digest env is the real silent-replacement risk.
+        # — a solve-once refresh, not provenance loss. What a pipeline record
+        # depends on is the env IMAGE, pinned BY DIGEST (immutable in the Docker
+        # daemon), independent of this cache, so no write-guard is needed here.
         data[key] = record
         self._save(data)
         return record

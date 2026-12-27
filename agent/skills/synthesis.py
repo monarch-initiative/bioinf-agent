@@ -19,8 +19,8 @@ Instead the flow is two-call, and the runtime is the sole source of facts:
      the result (the tool must run in the shipped image).
 
 So no install shape is pre-known; the agent reads the tool's OWN build instructions,
-and provenance + grounding + the contract make open-ended generation safe. This is
-the low-level mirror of seal_workflow: compose freely, gate with a finite contract.
+and provenance + grounding + the contract make open-ended generation safe: compose
+freely, gate with a finite contract.
 
 Pure core (file ranking, extracted-verification, submission validation); the clone
 + file read live in the caller so this stays unit-testable.

@@ -56,8 +56,8 @@ from agent.skills.install_commands import STAGED as _STAGED
 # against) — build-essential/git/-dev headers are dropped from the shipped image.
 # The conda env bundles its OWN deps, so conda tools need nothing here; this set
 # covers the source/binary tiers compiled against the system libs in the build stage.
-# `time` ships in the RUNTIME set so run_step_in_container's GNU `time -v` path
-# works IN the shipped image (exact peak RSS for I7); without it, sub-second tools
+# `time` ships in the RUNTIME set so DockerBuilder.run_in_container's GNU `time -v`
+# path works IN the shipped image (exact peak RSS); without it, sub-second tools
 # fall back to a single docker-stats sample that reads 0.
 _RUNTIME_APT = "ca-certificates procps time zlib1g libbz2-1.0 liblzma5 libcurl4 libssl3"
 # A generator-declared runtime apt package name. `runtime_packages` reaches the
