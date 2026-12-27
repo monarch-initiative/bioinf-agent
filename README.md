@@ -298,7 +298,7 @@ samples:
 params:
   index: {prefix: <resources>/core_test_data_hg38/genome/chr22.fa}
   min_mapq: {value: "10"}
-  combine:
+  combine_script:
     script:
       name: combine.sh
       text: |
@@ -326,7 +326,7 @@ stages:
   table:
     per: cohort
     env: samtools
-    run: bash {combine} {count.mapped} {samplesheet} > mapped_reads.tsv
+    run: bash {combine_script} {count.mapped} {samplesheet} > mapped_reads.tsv
     out: {table: mapped_reads.tsv}
 results: [sort.bam, count.mapped, table.table]
 ```

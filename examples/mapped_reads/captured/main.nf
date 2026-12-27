@@ -9,9 +9,9 @@ params.index = '<resources>/core_test_data_hg38/genome/chr22.fa'
 // min_mapq — a value; used by COUNT.
 // The default is the value the pipeline was proven with.
 params.min_mapq = 10
-// combine — a path; a script, bin/combine.sh beside this file — edit it there; used by TABLE.
+// combine_script — a path; a script, bin/combine.sh beside this file — edit it there; used by TABLE.
 // The default is the script the pipeline was proven with, copied beside this file.
-params.combine = 'bin/combine.sh'
+params.combine_script = 'bin/combine.sh'
 // The samplesheet: one row per sample, columns sample, r1, r2, assay.
 params.samplesheet = 'samples.csv'
 // Where published outputs land, one directory per sample, shared by every stage; a cohort stage publishes flat into it.
@@ -79,14 +79,14 @@ process TABLE {
     input:
     path 'count_mapped/*'       // every row's <sample>.mapped.txt, from COUNT, in one directory
     path samplesheet            // the samplesheet itself, as this run read it
-    path combine
+    path combine_script
 
     output:
     path('mapped_reads.tsv'), emit: mapped_reads_tsv
 
     script:
     """
-    bash ${combine} count_mapped ${samplesheet} > mapped_reads.tsv
+    bash ${combine_script} count_mapped ${samplesheet} > mapped_reads.tsv
     """
 }
 
@@ -109,5 +109,5 @@ workflow {
     ALIGN(rows, files("${params.index}*"))
     SORT(ALIGN.out.sam)
     COUNT(SORT.out.bam.join(SORT.out.bam_bai))   // .join() on meta: (meta, {SAMPLE}.bam) + (meta, {SAMPLE}.bam.bai) -> (meta, {SAMPLE}.bam, {SAMPLE}.bam.bai)
-    TABLE(COUNT.out.mapped_txt.map { meta, f -> f }.collect(), file(params.samplesheet, checkIfExists: true), file(params.combine))   // runs once, after every row's <sample>.mapped.txt from COUNT
+    TABLE(COUNT.out.mapped_txt.map { meta, f -> f }.collect(), file(params.samplesheet, checkIfExists: true), file(params.combine_script))   // runs once, after every row's <sample>.mapped.txt from COUNT
 }

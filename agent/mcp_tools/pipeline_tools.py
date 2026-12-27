@@ -353,7 +353,7 @@ def build_pipeline(description: dict[str, Any],
         params:                                         # one value for every sample; each is ONE of:
           index:    {prefix: /refs/chr22.fa}            #   prefix: a family of files, /refs/chr22.fa*
           min_mapq: {value: "10"}                       #   value: text pasted into the command
-          combine:  {script: {name: combine.sh, text: "…"}}   #   script: carried into bin/ (or {script: /abs/combine.sh})
+          combine_script: {script: {name: combine.sh, text: "…"}}   #   script: carried into bin/ (or {script: /abs/combine.sh})
                                                         #   file: /abs/path, a file or a directory; `with: [".fai"]` adds files beside it
         stages:                                         # in order
           align:
@@ -372,7 +372,7 @@ def build_pipeline(description: dict[str, Any],
           table:
             per: cohort                                 # runs once, over every sample
             env: samtools
-            run: bash {combine} {count.mapped} {samplesheet} > mapped_reads.tsv
+            run: bash {combine_script} {count.mapped} {samplesheet} > mapped_reads.tsv
             out: {table: mapped_reads.tsv}
         results: [sort.bam, count.mapped, table.table]  # what is published under results/
 
