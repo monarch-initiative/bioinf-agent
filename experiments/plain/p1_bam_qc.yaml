@@ -1,0 +1,16 @@
+# P1 — the smallest pipeline a person asks for: one tool, two stages, the second reading the
+# first's file, two samples. The prompt is worded as a researcher would word it and names
+# nothing of this system. Judged by the `pipeline` rule.
+name: p1_bam_qc
+tier: C3
+success: pipeline
+prompt: |
+  I have single-end RNA-seq FASTQ files (the airway samples that ship with the test data
+  here). For each sample I want the reads converted to an unaligned BAM, and then samtools
+  flagstat numbers for that BAM. Use samtools 1.21. Show me it works on two of the airway
+  samples, and leave me something I can re-run later on a bigger batch, on my laptop or on
+  our SLURM cluster, just by listing the new samples. Tell me where it is when you're done.
+models: [sonnet]
+cleanup: []
+budget_usd: 12
+timeout_s: 2700

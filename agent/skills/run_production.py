@@ -1,21 +1,20 @@
 """
-run_production — run a RENDERED pipeline in production on a compute env.
+run_production — run a BUILT pipeline in production on a compute env.
 
-ONE verb, `run_production_pipeline(project, env, pipeline, run_dir, …)`. The rendered
-pipeline directory — what `render_pipeline` wrote under <workspace>/pipelines/<name>/ —
-is copied into `run_dir` on the env named, the caller's samplesheet becomes its
-samples.csv, and the run starts the one way a rendered pipeline runs: `sbatch
-launcher.sh` on an ssh env, `nextflow run main.nf -profile local …` in the background on
-a local env. The submission is documented in a manifest and the call returns; it polls
-nothing (`cluster_job_status` / `check_job` do) and seals nothing.
+ONE verb, `run_production_pipeline(project, env, pipeline, run_dir, …)`. The pipeline
+directory — what `build_pipeline` wrote under <workspace>/pipelines/<name>/ — is copied
+into `run_dir` on the env named, the caller's samplesheet becomes its samples.csv, and
+the run starts the one way a pipeline runs: `sbatch launcher.sh` on an ssh env,
+`nextflow run main.nf -profile local …` in the background on a local env. The submission
+is documented in a manifest and the call returns; it polls nothing (`cluster_job_status`
+/ `check_job` do).
 
 Before anything is copied or launched it checks, AT THE LOCUS: every image the stages run
 in is there (the staged .sif on a cluster, the docker image on a laptop); every path the
 run binds — the shared path parameters and every path cell of the samplesheet — exists;
-and the shared references still hash to what the workflow was SEALED against where a
-sealed anchor exists. A reference that diverged launches, reported as `degraded`, never
-as a bare success; so does a value the sealed run never bound the how-to to
-(`value_check`).
+and a shared file the pipeline was BUILT with still holds what it held then
+(`data_pins`). A file that changed launches, reported as `degraded`, never as a bare
+success; so does a value the proof never ran the pipeline with (`value_check`).
 
 A run directory is Nextflow's launch directory, and `-resume` only works from the same
 one. The first launch creates it (on a cluster, as one transfer of the whole directory),
@@ -24,11 +23,11 @@ directory, or an empty one made by hand — leaving its other files alone (on a 
 the transfer lands under a staging name inside it and is moved into place by name);
 a second call naming a `run_dir` that holds this pipeline launches there again without
 re-copying (the samples.csv in place is the one used); when the directory holds an
-EARLIER render of it — a script fixed, a stage re-sized — the files the render changed
+EARLIER build of it — a script fixed, a stage re-sized — the files the build changed
 are rewritten first (never params.yaml, launcher.sh or samples.csv, the run's own), so
 `-resume` re-runs only the stages that read a changed file. Any other existing directory
 is refused: one holding a different pipeline, one holding part of this one, one holding a
-file or directory this launch would write, or one whose hand-edited file the new render
+file or directory this launch would write, or one whose hand-edited file the new build
 would write over.
 """
 from __future__ import annotations
@@ -53,7 +52,7 @@ from agent.models import core_data
 from agent.skills import cluster_jobs, compute_access, data_pins, stage_apptainer, submit_workflow, transfer, workspace
 from agent.skills.container_build import image_present as _docker_image_present
 from agent.skills.outcomes import proven, refused, broke, degraded, loop
-from agent.skills.pipeline_record import _SAMPLE_NAMES, PipelineRecord, load_pipeline_record, record_identity
+from agent.skills.pipeline_record import PipelineRecord, load_pipeline_record, record_identity
 from agent.skills.pipeline_render import (MANIFEST_PATH, RECORD_PATH, SAMPLESHEET_FILENAME,
                                           _edited_since_render, parse_manifest)
 from agent.skills.pipeline_render_nextflow import OUTDIR_PARAM, RUN_LOCAL, SAMPLESHEET_PARAM, params_yaml_line
@@ -69,14 +68,14 @@ _SAMPLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _PARAMS_FILE = "params.yaml"
 _LAUNCHER = "launcher.sh"
 #: What a launch reads of a run directory beyond which files are there: the manifest
-#: that names its render, the record that names its pipeline, the two files a launch's
+#: that names its build, the record that names its pipeline, the two files a launch's
 #: params= and walltime= go into, and the samplesheet a re-launch runs.
 _RUN_TEXTS = (MANIFEST_PATH, RECORD_PATH, _PARAMS_FILE, _LAUNCHER, SAMPLESHEET_FILENAME)
 #: base64 sent per ssh hop by `_write_remote`: under the one-argument limit of a Linux
 #: command line (128 KiB) with room for the paths around it.
 _WRITE_HOP_BYTES = 96_000
 #: What a launch makes in a run directory beside the files it carries: Nextflow's own
-#: directories, the launcher's, and the published results (the rendered default).
+#: directories, the launcher's, and the published results (the default outdir).
 _LAUNCH_MAKES = ("work", "runs", ".nextflow", ".nextflow_home", OUTDIR_PARAM[1])
 #: Where a first launch into a directory that already exists lands on the cluster before
 #: its files are moved into place by name.
@@ -96,41 +95,41 @@ def _refuse(code: str, error: str, **fields) -> _Refusal:
 
 
 # ---------------------------------------------------------------------------
-# The rendered pipeline
+# The built pipeline
 # ---------------------------------------------------------------------------
 
 def _load_pipeline(pipeline: str) -> tuple[PipelineRecord, Path, dict[str, str], list[str]]:
     """The record, its directory, the manifest {relative path: sha256} and the files
-    edited since the render. `pipeline` is a name under the pipelines zone or an absolute
-    path to a rendered directory."""
+    edited since it was built. `pipeline` is a name under the pipelines zone or an absolute
+    path to a pipeline directory."""
     if not isinstance(pipeline, str) or not pipeline.strip():
         raise _refuse("run_production.pipeline_required",
-                      "name a rendered pipeline, or give its directory",
-                      remedy="list_installed_pipelines shows what is rendered; render_pipeline makes one")
+                      "name a built pipeline, or give its directory",
+                      remedy="list_installed_pipelines shows what is built; build_pipeline makes one")
     p = Path(pipeline)
     zone = workspace.pipelines_dir()
     pdir = p if p.is_absolute() else zone / pipeline
     if not (pdir / RECORD_PATH).is_file() or not (pdir / MANIFEST_PATH).is_file():
         have = sorted(d.name for d in zone.iterdir() if (d / RECORD_PATH).is_file()) if zone.is_dir() else []
-        raise _refuse("run_production.no_rendered_pipeline",
-                      f"{pdir} is not a rendered pipeline (no {RECORD_PATH})",
-                      rendered_pipelines=have,
-                      remedy="render_pipeline(sealed_workflow=…) first, or name one of rendered_pipelines")
+        raise _refuse("run_production.no_built_pipeline",
+                      f"{pdir} is not a built pipeline (no {RECORD_PATH})",
+                      built_pipelines=have,
+                      remedy="build_pipeline(description=…) first, or name one of built_pipelines")
     try:
         record = load_pipeline_record(pdir / RECORD_PATH)
     except Exception as e:
         raise _refuse("run_production.pipeline_record_invalid",
                       f"{pdir / RECORD_PATH} does not load as a pipeline record of this version "
-                      f"(an earlier render, or not one this system wrote): "
+                      f"(one built by an earlier version, or not one this system wrote): "
                       f"{type(e).__name__}: {str(e)[:300]}",
-                      remedy="re-render the pipeline")
+                      remedy="build the pipeline again from its description")
     manifest = parse_manifest((pdir / MANIFEST_PATH).read_text())
     return record, pdir, manifest, _edited_since_render(pdir, manifest)
 
 
 def _carried_files(pdir: Path, manifest: Mapping[str, str]) -> list[str]:
-    """Relative paths copied into a run directory: every rendered file but the example
-    samplesheet, plus the manifest that identifies the render."""
+    """Relative paths copied into a run directory: every file of the pipeline but the
+    example samplesheet, plus the manifest that identifies the build."""
     rels = [rel for rel in sorted(manifest) if rel != SAMPLESHEET_FILENAME and (pdir / rel).is_file()]
     if MANIFEST_PATH not in rels:
         rels.append(MANIFEST_PATH)
@@ -139,7 +138,7 @@ def _carried_files(pdir: Path, manifest: Mapping[str, str]) -> list[str]:
 
 def _parse_params(text: str, where: str) -> dict:
     """params.yaml's values, as text — the file, not the record, because the file is
-    the one a person edits after the render."""
+    the one a person edits after the build."""
     try:
         raw = yaml.safe_load(text) or {}
     except Exception as e:
@@ -193,9 +192,9 @@ def _with_params(text: str, overrides: Optional[Mapping], where: str) -> tuple[s
 
 
 def _params_with_new_keys(text: str, template: str, where: str) -> tuple[str, list[str]]:
-    """`text` (a run directory's params.yaml) with every key the rendered `template` has
+    """`text` (a run directory's params.yaml) with every key the pipeline's `template` has
     and it lacks appended as the template writes it, the comment above it included, so
-    a run directory holding an earlier render takes a parameter the new render added;
+    a run directory holding an earlier build takes a parameter the new build added;
     returns the text and the keys added. The run's own values are never touched."""
     have = set(_parse_params(text, where))
     lines = template.splitlines()
@@ -323,9 +322,9 @@ def _bound_paths(record: PipelineRecord, effective: Mapping[str, str], rows: lis
             if p is None:
                 exts = [ix.strip for ix in indexes if ix.beside(path) is None]
                 raise _refuse("run_production.index_not_beside",
-                              f"{what} is {path!r}, which does not end in {exts[0]!r}: the index the sealed "
-                              f"run found beside its file by that name cannot be found beside this one",
-                              remedy=f"give a path ending in {exts[0]!r}, with its index beside it")
+                              f"{what} is {path!r}, which does not end in {exts[0]!r}: the file the "
+                              f"description names beside it by that ending cannot be found beside this one",
+                              remedy=f"give a path ending in {exts[0]!r}, with its companion file beside it")
             if p not in files:
                 files.append(p)
 
@@ -364,7 +363,7 @@ def _results_dir(run_dir: str, effective: Mapping[str, str]) -> str:
     if not outdir.strip():
         raise _refuse("run_production.outdir_empty", "params.yaml sets outdir to nothing; every sample "
                       "would publish to /<sample>",
-                      remedy=f"set outdir to a directory (the render's is {OUTDIR_PARAM[1]!r}, inside the run directory)")
+                      remedy=f"set outdir to a directory (the default is {OUTDIR_PARAM[1]!r}, inside the run directory)")
     return os.path.normpath(os.path.join(run_dir, outdir))
 
 
@@ -420,30 +419,30 @@ def _check_images_local(record: PipelineRecord) -> None:
                       f"{len(missing)} image(s) the pipeline runs in are not in the local Docker daemon: "
                       f"{[im['image'] for im in missing]}",
                       missing_images=missing,
-                      remedy="`docker load -i <workspace>/environments/<env>/<env>.tar`, or re-run freeze for the env")
+                      remedy="`docker load -i <workspace>/environments/<env>/<env>.tar`, or freeze the env again")
 
 
 def _check_images_cluster(record: PipelineRecord, env: dict, env_name: str, project_name: str, timeout: int) -> None:
     images = _stage_images(record)
-    unrendered = [im for im in images if not im["sif_path"]]
-    if unrendered:
-        raise _refuse("run_production.rendered_without_cluster",
-                      f"the pipeline was rendered without a .sif path for {[im['image'] for im in unrendered]}",
-                      remedy=f"render_pipeline(…, env={env_name!r}) so nextflow.config names the staged images")
+    unnamed = [im for im in images if not im["sif_path"]]
+    if unnamed:
+        raise _refuse("run_production.built_without_cluster",
+                      f"the pipeline was built without a .sif path for {[im['image'] for im in unnamed]}",
+                      remedy=f"build_pipeline(description=<the `description` in {RECORD_PATH}>, compute_env="
+                             f"{env_name!r}, overwrite=True) so nextflow.config names the staged images")
     zone = str((compute_access.get_container_upload_target(env) or {}).get("path") or "").rstrip("/")
     elsewhere = [im for im in images
                  if zone and not (im["sif_path"] == zone or im["sif_path"].startswith(zone + "/"))]
     if elsewhere:
-        # Staging writes into the env's CURRENT container zone; a render made before that
+        # Staging writes into the env's CURRENT container zone; a pipeline built before that
         # zone moved names paths nothing will ever stage to, so "stage it" would loop.
-        cohort = ", cohort=[…] as before (see .pipeline/pipeline.yaml)" if record.cohort_workflows else ""
-        raise _refuse("run_production.rendered_for_other_zone",
-                      f"the pipeline was rendered when {env_name!r} kept its images elsewhere: "
+        raise _refuse("run_production.built_for_other_zone",
+                      f"the pipeline was built when {env_name!r} kept its images elsewhere: "
                       f"{[im['sif_path'] for im in elsewhere]} are not under its container zone {zone!r}",
                       sif_paths=[im["sif_path"] for im in elsewhere], container_zone=zone,
-                      remedy=f"re-render so nextflow.config names the current zone: render_pipeline("
-                             f"sealed_workflow={record.sealed_workflow!r}, name={record.name!r}, "
-                             f"env={env_name!r}, overwrite=True{cohort})")
+                      remedy=f"build it again so nextflow.config names the current zone: build_pipeline("
+                             f"description=<the `description` in {RECORD_PATH}>, compute_env={env_name!r}, "
+                             f"overwrite=True)")
     not_staged = [im for im in images
                   if not stage_apptainer._remote_sif_exists(env, im["sif_path"], timeout=min(timeout, 120))]
     if not_staged:
@@ -506,57 +505,23 @@ def _check_paths_cluster(env: dict, paths: list[str], prefixes: list[str], *, ti
                       remedy="upload the data (or point the samplesheet / params.yaml at data already there)")
 
 
-def _load_spec(path: str) -> tuple[Optional[dict], Optional[str]]:
-    """(spec, error): a sealed workflow read through the typed seam."""
-    from agent.skills.spec_writer import load_workflow_spec
-    p = Path(path) if path else None
-    if p is None or not p.is_file():
-        return None, f"the sealed workflow is not at {path!r}"
-    try:
-        spec = load_workflow_spec(p)
-    except Exception as e:                                      # pragma: no cover
-        return None, f"{p.name} is not a valid WorkflowSpec: {type(e).__name__}: {e}"
-    return (spec.model_dump() if hasattr(spec, "model_dump") else dict(spec)), None
-
-
-def _spec_for(record: PipelineRecord, param_key: str) -> str:
-    """The sealed workflow a shared parameter belongs to: a cohort's when every stage
-    that reads it is that cohort's, else the base workflow's."""
-    used_by = {s for p in record.params if p.name.lower() == param_key for s in p.used_by}
-    for cw in record.cohort_workflows:
-        if used_by and used_by <= set(cw.stages):
-            return cw.sealed_workflow_path
-    return record.sealed_workflow_path
-
-
 def _value_check(record: PipelineRecord, effective: Mapping[str, str], rows: list[dict]) -> dict:
     """The value parameters this launch binds (params.yaml values and the samplesheet's
-    value columns, never the sample's name) against what the sealed run bound the
-    how-to with: {status: checked | unrecorded, unproven: [{param, values, proven}]}.
-    A value it never ran is a run the shipped how-to was not proven on — legitimate,
-    but not one to start without being told; `unrecorded` says the seal kept no
-    transcript, so there was nothing to compare against."""
-    ran_with: dict[str, set[str]] = {}
-    for path in {record.sealed_workflow_path, *(cw.sealed_workflow_path for cw in record.cohort_workflows)}:
-        spec, _ = _load_spec(path)
-        for trial in core_data.usage_proven_trials(spec):
-            for slot, value in (trial.get("substitutions") or {}).items():
-                ran_with.setdefault(slot, set()).add(str(value))
-    if not ran_with:
-        return {"status": "unrecorded", "unproven": []}
-    # a column a stage reads through the samplesheet ran with the sealed sheet's own values
-    if record.samplesheet.rows_from == "proven":
-        for c in record.samplesheet.columns:
-            if c.read_by and c.placeholder == c.name:
-                ran_with.setdefault(c.name, {r.get(c.name, "") for r in record.samplesheet.rows})
+    value columns, never the sample's name) against what the proof ran the pipeline
+    with: {status: checked, unproven: [{param, values, proven}]}. A value the proof never
+    ran is a run the pipeline was not proven on — legitimate, but not one to start
+    without being told."""
+    ran_with = {p.name: {str(p.default or "")} for p in record.params
+                if p.kind == "shared" and p.value_kind == "value"}
+    columns = [c for c in record.samplesheet.columns if c.value_kind == "value" and c.name != _SAMPLE_KEY]
+    ran_with |= {c.placeholder: {r.get(c.name, "") for r in record.samplesheet.rows} for c in columns}
     bound = {p.name: {effective.get(p.name.lower(), "")} for p in record.params
              if p.kind == "shared" and p.value_kind == "value"}
-    # a sample identifier differs for every new sample by design: not a value to have proven
-    bound |= {c.placeholder: {r.get(c.name, "") for r in rows} for c in record.samplesheet.columns
-              if rows and c.value_kind == "value" and c.name != _SAMPLE_KEY and c.placeholder not in _SAMPLE_NAMES}
+    bound |= {c.placeholder: {r.get(c.name, "") for r in rows} for c in columns if rows}
     return {"status": "checked",
-            "unproven": [{"param": name, "values": sorted(values - ran_with[name]), "proven": sorted(ran_with[name])}
-                         for name, values in sorted(bound.items()) if name in ran_with and values - ran_with[name]]}
+            "unproven": [{"param": name.lower(), "values": sorted(values - ran_with[name]),
+                          "proven": sorted(ran_with[name])}
+                         for name, values in sorted(bound.items()) if values - ran_with[name]]}
 
 
 def _observe_cluster(env: dict, paths: list[str], *, timeout: int) -> dict:
@@ -575,15 +540,12 @@ def _observe_cluster(env: dict, paths: list[str], *, timeout: int) -> dict:
 
 def _reference_check(record: PipelineRecord, shared: Mapping[str, str], *, locus: str,
                      env: dict, timeout: int, prefixes: Collection[str] = ()) -> dict:
-    """The shared references this run binds against what the workflow was SEALED with.
-    Grouped by the sealed workflow each parameter belongs to; one verdict. A `prefixes`
-    entry names a family of files (an index), observed as such rather than as one file."""
+    """The shared files this run binds against what the pipeline was BUILT with
+    (`record.inputs`); one verdict. A `prefixes` entry names a family of files (an
+    index), observed as such rather than as one file."""
     if not shared:
         return {"status": data_pins.NOT_ATTEMPTED, "reason": "the pipeline binds no shared path parameter",
                 "locus": locus, "findings": []}
-    by_spec: dict[str, dict[str, str]] = {}
-    for key, path in shared.items():
-        by_spec.setdefault(_spec_for(record, key), {})[key] = path
     observed: dict[str, dict] = {}
     if locus == "cluster":
         plain = sorted(set(shared.values()) - set(prefixes))
@@ -592,59 +554,35 @@ def _reference_check(record: PipelineRecord, shared: Mapping[str, str], *, locus
         if family:
             missing = set(_remote_prefixes_exist(env, family, timeout=timeout)["missing"])
             observed.update({p: {"exists": p not in missing, "sha256": ""} for p in family})
-    findings: list[dict] = []
-    unreadable: list[str] = []
-    for spec_path, inputs in by_spec.items():
-        spec, err = _load_spec(spec_path)
-        if err:
-            unreadable.append(err)
-            continue
-        check = data_pins.check_bound_inputs(
-            spec, inputs, locus=locus,
-            remote_presence={p: o.get("exists") for p, o in observed.items()},
-            remote_sha256={p: o.get("sha256", "") for p, o in observed.items()})
-        findings += check["findings"]
-    # An artifact the sealed workflow's own step PRODUCED (an index it built, an annotation
-    # it fetched) has no external anchor to compare against; say which step, not merely
-    # that the path is unknown.
-    produced = {p.name.lower(): str(p.source) for p in record.params
-                if str(p.source or "").startswith("sealed_step:")}
-    for f in findings:
-        if f["verdict"] == data_pins.UNANCHORED and f.get("slot") in produced:
-            step = produced[f["slot"]].split(":", 1)[1]
-            f["reason"] = (f"produced by the sealed workflow's own step {step}; the seal recorded no "
-                           f"external anchor for it, so nothing pins the copy at this path")
+    anchors = {i.path: i.model_dump() for i in record.inputs}
+    findings = data_pins.check_bound_inputs(
+        anchors, shared, locus=locus,
+        remote_presence={p: o.get("exists") for p, o in observed.items()},
+        remote_sha256={p: o.get("sha256", "") for p, o in observed.items()})["findings"]
     counts = {v: sum(1 for f in findings if f["verdict"] == v)
               for v in (data_pins.MATCH, data_pins.DIVERGED, data_pins.UNANCHORED, data_pins.UNVERIFIED)}
-    # Four answers, stated apart: a pinned reference that CHANGED (diverged — the run
-    # launches, downgraded); a pinned one we could not compare at this locus (unverified
-    # — downgraded too, the pin existed); every pinned one matched (verified); and a
-    # reference the seal never pinned at all (unanchored — nothing to compare, said so,
-    # never rounded up into a verdict either way).
+    # Four answers, stated apart: a file the pipeline was built with that CHANGED (diverged
+    # — the run launches, downgraded); one that could not be compared at this locus
+    # (unverified — downgraded too, the anchor existed); every one matched (verified); and
+    # a file the pipeline was never built with (unanchored — a new reference, nothing to
+    # compare, said so, never rounded up into a verdict either way).
     if counts[data_pins.DIVERGED]:
         status = data_pins.DIVERGED
     elif counts[data_pins.UNVERIFIED]:
         status = data_pins.UNVERIFIED
-    elif not findings:
-        status = data_pins.NOT_ATTEMPTED
     elif counts[data_pins.MATCH] == len(findings):
         status = data_pins.VERIFIED
     else:
         status = data_pins.UNANCHORED
-    out = {"status": status, "findings": findings, "counts": counts, "locus": locus,
-           "sealed_workflows": sorted(by_spec)}
-    if unreadable:
-        out["unreadable"] = unreadable
-        if status == data_pins.NOT_ATTEMPTED:
-            out["reason"] = "; ".join(unreadable)
-    out["summary"] = data_pins.summarize(out) if findings else out.get("reason", "")
+    out = {"status": status, "findings": findings, "counts": counts, "locus": locus}
+    out["summary"] = data_pins.summarize(out)
     return out
 
 
 def _disclose(result: dict, reference_check: Mapping, value_check: Mapping) -> dict:
     """Attach the data-pin verdict and the value check, and DOWNGRADE a launch that
     could not stand behind its data or its values. Neither refuses — re-running
-    against a newer reference, or in a mode the seal never ran, is legitimate; doing
+    against a newer reference, or in a mode the proof never ran, is legitimate; doing
     it without being told is the failure this closes."""
     if not isinstance(result, dict):                            # pragma: no cover
         return result
@@ -775,11 +713,11 @@ def _launch_names(rels: Collection[str]) -> set[str]:
 
 
 def _reuse_or_refuse(state: Mapping, *, ours: str, run_dir: str, samplesheet: str, local: bool,
-                     names: Collection[str], identity: tuple[str, str]) -> tuple[bool, list[str]]:
+                     names: Collection[str], identity: str) -> tuple[bool, list[str]]:
     """(reused, refresh). reused is True when `run_dir` already holds a run of THIS
-    pipeline (`identity`: its name and sealed workflow): of this render, a re-launch with
-    nothing copied; or of an earlier render of it, and then `refresh` lists the carried
-    files the launch rewrites from this render before resuming — never params.yaml,
+    pipeline (`identity`: its name): of this build, a re-launch with nothing copied; or
+    of an earlier build of it, and then `refresh` lists the carried files the launch
+    rewrites from this build before resuming — never params.yaml,
     launcher.sh or samples.csv, which are the run's own. reused is False when the
     directory does not exist yet, or exists holding none of `names` (the first launch
     fills it, its other files untouched). Anything else is refused, so a launch never
@@ -818,13 +756,13 @@ def _reuse_or_refuse(state: Mapping, *, ours: str, run_dir: str, samplesheet: st
             theirs = parse_manifest(manifest)
         except ValueError:
             theirs = None
-        if theirs is None or record_identity(state["texts"].get(RECORD_PATH, "")) != tuple(identity):
-            raise _refuse("run_production.run_dir_holds_another_render",
+        if theirs is None or record_identity(state["texts"].get(RECORD_PATH, "")) != identity:
+            raise _refuse("run_production.run_dir_holds_another_pipeline",
                           f"{run_dir} already holds a pipeline that is not this one",
-                          remedy="use a new run directory, or re-render the pipeline that lives there")
-        # An earlier render of this pipeline: what this render changed is rewritten, and
+                          remedy="use a new run directory, or launch the pipeline that lives there")
+        # An earlier build of this pipeline: what this build changed is rewritten, and
         # -resume re-runs only the stages that read a changed file. A file edited by hand
-        # since its render is never written over.
+        # since it was written is never written over.
         own = {_PARAMS_FILE, _LAUNCHER, SAMPLESHEET_FILENAME}
         refresh = sorted(rel for rel, digest in parse_manifest(ours).items()
                          if rel not in own and state["sums"].get(rel) != digest) + [MANIFEST_PATH]
@@ -832,10 +770,10 @@ def _reuse_or_refuse(state: Mapping, *, ours: str, run_dir: str, samplesheet: st
                         if rel in theirs and rel in state["sums"] and state["sums"][rel] != theirs[rel])
         if edited:
             raise _refuse("run_production.run_dir_edited",
-                          f"{run_dir} holds {edited}, edited by hand since their render, which this "
-                          f"render would write over",
-                          remedy="put them back as rendered or move them aside, then launch again; "
-                                 "or carry the edit into the render")
+                          f"{run_dir} holds {edited}, edited by hand since they were written, which this "
+                          f"build would write over",
+                          remedy="put them back as written or move them aside, then launch again; "
+                                 "or carry the edit into the description and build again")
     missing = [rel for rel in state["missing"] if rel not in refresh]
     if missing:
         raise _refuse("run_production.run_dir_incomplete",
@@ -857,7 +795,7 @@ def _reuse_or_refuse(state: Mapping, *, ours: str, run_dir: str, samplesheet: st
 def _place_run_files(pdir: Path, rels: list[str], samplesheet: str, run_dir: Path,
                      texts: Mapping[str, str]) -> list[str]:
     """Create `run_dir` with a run's first contents: every carried file (copied with
-    its mode, so the render's scripts stay executable; a file in `texts` then holds
+    its mode, so the pipeline's scripts stay executable; a file in `texts` then holds
     that text instead) and the samplesheet as samples.csv. Returns their relative paths."""
     sources = [(rel, pdir / rel) for rel in rels] + [(SAMPLESHEET_FILENAME, Path(samplesheet))]
     for rel, src in sources:
@@ -874,8 +812,8 @@ def _materialize_remote(*, project_name: str, env: dict, env_name: str, run_dir:
                         refresh: list[str], held: Optional[list[str]], access_path: Optional[str],
                         timeout: int) -> dict:
     """Put the run in `run_dir` on the cluster. A re-launch rewrites `changed` in place,
-    and `refresh` (the files an earlier render there lacks or had differently) from the
-    rendered directory, each with its permission bits. A
+    and `refresh` (the files an earlier build there lacks or had differently) from the
+    pipeline directory, each with its permission bits. A
     first launch assembles the run directory here and sends it as ONE transfer, which
     creates it on the cluster, and only there, under the path the project is authorized
     to write; when the directory is there already (`held` is what it holds, none of it a
@@ -970,18 +908,18 @@ def run_production_pipeline(project_name: str,
                             access_path: Optional[str] = None,
                             timeout: int = 300,
                             _job_manager=None) -> dict:
-    """Run the rendered `pipeline` in production in `run_dir` on `compute_env_name`.
+    """Run the built `pipeline` in production in `run_dir` on `compute_env_name`.
 
-    pipeline:    a name under <workspace>/pipelines/, or a rendered directory's path.
+    pipeline:    a name under <workspace>/pipelines/, or a pipeline directory's path.
     run_dir:     an absolute path on the env — the launch directory, created by the first
                  launch (on the cluster, as one transfer), or filled by it when it exists
                  and holds nothing the launch writes (its other files stay); it may be in
                  the env's pipelines zone, the agent's scratch, or a directory the project
                  grants with `upload` and `exec`. A directory that already holds this
-                 pipeline is re-launched (`-resume`): nothing copied for the same render,
-                 the changed files rewritten for an earlier render of it (`render_refreshed`);
+                 pipeline is re-launched (`-resume`): nothing copied for the same build,
+                 the changed files rewritten for an earlier build of it (`render_refreshed`);
                  one holding another pipeline, part of this one, a name this launch writes,
-                 or a hand-edited file the render would write over is refused.
+                 or a hand-edited file the build would write over is refused.
     samplesheet: a local CSV, one row per sample, with the columns the pipeline reads
                  (`sample` first); it becomes the run's samples.csv. Required on the first
                  launch into a directory; refused on a re-launch.
@@ -1018,13 +956,14 @@ def run_production_pipeline(project_name: str,
         normed_dir = submit_workflow._validate_workflow_dir(run_dir)
         zone = _authorize_run_dir(project, env, compute_env_name, normed_dir)
         if env_type == "ssh" and record.compute_env and record.compute_env != compute_env_name:
-            raise _refuse("run_production.rendered_for_other_env",
-                          f"the pipeline was rendered for compute env {record.compute_env!r}, not "
+            raise _refuse("run_production.built_for_other_env",
+                          f"the pipeline was built for compute env {record.compute_env!r}, not "
                           f"{compute_env_name!r}: its nextflow.config names that env's images and modules",
-                          remedy=f"render_pipeline(…, env={compute_env_name!r}, name=…) for this env")
+                          remedy=f"build_pipeline(description=<the `description` in {RECORD_PATH}, under a new "
+                                 f"name>, compute_env={compute_env_name!r}) for this env")
         if env_type == "local" and Path(normed_dir).resolve() == pdir.resolve():
             raise _refuse("run_production.run_dir_is_the_template",
-                          f"{normed_dir} is the rendered template itself; a run lives in its own directory",
+                          f"{normed_dir} is the pipeline template itself; a run lives in its own directory",
                           remedy="make a new directory for the run; the template stays a template")
 
         header: list[str] = []
@@ -1047,8 +986,7 @@ def run_production_pipeline(project_name: str,
             state = _local_run_dir_state(Path(normed_dir), rels, jm.list_jobs(include_terminated=False))
         reused, refresh = _reuse_or_refuse(state, ours=(pdir / MANIFEST_PATH).read_text(), run_dir=normed_dir,
                                            samplesheet=samplesheet, local=env_type != "ssh",
-                                           names=_launch_names(rels),
-                                           identity=(record.name, record.sealed_workflow))
+                                           names=_launch_names(rels), identity=record.name)
         # a first launch into a directory that is there already: what else it holds stays
         held = sorted(state.get("entries", ())) if state["exists"] and not reused else None
         if reused:
@@ -1070,7 +1008,7 @@ def run_production_pipeline(project_name: str,
         held_text = dict(base)                        # what the run directory holds now
         params_added: list[str] = []
         if refresh:
-            # the run's own params.yaml, plus any parameter this render added since the earlier one
+            # the run's own params.yaml, plus any parameter this build added since the earlier one
             base[_PARAMS_FILE], params_added = _params_with_new_keys(
                 base[_PARAMS_FILE], (pdir / _PARAMS_FILE).read_text(), where[_PARAMS_FILE])
         params_text, effective = _with_params(base[_PARAMS_FILE], params, where[_PARAMS_FILE])
@@ -1098,8 +1036,8 @@ def run_production_pipeline(project_name: str,
                 return docker_refusal
             if not record.local_runtime or not Path(record.local_runtime.activate).is_file():
                 raise _refuse("run_production.no_local_runtime",
-                              "the pipeline was rendered without a local Nextflow runtime for this machine",
-                              remedy="re-render on this machine (render_pipeline records scripts/activate.sh), "
+                              "the pipeline was built without a local Nextflow runtime for this machine",
+                              remedy="build it again on this machine (build_pipeline records scripts/activate.sh), "
                                      "or run `source scripts/activate.sh` and launch by hand")
             _check_images_local(record)
             _check_paths_local(plain, prefixes)
@@ -1161,8 +1099,6 @@ def run_production_pipeline(project_name: str,
         manifest_record = {
             "locus": locus, "project_name": project_name, "compute_env": compute_env_name,
             "pipeline": record.name, "pipeline_dir": str(pdir),
-            "sealed_workflow": record.sealed_workflow, "sealed_workflow_sha256": record.sealed_workflow_sha256,
-            "cohort_workflows": [cw.sealed_workflow for cw in record.cohort_workflows],
             "env_digests": list(record.env_digests),
             "images": _stage_images(record),
             "run_dir": normed_dir, "run_dir_zone": zone, "job_id": job_id,

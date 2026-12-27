@@ -634,6 +634,14 @@ class EnvCache:
     def lookup(self, key: str) -> Optional[dict]:
         return self._load().get(key)
 
+    def named(self, env: str) -> list[tuple[str, dict]]:
+        """Every `(request key, record)` a caller can mean by `env`: the record under that
+        request key, else every record frozen under that name."""
+        data = self._load()
+        if env in data:
+            return [(env, data[env])]
+        return [(k, r) for k, r in data.items() if isinstance(r, dict) and r.get("name") == env]
+
     def contract_report(self, record: dict):
         """The Layer-1 honesty contract, re-run against a STORED record — in FULL
         (violations + per-clause coverage). Returns an `env_honesty.BuildContract`.

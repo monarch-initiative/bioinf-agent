@@ -9,36 +9,30 @@ The split is by THEME (see CLAUDE.md), not arbitrary. The themes:
   env_tools           — search_package, resolve_tool, create_conda_env, the install
                         primitives (one per ecosystem), synth_fetch / synth_build,
                         run_install_command
-  run_tools           — run_pipeline_step / run_step_in_container / run_in_env /
-                        verify_installation / validate_output (the "execute against
-                        test data" surface)
+  run_tools           — run_in_env / verify_installation (a command in a host conda
+                        env, before the freeze)
   freeze_tools        — freeze, freeze_from_image, build_env_from_authors_recipe,
                         inspect_image, verify_env_recipe
-                        (Layer-1 deliverable production)
-  workflow_tools      — pipeline lifecycle (start/show/patch/discard) +
-                        mark_step_validated + stage_authored_artifact +
-                        seal_workflow + fetch_r_package_deps + list_installed_pipelines
-                        (Layer-2 surface + draft-state machinery)
+                        (the frozen environment)
+  workflow_tools      — the install draft (start/show/patch/discard) +
+                        fetch_r_package_deps + list_installed_pipelines
   intent_tools        — interpret_request (the typed front door)
-  plan_tools          — plan_request (the composition front door)
-  sealed_tools        — describe_sealed_step (the typed reader of one sealed step)
   data_tools          — add_core_*, add_phenopacket, phenopacket_to_vcf,
-                        select_test_data, list_available_resources,
-                        download_reference_database, acquire_reference_via_recipe,
-                        install_pipeline_brief
+                        list_available_resources, download_reference_database,
+                        acquire_reference_via_recipe, install_pipeline_brief
                         (test-data + reference-data acquisition)
-  service_tools       — start_service / stop_service / check_service_health /
-                        verify_service_dependency / check_gpu
-                        (service-dependency lifecycle + GPU probe)
+  service_tools       — start_service / stop_service / check_service_health / check_gpu
+                        (service lifecycle + GPU probe)
   jobs_tools          — run_in_background / check_job / cancel_job / list_jobs
                         (JobManager surface for long tool calls)
   observability_tools — agent_status + snapshot_project
                         (pure-read snapshot surfaces — "where am I?" + cluster)
-  pipeline_tools      — render_pipeline (the PIPELINE layer: a sealed workflow
-                        rendered as a samplesheet-driven Nextflow directory)
+  pipeline_tools      — run_command (one command line in a frozen environment) +
+                        build_pipeline (a written description → a Nextflow directory,
+                        proven by one run over its example rows)
   bridge_tools        — upload / download (the transfer surface) +
                         stage_apptainer_image / run_production_pipeline /
-                        run_step_on_cluster / cluster_* / globus_task_status
+                        cluster_* / globus_task_status
                         (the HPC bridge actuators — sibling to observability;
                         same permission gate, same ControlMaster pattern, bytes
                         move both directions with sha256 round-trip)
@@ -60,19 +54,17 @@ from __future__ import annotations
 
 # Submodule imports register `@mcp.tool()` decorators as a side effect.
 # Adding a submodule: one line here + its re-export at the bottom of mcp_server.py.
-from . import bridge_tools         # noqa: F401  (upload, download, stage_apptainer_image, run_production_pipeline, run_step_on_cluster, cluster_job_status, cluster_module_avail, globus_task_status)
-from . import data_tools           # noqa: F401  (download_reference_database, list_available_resources, add_core_test_data, add_core_pod5_data, add_phenopacket, phenopacket_to_vcf, select_test_data, install_pipeline_brief)
+from . import bridge_tools         # noqa: F401  (upload, download, stage_apptainer_image, run_production_pipeline, cluster_job_status, cluster_module_avail, cluster_partitions, globus_task_status)
+from . import data_tools           # noqa: F401  (download_reference_database, acquire_reference_via_recipe, list_available_resources, add_core_test_data, add_core_pod5_data, add_phenopacket, phenopacket_to_vcf, install_pipeline_brief)
 from . import env_tools            # noqa: F401  (search_package, resolve_tool, create_conda_env, install_conda_packages, install_git_repo, synth_fetch, synth_build, install_release_binary, install_perl_package, install_cargo_tool, install_go_tool, install_jar_tool, install_r_package, install_pip_package, run_install_command)
-from . import freeze_tools         # noqa: F401  (freeze, verify_env_recipe)
-from . import intent_tools         # noqa: F401  (interpret_request — the typed front door: RequestIntent → completeness gate → rail)
-from . import plan_tools           # noqa: F401  (plan_request — the composition front door: ExecutionPlan → I8-at-authoring gate → topo walk order)
-from . import sealed_tools         # noqa: F401  (describe_sealed_step — RUN_STEP-of-a-sealed-workflow: the typed reader for re-running one recorded step of a sealed pipeline)
+from . import freeze_tools         # noqa: F401  (freeze, freeze_from_image, build_env_from_authors_recipe, inspect_image, verify_env_recipe)
+from . import intent_tools         # noqa: F401  (interpret_request)
 from . import jobs_tools           # noqa: F401  (run_in_background, check_job, cancel_job, list_jobs)
 from . import observability_tools  # noqa: F401  (agent_status, snapshot_project)
-from . import pipeline_tools       # noqa: F401  (render_pipeline — the pipeline layer: sealed workflow → samplesheet + stages directory)
-from . import run_tools            # noqa: F401  (run_pipeline_step, run_step_in_container, verify_installation, run_in_env, validate_output)
-from . import service_tools        # noqa: F401  (check_gpu, start_service, stop_service, check_service_health, verify_service_dependency)
-from . import workflow_tools       # noqa: F401  (seal_workflow, list_installed_pipelines, fetch_r_package_deps, start_pipeline, discard_pipeline_draft, show_pipeline_draft, patch_pipeline, stage_authored_artifact, mark_step_validated)
+from . import pipeline_tools       # noqa: F401  (run_command, build_pipeline)
+from . import run_tools            # noqa: F401  (verify_installation, run_in_env)
+from . import service_tools        # noqa: F401  (check_gpu, start_service, stop_service, check_service_health)
+from . import workflow_tools       # noqa: F401  (list_installed_pipelines, fetch_r_package_deps, start_pipeline, discard_pipeline_draft, show_pipeline_draft, patch_pipeline)
 
 
 # Every tool is registered by now, so the routing notes can be composed onto the ones

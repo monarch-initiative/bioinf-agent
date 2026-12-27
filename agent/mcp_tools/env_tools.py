@@ -183,8 +183,7 @@ def resolve_tool(
     behind a EULA or a customer account (Cell Ranger, DRAGEN, Guppy are the shape), so a
     public-registry hit under that name is a different project. Do not pass the
     install_call along: tell the user where to get the bytes, then use
-    `install_release_binary(url=…, sha256=…)` on what they give you, or
-    `stage_authored_artifact` on a file they already have.
+    `install_release_binary(url=…, sha256=…)` on what they give you.
     """
     return _ms._resolver.resolve(tool, version=version, github_repo=github_repo,
                              prefer=(prefer or None), language=language,
@@ -360,7 +359,7 @@ def install_git_repo(
     in-container source-replay. Use when the host arch ≠ the freeze platform
     (e.g. x86 SIMD intrinsics under Apple Silicon clang on macOS). The shipped
     image is then the only place this tool runs — pair with
-    `run_step_in_container` once frozen. The install_step still records
+    `run_command` once frozen. The install_step still records
     build_command + bin_path + commit_sha so freeze's `_map_install` routes to
     the source generator.
 
@@ -596,9 +595,8 @@ def synth_build(
     PATH. The evidence runs in the finished image, where the environment is on PATH.
 
     NOTE — runtime SERVICES (MongoDB/Postgres/Redis/Spark) are NOT installed here:
-    synthesis bakes the TOOL only (install-time); a service is provisioned per-run via
-    start_service (Layer 2, I10). Keep synthesized commands install-time, not a
-    long-running daemon.
+    synthesis bakes the TOOL only (install-time); a service is started by the command
+    that needs it. Keep synthesized commands install-time, not a long-running daemon.
 
     `evidence`: the in-image check that proves the tool works (must reference the
     tool as a real token — echo/true cheats are rejected by the contract). Default

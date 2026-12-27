@@ -257,16 +257,6 @@ class PipelineState:
             draft["frozen_as"] = request_key
         self.mutate_on_disk(pipeline_id, _set)
 
-    def append_sealed_pointer(self, pipeline_id: str, workflow_name: str) -> None:
-        """Record which workflow(s) this pipeline has sealed. A LIST — one draft
-        may seal many workflows (seal does not pop the draft). Orientation only;
-        `current_state` re-earns SEALED by matching the spec to this pipeline."""
-        def _append(draft):
-            sealed = draft.setdefault("sealed_as", [])
-            if workflow_name not in sealed:
-                sealed.append(workflow_name)
-        self.mutate_on_disk(pipeline_id, _append)
-
     def delete_draft_file(self, pipeline_id: str) -> None:
         path = self._draft_path(pipeline_id)
         if path.exists():
@@ -568,42 +558,27 @@ class PipelineState:
             return len(artifacts) - 1
         return self._mutate(pipeline_id, _apply)[1]
 
-    # Top-level keys patch_pipeline is allowed to write. Anything else is
-    # runtime-captured (pipeline_steps / install_steps / packages / validation
-    # / verifications / resource_usage) or finalize-derived (env_status,
-    # pipeline_status, docker_status, usage_verified, lock_sha256) and cannot
-    # be hand-supplied via patch — otherwise the honesty contract is bypassable.
-    #
-    # The agent's role via patch is limited to fields no primitive captures:
-    # author-supplied prose (description, notes, final_summary), the runtime-
-    # environment hint, runtime / reference configs and the policy claims.
+    # What the agent may patch: the fields no primitive captures. Everything an install
+    # tool or the freeze writes is blocked, or the record could claim what nothing observed.
     PATCHABLE_KEYS: frozenset[str] = frozenset({
         "description", "notes", "final_summary",
-        "conda_env", "created_at", "python_version", "reference_free",
-        "runtime_environment", "runtime_configs", "reference_databases",
+        "conda_env", "created_at", "python_version",
+        "runtime_environment",
         # Acceleration + licensing claims. Agent-authored, but their internal
         # consistency is guarded by I12 / I13 (an inconsistent claim — e.g.
         # runtime_verified with no probe, or license_gated + redistributable —
-        # is rejected at finalize). The resolver is the *detector*; these
+        # is rejected at freeze). The resolver is the *detector*; these
         # invariants are the *guard*.
         "accelerator", "license_gated", "licenses", "redistributable",
     })
 
-    # Keys that are runtime-captured or finalize-derived. Blocked from patch
-    # entirely. If the agent needs to modify one of these, it must go through
-    # the dedicated primitive (run_pipeline_step, verify_installation, etc.).
+    # Runtime-captured keys, blocked from patch entirely: each has one producer (an
+    # install primitive, run_in_env, freeze).
     BLOCKED_PATCH_KEYS: frozenset[str] = frozenset({
         "pipeline_steps", "install_steps", "packages",
-        "verifications", "search_cache", "test_data", "docker",
-        "env_status", "pipeline_status", "docker_status",
-        "usage_verified", "lock_sha256",
-        "authored_artifacts",      # owned by stage_authored_artifact (sha256-anchored)
-        "service_dependencies",    # owned by start_service / verify_service_dependency (I10 probe-anchored)
-        "usage",                   # DERIVED by seal_workflow from the recorded steps' templates and bindings
-        # Lifecycle POINTERS — written only by freeze / seal (set_frozen_pointer /
-        # append_sealed_pointer). Hand-supplying one would forge a lifecycle claim;
-        # current_state re-earns it anyway, but block the patch as defense-in-depth.
-        "frozen_as", "sealed_as",
+        "verifications", "search_cache", "docker",
+        "env_status", "docker_status", "lock_sha256",
+        "frozen_as",
     })
 
     def patch(self, pipeline_id: str, patches: dict) -> dict:
@@ -623,12 +598,10 @@ class PipelineState:
             return refused(
                 "pipeline_state.blocked_keys",
                 error=(
-                    f"patch refused — these keys are runtime-captured or "
-                    f"finalize-derived and cannot be hand-supplied: {rejected}. "
-                    f"Use the dedicated primitive (run_pipeline_step, "
-                    f"verify_installation, install_conda_packages, freeze; the how-to "
-                    f"is derived at seal_workflow from each step's command and bindings) "
-                    f"so the spec stays anchored to observed reality."
+                    f"patch refused — these keys are runtime-captured and cannot be "
+                    f"hand-supplied: {rejected}. Use the dedicated primitive (an install "
+                    f"tool, verify_installation, freeze) so the record stays anchored to "
+                    f"observed reality."
                 ),
                 rejected_keys=rejected,
                 patchable_keys=sorted(self.PATCHABLE_KEYS),
@@ -762,52 +735,28 @@ def _merge_keyed_list(target: list, source: list, key: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Rail lifecycle — the ONE answer to "where is this pipeline?"
+# Lifecycle — the ONE answer to "how far has this install got?"
 # ---------------------------------------------------------------------------
-#
-# Before this, the answer was SCATTERED across four unlinked places (draft
-# key-population + the EnvCache record + a digest-membership walk + a
-# {name}.workflow.yaml on disk), and the two fields that LOOKED like the state
-# machine — draft['env_status'] / draft['pipeline_status'] — were stamped
-# 'in_progress' at birth and NEVER transitioned, so they answered nothing. This
-# collapses the scatter into one deriver, computed EVERY read from the artifacts
-# that already own the truth — never a stored boolean.
+# Computed every read from the artifacts that own the truth, never a stored flag.
 
 ABSENT     = "absent"        # no draft in the store for this pipeline_id
 DRAFT      = "draft"         # a draft exists; nothing installed yet
 ENV_BUILT  = "env_built"     # a host conda env + at least one install step
 ENV_FROZEN = "env_frozen"    # a frozen env, RE-EARNED against the honesty contract
-SEALED     = "sealed"        # a WorkflowSpec that matches this pipeline + pins a live env
-
-# Ordering low→high, for a caller that wants to compare progress.
 
 
-def current_state(draft: Optional[dict], *, verify_frozen, spec_sealed) -> str:
-    """The pipeline's highest reached lifecycle state, RE-EARNED from artifacts.
+def current_state(draft: Optional[dict], *, verify_frozen) -> str:
+    """The install's highest reached state, RE-EARNED from artifacts.
 
-    Re-earned, never trusted-because-stored: the draft carries `frozen_as` /
-    `sealed_as` POINTERS (written by freeze / seal), but this asks the injected
-    checks to CONFIRM them every read — so a forged pointer, an evicted env, or a
-    hand-edited spec self-heals DOWN to the highest state that still verifies (the
-    same posture freeze/seal/run take when they re-anchor a cache hit).
+    The draft carries a `frozen_as` POINTER (written by freeze), and this asks the
+    injected check to CONFIRM it every read — so a forged pointer or an evicted env
+    falls back to the highest state that still verifies.
 
-    The two checks are REQUIRED (no default): an unwired call RAISES rather than
-    silently assuming a state — a permissive default would be the 'gate present in
-    code, absent in effect' disease this codebase is defined by. Callers build
-    them once via `state_checks(...)`.
-        verify_frozen(request_key) -> bool   # EnvCache.lookup_verified is green
-        spec_sealed(draft)         -> bool   # a sealed spec matches THIS pipeline
-                                             #   AND still pins a live env digest
-
-    RUN_VALIDATED is deliberately NOT a state here: this deriver is ORIENTATION,
-    not a gate (the only enforcement is the seal write-guard), so the
-    frozen-vs-sealed distinction is what a reader needs; run-in-shipped-image is a
-    per-run quality axis carried by WorkflowSpec.pipeline_status, not a lifecycle
-    position."""
+    The check is REQUIRED (no default): an unwired call raises rather than silently
+    assuming a state. Callers build it once via `state_checks(...)`.
+        verify_frozen(request_key) -> bool   # EnvCache.lookup_verified is green"""
     if not draft:
         return ABSENT
-    if draft.get("sealed_as") and spec_sealed(draft):
-        return SEALED
     if draft.get("frozen_as") and verify_frozen(draft["frozen_as"]):
         return ENV_FROZEN
     if draft.get("conda_env") and (draft.get("install_steps") or []):
@@ -816,10 +765,8 @@ def current_state(draft: Optional[dict], *, verify_frozen, spec_sealed) -> str:
 
 
 def state_checks(env_cache) -> dict:
-    """Build current_state's two RE-EARNED checks, bound to the live deps. ONE
-    definition, injected by every caller — so agent_status and the resume summary
-    ask the IDENTICAL question rather than forking the derivation (this codebase's
-    signature defect). Sealed specs are found through the workspace resolver."""
+    """Build current_state's RE-EARNED check, bound to the live EnvCache. ONE
+    definition, injected by every caller, so each asks the identical question."""
 
     def verify_frozen(request_key: str) -> bool:
         try:
@@ -828,36 +775,4 @@ def state_checks(env_cache) -> dict:
         except Exception:
             return False
 
-    def spec_sealed(draft: dict) -> bool:
-        # SEALED re-earns like ENV_FROZEN — never a bare os.stat. A named sealed
-        # spec must (a) exist, (b) IDENTITY-match this pipeline (its
-        # env_request_key equals the draft's frozen_as — because workflow_name is
-        # caller-overridable, so two pipelines can collide on one filename), and
-        # (c) still pin an env image_digest that's in the EnvCache.
-        names = draft.get("sealed_as") or []
-        if not names:
-            return False
-        try:
-            live_digests = {r.get("image_digest") for r in (env_cache.all() or {}).values()
-                            if r.get("image_digest")}
-        except Exception:
-            live_digests = set()
-        frozen_key = draft.get("frozen_as")
-        for nm in names:
-            p = workspace.sealed_workflow_path(nm)
-            if p is None:
-                continue
-            try:
-                spec = yaml.safe_load(p.read_text()) or {}
-            except Exception:
-                continue
-            if frozen_key and spec.get("env_request_key") and spec.get("env_request_key") != frozen_key:
-                continue                              # a different pipeline's spec on a colliding name
-            spec_digests = {e.get("image_digest") for e in (spec.get("envs") or [])
-                            if isinstance(e, dict) and e.get("image_digest")}
-            if spec_digests and not (spec_digests & live_digests):
-                continue                              # the env it pinned is gone from the cache
-            return True
-        return False
-
-    return {"verify_frozen": verify_frozen, "spec_sealed": spec_sealed}
+    return {"verify_frozen": verify_frozen}

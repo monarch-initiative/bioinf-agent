@@ -11,8 +11,7 @@ Today the surface is:
                                    by where the absolute remote path
                                    falls)
   stage_apptainer_image          — get a frozen env's .sif onto a env
-  run_production_pipeline        — run a RENDERED pipeline in production (submit-and-document)
-  run_step_on_cluster            — validation/seal run in scratch
+  run_production_pipeline        — run a BUILT pipeline in production (submit-and-document)
   cluster_job_status             — sacct job-state poll
   cluster_module_avail           — Lmod discovery
   cluster_partitions             — SLURM partition / GPU discovery
@@ -87,7 +86,7 @@ def upload(project_name: str,
       - path under env.container_upload_target.path   → container_upload zone
         (env-implicit grant; where a staged `.sif` lands)
       - path under env.agent_pipelines_target.path    → pipelines zone
-        (env-implicit grant; where a rendered pipeline runs and where its
+        (env-implicit grant; where a built pipeline runs and where its
         run records are read back from)
       - anywhere else                                  → project_path zone
         (longest-prefix match in project.directories[]; the matched
@@ -427,10 +426,10 @@ def run_production_pipeline(project_name: str,
                             params: dict = {},
                             walltime: str = "",
                             launch_params: dict = {}) -> dict:
-    """Run a RENDERED pipeline in production on whichever compute env you name — ONE verb,
-    swap `compute_env_name`. The pipeline directory `render_pipeline` wrote is copied into
+    """Run a BUILT pipeline in production on whichever compute env you name — ONE verb,
+    swap `compute_env_name`. The pipeline directory `build_pipeline` wrote is copied into
     `run_dir` on that env, your samplesheet becomes its samples.csv, and the run starts the
-    one way a rendered pipeline runs: `sbatch launcher.sh` on an ssh env, a background
+    one way a built pipeline runs: `sbatch launcher.sh` on an ssh env, a background
     `nextflow run main.nf -profile local …` on a local env. Submit-and-document: a manifest
     is written and the call returns; follow up with `cluster_job_status(…, run_dir=)` or
     `check_job`.
@@ -438,26 +437,26 @@ def run_production_pipeline(project_name: str,
     Before anything is copied or launched it checks AT THE LOCUS: every image the stages
     run in is there (the staged `.sif` — refused with the `stage_apptainer_image` call to
     make otherwise; the docker image locally); every path the run binds — the shared path
-    parameters and every path cell of the samplesheet — exists; and the shared references
-    still hash to what the workflow was sealed against where an anchor exists. A reference
-    that diverged launches as `degraded`, never a bare success; so does a value (a
-    params.yaml value or a samplesheet value column) the seal's self-test never ran,
-    named in `value_check`.
+    parameters and every path cell of the samplesheet — exists; and the shared files
+    still hash to what the pipeline was built and proven with, where the path is the one
+    the build read. A file that diverged launches as `degraded`, never a bare success; so
+    does a value (a params.yaml value or a samplesheet value column) the build's own run
+    never used, named in `value_check`.
 
     Inputs:
-      pipeline     the name of a directory `render_pipeline` wrote under <workspace>/pipelines/,
-                   or a rendered directory's absolute path.
+      pipeline     the name of a directory `build_pipeline` wrote under <workspace>/pipelines/,
+                   or a built directory's absolute path.
       run_dir      absolute path on the env: the launch directory, created by the first
                    launch (on the cluster, as one transfer), or filled by it when it exists and
                    holds nothing the launch writes — the granted directory itself, say — with
                    its other files left alone. It may be under the env's pipelines zone, the
                    agent's scratch, or a project `directories[]` grant with `upload` and `exec`.
                    A run_dir that already holds this pipeline is re-launched with `-resume`:
-                   nothing copied for the same render; for an earlier render of it (a script
-                   fixed, a stage re-sized) the files the render changed are rewritten first,
+                   nothing copied for the same build; for an earlier build of it (a script
+                   fixed, a stage re-sized) the files the rebuild changed are rewritten first,
                    `render_refreshed`, and -resume re-runs only the stages that read one. One
                    holding another pipeline, part of this one, a file or directory this launch
-                   writes (main.nf, bin/, work/, results/, …), or a hand-edited file the render
+                   writes (main.nf, bin/, work/, results/, …), or a hand-edited file the build
                    would write over is refused.
       samplesheet  local CSV, one row per sample, with the columns the pipeline reads
                    (`sample` first; paths absolute AT THE LOCUS). Required on the first
@@ -549,74 +548,3 @@ def stage_apptainer_image(project_name: str,
     )
 
 
-@mcp.tool()
-def run_step_on_cluster(pipeline_id: str,
-                        freeze_request_key: str,
-                        project_name: str,
-                        compute_env_name: str,
-                        workflow_name: str,
-                        tool_name: str,
-                        command: str,
-                        inputs: dict,
-                        outputs: dict,
-                        download_local_dir: str,
-                        apptainer_module: str,
-                        nextflow_module: str,
-                        slurm: dict,
-                        sif_subpath: str = "",
-                        poll_interval: int = 15,
-                        max_polls: int = 240,
-                        output_types: dict = {}) -> dict:
-    """Run a workflow step ON THE CLUSTER, in the agent's scratch sandbox, and record
-    cluster-locus evidence as a pipeline_step in the draft.
-
-    Scratch only: workflow_dir is `<env.agent_scratch_target.path>/<project>/<workflow_name>/`
-    and there is no knob to point elsewhere; production runs against project workspaces go
-    through `run_production_pipeline`. The env must declare `agent_scratch_target` with `exec`.
-
-    Composes: `stage_apptainer_image` (idempotent) → render + upload the three workflow
-    files (main.nf, nextflow.config, launcher.sh) → `sbatch --parsable` → poll
-    `cluster_job_status` to a terminal state (validation jobs are bounded) →
-    `cluster_job_resources` (sacct MaxRSS, I7) → `download` each output (sha256
-    round-trip) → type-aware validation. The step records `validation_locus: "cluster"`.
-    Then: `seal_workflow`, another step with a FRESH workflow_name, or
-    `discard_pipeline_draft`.
-
-    `command`: ONE line with `${name}` placeholders bound to inputs/outputs; every `$` must
-    open a declared placeholder, and a backslash or a `\"\"\"` is refused before any ssh
-    (main.nf's Groovy script block would rewrite them; a single quote is carried
-    faithfully). Put awk/sed programs in a script baked into the image.
-
-    `inputs` are REMOTE absolute paths that must already exist on the cluster (they become
-    `${params.x}` verbatim). This primitive uploads no input data: `upload(...)` it into
-    scratch first (outside the workflow_dir, which the step creates), or point at data
-    already there. `outputs`: `{placeholder: bare
-    filename}`. `download_local_dir`: where fetched outputs land (created if absent).
-    `output_types`: optional `{basename|ext: validator_type}`, as in run_step_in_container.
-
-    Returns `{success, returncode, job_id, sif_path, workflow_dir, resource_usage,
-    detected_outputs, output_sha256, validations, validation_count, download_errors,
-    pipeline_merge, final_status}`; on a phase's refusal or failure `{"error": …}` with the
-    prior phases' results kept for diagnosis.
-    """
-    from agent.skills import run_cluster_step
-    return run_cluster_step.run_step_on_cluster(
-        pipeline_id=pipeline_id,
-        freeze_request_key=freeze_request_key,
-        project_name=project_name,
-        compute_env_name=compute_env_name,
-        workflow_name=workflow_name,
-        tool_name=tool_name,
-        command=command,
-        inputs=inputs,
-        outputs=outputs,
-        download_local_dir=download_local_dir,
-        apptainer_module=apptainer_module,
-        nextflow_module=nextflow_module,
-        slurm=slurm,
-        sif_subpath=sif_subpath or "",
-        poll_interval=poll_interval,
-        max_polls=max_polls,
-        output_types=output_types or {},
-        access_path=_resolve_access_path(),
-    )

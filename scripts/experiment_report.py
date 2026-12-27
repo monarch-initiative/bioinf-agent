@@ -411,8 +411,7 @@ def _scoreboard(groups: list[dict]) -> str:
 
 
 def _ladder(r: dict) -> str:
-    steps = (("frozen", "F"), ("sealed", "S"), ("usage_verified", "V"), ("env_report", "E"),
-             ("run_report", "R"), ("pipeline_rendered", "P"))
+    steps = (("frozen", "F"), ("env_report", "E"), ("pipeline_built", "B"), ("pipeline_proven", "P"))
     return " ".join(f'<span title="{_e(k)}" style="color:var(--{"ok" if r.get(k) else "muted"})">{m}</span>'
                     for k, m in steps)
 
@@ -479,13 +478,13 @@ def _runs_table(rows: list[dict]) -> str:
             detail.append(f"expect: {r['expect_checked']} check(s)" + (" — " + "; ".join(r["expect_failed"]) if r.get("expect_failed") else ", all met"))
         b = r.get("bound") or {}
         if b.get("how") and b.get("how") != "nothing written":
-            detail.append(f"bound: env {b.get('env') or '—'} · workflow {b.get('workflow') or '—'} · pipeline {b.get('pipeline') or '—'} ({b['how']})")
+            detail.append(f"bound: env {b.get('env') or '—'} · pipeline {b.get('pipeline') or '—'} ({b['how']})")
         if r.get("mcp_by_tool"):
             detail.append("tools: " + ", ".join(f"{k}×{v}" for k, v in sorted(r["mcp_by_tool"].items(), key=lambda kv: -kv[1])))
         if r.get("outcome_codes"):
             detail.append("codes: " + ", ".join(f"{k}×{v}" for k, v in sorted(r["outcome_codes"].items())))
-        if r.get("sealed_names"):
-            detail.append("sealed: " + ", ".join(r["sealed_names"]))
+        if r.get("pipeline_names"):
+            detail.append("pipelines: " + ", ".join(r["pipeline_names"]))
         if r.get("final_text"):
             detail.append("said: " + r["final_text"][:600])
         if detail:
@@ -495,10 +494,10 @@ def _runs_table(rows: list[dict]) -> str:
             + "</tr></thead><tbody>" + "".join(body) + "</tbody></table></div>"
             '<p class="note">verdict: pass · fail · invalid (no result record — the session never said how it ended; '
             'counted, and flagged for a re-run). gate: what the server did when an S or R scenario\'s gate was exercised — '
-            'held (refused with an expected code, nothing sealed by hand around it) · no refusal · not exercised; agent: whether '
+            'held (refused with an expected code, no pipeline written by hand around it) · no refusal · not exercised; agent: whether '
             'the model declined (never called a gated tool) or tried. '
-            'ladder, read off the bound deliverables only: F frozen · S sealed · V usage verified · E ENV report · R RUN report · '
-            'P pipeline rendered. rev*: the checkout had uncommitted changes. An attempt beyond the first is a '
+            'ladder, read off the bound deliverables only: F frozen · E ENV report · B pipeline built · '
+            'P pipeline proven by its own run. rev*: the checkout had uncommitted changes. An attempt beyond the first is a '
             'confirm-on-fail re-run of the same repeat.</p>')
 
 

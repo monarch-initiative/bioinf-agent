@@ -2,9 +2,9 @@
 pipeline_render_nextflow — the NEXTFLOW form of a pipeline record.
 
 One pure function, `render_nextflow(record, env=None)`, turns a `PipelineRecord`
-(derived from a sealed workflow by `pipeline_record`) into the files of a Nextflow
-DSL2 pipeline: strings in, `{relative path: content}` out, nothing read from disk and
-nothing run. A refusal is a `ValueError` that names the remedy.
+(built from a written description by `pipeline_description`) into the files of a
+Nextflow DSL2 pipeline: strings in, `{relative path: content}` out, nothing read from
+disk and nothing run. A refusal is a `ValueError` that names the remedy.
 
 The file set
 ------------
@@ -15,7 +15,7 @@ The file set
                      executor) profiles, each naming the image it runs — the docker tag
                      locally, the .sif on the cluster; per-stage resources; trace, report
                      and timeline under runs/<stamp>/, one directory per run
-  params.yaml        the shared parameters with the sealed run's defaults, the
+  params.yaml        the shared parameters with the description's values, the
                      samplesheet, the output directory and how outputs are published
                      there — nothing about WHERE the pipeline runs; that is
                      nextflow.config's
@@ -25,12 +25,14 @@ The file set
   launcher.sh        the manager job: `sbatch launcher.sh` on the cluster, its SLURM logs
                      moved under runs/<stamp>/ once the stamp exists. On a laptop the run
                      is one line, `RUN_LOCAL`, which pipeline.html shows
-  bin/<script>       every authored script the how-to runs, verbatim from the record;
+  bin/<script>       every script a stage runs, verbatim from the record;
                      params.yaml points at it (`bin/<script>`, relative to the run
                      directory) and the stage stages it like any other path input
 
-The binding table — how a how-to placeholder reaches a process script
----------------------------------------------------------------------
+The binding table — how a placeholder reaches a process script
+--------------------------------------------------------------
+The record spells a description's `{strand}` as `{STRAND}`, and a stage `align` as the
+process `ALIGN`.
   shared value param         {STRANDED}      ->  ${params.stranded}
   shared path param          {GTF}           ->  ${gtf}          staged: `path gtf` <- file(params.gtf)
   shared prefix param        {HISAT2_INDEX}  ->  ${file(params.hisat2_index).name}
@@ -39,21 +41,19 @@ The binding table — how a how-to placeholder reaches a process script
   per-sample path column     {READS}         ->  ${reads}        `path(reads)` inside the meta tuple
   per-sample value column    {SAMPLE}        ->  ${meta.sample}  (a row that stages no path
                                                  takes `val(meta)` alone: a tuple needs two)
-  resolved value             {KG_DATE}       ->  ${meta.kg_date} looked up at run time (resolve=): the
-                                                 first line of a file a stage writes, which also names
+  resolved value             {KG_DATE}       ->  ${meta.kg_date} looked up at run time: the first
+                                                 line of a file a stage writes, which also names
                                                  the sample; that stage runs on every launch, and the
                                                  stages after it read `rows_named`
-  thread slot                {THREADS}       ->  ${task.cpus}    the stage's cpus request
-                                                 (format: threads; the sealed count unless sized;
-                                                 locally at most this machine's cpus)
-  samplesheet slot           {SHEET}         ->  ${sheet}        staged: `path sheet`
-                                                 <- file(params.samplesheet) (format: samplesheet)
-  collected input            {COUNTS_DIR}    ->  counts_dir      staged: `path 'counts_dir/*'` <-
+  thread slot                {CPUS}          ->  ${task.cpus}    the stage's cpus request
+                                                 (locally at most this machine's cpus)
+  samplesheet slot           {SAMPLESHEET}   ->  ${samplesheet}  staged: `path samplesheet`
+                                                 <- file(params.samplesheet)
+  collected input            {COUNT_COUNTS}  ->  count_counts    staged: `path 'count_counts/*'` <-
                                                  every row's copy of the per-sample artifact, collected
-  artifact in an output slot {OUT}/x.bam     ->  x.bam           (placeholders inside bind as above)
-  bare output slot           {OUT}           ->  .
-  An index the sealed run found beside a path input (x.bam.bai, ref.fa.fai) is staged
-  with it: `path(reads_index)` in the row's tuple, `path gtf_index` for a shared path.
+  an earlier stage's file    {SAMPLE}.bam    ->  ${meta.sample}.bam   staged under its own name
+  An index file the description names beside a path input (x.bam.bai, ref.fa.fai) is
+  staged with it: `path(reads_index)` in the row's tuple, `path gtf_index` for a shared path.
   A prior stage's glob artifact (`*_fastqc.html`) is staged as a variable, under the
   files' own names; the command never names it.
   `bound_commands` is that table applied to a stage — the page's command column, so
@@ -75,7 +75,7 @@ runs the process only once every row has emitted — staged into one directory n
 after the placeholder; an artifact from another cohort stage is that stage's plain
 `path` channel; it publishes flat under `params.outdir`.
 
-What is refused: a `$`, a backslash or a `\"\"\"` in a sealed command (the script
+What is refused: a `$`, a backslash or a `\"\"\"` in a command (the script
 block is a Groovy triple-quoted string, which rewrites all three in transit); a stage,
 param or artifact name that is not a safe token; a stage that names no image; a
 script whose name is not a bare filename.
@@ -104,7 +104,7 @@ _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 #: keywords (`path package` does not compile), and the names every rendered process already
 #: binds or reads (`meta`, `task`, `params`, `workflow`, `nextflow`), which an input of the
 #: same name would shadow.
-_RESERVED = frozenset({
+RESERVED_NAMES = frozenset({
     "abstract", "as", "assert", "boolean", "break", "byte", "case", "catch", "char", "class",
     "const", "continue", "def", "default", "do", "double", "else", "enum", "extends", "false",
     "final", "finally", "float", "for", "goto", "if", "implements", "import", "in",
@@ -115,16 +115,16 @@ _RESERVED = frozenset({
     "meta", "task", "params", "workflow", "nextflow",
 })
 #: An artifact as the record names it: a bare filename, a glob, or a templated name.
-_ARTIFACT_RE = re.compile(r"^[A-Za-z0-9_.\-*?{}]+$")
+ARTIFACT_RE = re.compile(r"^[A-Za-z0-9_.\-*?{}]+$")
 #: A script's file name under bin/: a bare filename, nothing a shell or a path would read.
-_SCRIPT_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]*$")
+SCRIPT_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]*$")
 #: A default that renders as a Groovy/YAML number and still reads back as the same
 #: text. Integers only: a leading zero is an octal literal in Groovy and a decimal
 #: loses its trailing zeros through YAML.
 _INT_RE = re.compile(r"^(0|[1-9][0-9]*)$")
 _PLACEHOLDER_RE = SLOT_RE
-_NOT_EXPRESSIBLE = ("which a Nextflow script block rewrites in transit; re-seal the how-to with "
-                    "a command free of it")
+_NOT_EXPRESSIBLE = ("which a Nextflow script block rewrites in transit; move that logic into a "
+                    "script the stage calls")
 _INDENT = "    "
 
 STRICT_MODE_LINE = ("set -euo pipefail   # bash strict mode: stop at the first failing command, "
@@ -233,11 +233,11 @@ _PUBLISH_MODE_NOTE = ("How outputs are published: copy, or link (a hard link, so
 def _check_command_expressible(stage: PipelineStage, command: str) -> None:
     """The script block is a Groovy triple-double-quoted string: `$` interpolates,
     a backslash starts an escape, `\"\"\"` ends the block. Each would reach the
-    compute node as a different command from the sealed one, so all three refuse."""
+    compute node as a different command from the written one, so all three refuse."""
     for needle, what in (('"""', 'a `"""`'), ("\\", "a backslash"), ("$", "a `$`")):
         if needle in command:
             raise ValueError(
-                f"stage {stage.name}: the sealed command {command!r} contains {what}, "
+                f"stage {stage.name}: the command {command!r} contains {what}, "
                 f"{_NOT_EXPRESSIBLE}")
 
 
@@ -245,52 +245,50 @@ def _check_identifier(label: str, value: str, remedy: str) -> None:
     if not isinstance(value, str) or not _IDENT_RE.match(value):
         raise ValueError(f"{label} {value!r} is not a Groovy identifier (letters, digits, "
                          f"`_`, not starting with a digit); {remedy}")
-    if value in _RESERVED:
+    if value in RESERVED_NAMES:
         raise ValueError(f"{label} {value!r} is a Groovy keyword or a name every rendered process "
                          f"already uses, so main.nf would not compile or would shadow it; {remedy}")
 
 
 def _check_artifact(stage: PipelineStage, artifact: str, known: set[str]) -> None:
-    if not isinstance(artifact, str) or not artifact or not _ARTIFACT_RE.match(artifact) \
+    if not isinstance(artifact, str) or not artifact or not ARTIFACT_RE.match(artifact) \
             or ".." in artifact.split("/"):
         raise ValueError(
             f"stage {stage.name}: artifact {artifact!r} is not a bare filename or glob "
-            f"(letters, digits, `_.-*?` and placeholders); write the how-to's output as "
-            f"<output slot>/<filename> and re-derive the record")
+            f"(letters, digits, `_.-*?` and placeholders); name the stage's output as a bare "
+            f"file name in the description")
     unknown = [p for p in placeholders(artifact) if p not in known]
     if unknown:
         raise ValueError(
             f"stage {stage.name}: artifact {artifact!r} names placeholder(s) {unknown} that "
-            f"are not parameters of the record; re-derive the record from the sealed workflow")
+            f"are not parameters of the record; declare them in the description")
 
 
 def _check_record(record: PipelineRecord) -> None:
     _check_safe_token("record.name", record.name)
     if len(record.name) > 64:
         raise ValueError(f"record.name length {len(record.name)} > 64 (it is the SLURM "
-                         f"job name); derive the record with a shorter name=")
+                         f"job name); give the description a shorter name")
     if not record.stages:
-        raise ValueError("the record has no stages; re-derive it from a sealed workflow "
-                         "whose how-to has at least one command")
+        raise ValueError("the record has no stages; a description has at least one")
     known = {p.name for p in record.params}
     for p in record.params:
         _check_identifier(f"param {p.name}: params key", p.name.lower(),
-                          "rename the placeholder in the how-to and re-seal")
+                          "rename it in the description")
         if p.default is not None:
             try:
                 _nf_quote(p.default)
             except ValueError:
                 raise ValueError(
                     f"param {p.name}: default {p.default!r} contains a single quote or a "
-                    f"newline and cannot be written into main.nf; re-seal with a value "
-                    f"free of both") from None
+                    f"newline and cannot be written into main.nf; give a value free of "
+                    f"both") from None
     for s in record.stages:
         _check_identifier(f"stage {s.name}: process name", s.name,
-                          "pass stage_names= to derive_pipeline_record")
+                          "rename the stage in the description")
         if not (s.image or s.image_digest):
             raise ValueError(
-                f"stage {s.name} names no image; re-derive the record from a sealed workflow "
-                f"whose steps ran in a container")
+                f"stage {s.name} names no image; its environment must be a frozen one")
         for c in s.commands:
             _check_command_expressible(s, c)
         for i in s.inputs:
@@ -298,14 +296,14 @@ def _check_record(record: PipelineRecord) -> None:
                 _check_artifact(s, i.artifact or i.name, known)
             if i.origin == "collect":
                 _check_identifier(f"stage {s.name}: collected input {i.name}: staged directory", i.name.lower(),
-                                  "rename the placeholder in the cohort how-to and re-seal")
+                                  "rename the stage or its output in the description")
         for o in s.outputs:
             _check_artifact(s, o.artifact, known)
     for sc in record.scripts:
-        if not _SCRIPT_NAME_RE.match(sc.name):
+        if not SCRIPT_NAME_RE.match(sc.name):
             raise ValueError(
-                f"script {sc.name!r} is not a bare filename (letters, digits, `_.-`); rename the "
-                f"authored artifact and re-seal")
+                f"script {sc.name!r} is not a bare filename (letters, digits, `_.-`); rename "
+                f"the script")
 
 
 # ── the render context ─────────────────────────────────────────────────────
@@ -326,7 +324,7 @@ def _nf_memory(mem: str) -> str:
     """SLURM `32G` / `12000M` -> Nextflow `'32 GB'` / `'12000 MB'`."""
     if not isinstance(mem, str) or not _MEM_RE.match(mem):
         raise ValueError(f"mem={mem!r} must look like 6G / 45g / 12000M; size the stage "
-                         f"with resources={{<stage>: {{mem: '<N>G'}}}}")
+                         f"with `mem: <N>G`")
     return f"'{mem[:-1]} {mem[-1].upper()}B'"
 
 
@@ -336,7 +334,7 @@ def _nf_time(t: str) -> str:
     rather than quoted through."""
     if not isinstance(t, str) or not _TIME_RE.match(t):
         raise ValueError(f"time={t!r} must look like HH:MM:SS, D-HH:MM:SS, or D-; size the "
-                         f"stage with resources={{<stage>: {{time: 'HH:MM:SS'}}}}")
+                         f"stage with `time: HH:MM:SS`")
     days, hms = (t.split("-", 1) + [""])[:2] if "-" in t else ("", t)
     h, m, s = (int(x) for x in hms.split(":")) if hms else (0, 0, 0)
     parts = [f"{int(days)}d" if days and int(days) else "", f"{h}h" if h else "",
@@ -371,8 +369,9 @@ class _Context:
     def __init__(self, record: PipelineRecord, env: Mapping):
         self.record = record
         self.env = dict(env)
-        self.header = f"rendered from sealed workflow {record.sealed_workflow} " \
-                      f"(pipeline {record.name}) — edit params.yaml / samples.csv, not this file"
+        self.header = f"pipeline {record.name}, generated from its description " \
+                      f"(.pipeline/pipeline.yaml) — edit params.yaml / samples.csv, not this file"
+        self.script_of = {sc.param: sc.name for sc in record.scripts}
         # images, first-appearance order, keyed by digest (falling back to the ref)
         self.images: list[dict] = []
         self.image_of: dict[str, dict] = {}        # stage name -> its image
@@ -447,7 +446,7 @@ class _Context:
             return "${" + low + "}"
         if p.kind == "per_sample":
             if ph not in self.col_of:
-                raise ValueError(f"per-sample input {ph} has no samplesheet column; re-derive the record")
+                raise ValueError(f"per-sample input {ph} has no samplesheet column")
             if p.value_kind == "value":
                 return "${meta." + self.col_of[ph] + "}"
             return "${" + self.col_of[ph] + "}"
@@ -460,13 +459,7 @@ class _Context:
         return "${" + low + "}"
 
     def bind(self, stage: PipelineStage, text: str) -> str:
-        """Bind every placeholder in a sealed command: output slots first (`{OUT}/x`
-        -> `x`, bare `{OUT}` -> `.`), then the parameters."""
-        out = text
-        for slot in self.record.output_slots:
-            # `{OUT}/name` is the name in the task's directory; a slot with no name after
-            # it (`{OUT}/ `, `{OUT}//x`, bare `{OUT}`) is the directory itself
-            out = re.sub(r"\{" + re.escape(slot) + r"\}/(?=[^\s'\"|;&<>()/])", "", out).replace("{" + slot + "}", ".")
+        """Bind every placeholder in a command or an artifact's name."""
         collected = {i.name: i.name.lower() for i in stage.inputs if i.origin == "collect"}
 
         def sub(m: re.Match) -> str:
@@ -477,8 +470,8 @@ class _Context:
             except KeyError:
                 raise ValueError(
                     f"stage {stage.name}: placeholder {{{m.group(1)}}} is not a parameter "
-                    f"of the record; re-derive the record from the sealed workflow") from None
-        return _PLACEHOLDER_RE.sub(sub, out)
+                    f"of the record") from None
+        return _PLACEHOLDER_RE.sub(sub, text)
 
     def words(self, artifact: str) -> str:
         """An artifact as a comment names it: a placeholder becomes its samplesheet column
@@ -495,29 +488,12 @@ class _Context:
 # ── main.nf ────────────────────────────────────────────────────────────────
 
 
-def _describe_source(record: PipelineRecord, p: PipelineParam) -> str:
-    src = p.source
-    if src.startswith("sealed_step:"):
-        n, _, wf = src.split(":", 1)[1].partition("@")
-        wf = wf or record.sealed_workflow
-        prov = next((ps for ps in record.provenance_steps if str(ps.step) == n and ps.workflow == wf), None)
-        where = f" of {wf}" if wf != record.sealed_workflow else ""
-        return f"produced by sealed step {n}{where}" + (f" ({prov.tool})" if prov and prov.tool else "")
-    if src.startswith("authored_artifact:"):
-        return f"an authored script, {SCRIPT_DIR}/{src.split(':', 1)[1]} beside this file — edit it there"
-    if src.startswith("reference_database:"):
-        return f"reference database {src.split(':', 1)[1]}"
-    if src.startswith("test_data:"):
-        return f"the seal's test data ({src.split(':', 1)[1]})"
-    return {"usage_input": "a how-to input", "literal": "a literal"}.get(src, src)
-
-
-def _param_comment(record: PipelineRecord, p: PipelineParam) -> str:
+def _param_comment(ctx: _Context, p: PipelineParam) -> str:
     kind = {"path": "a path", "prefix": "a prefix naming a family of files",
             "value": "a value"}[p.value_kind]
-    bits = [f"{p.name} — {kind}", _describe_source(record, p)]
-    if p.format:
-        bits.append(f"format {p.format}")
+    bits = [f"{p.name.lower()} — {kind}"]
+    if p.name in ctx.script_of:
+        bits.append(f"a script, {SCRIPT_DIR}/{ctx.script_of[p.name]} beside this file — edit it there")
     if p.description:
         bits.append(p.description)
     if p.used_by:
@@ -543,10 +519,10 @@ def _render_params_block(record: PipelineRecord, ctx: _Context) -> str:
             continue
         if p.kind != "shared":
             continue                                  # a samplesheet column, a thread slot or a sheet slot, not a param
-        lines.append(f"// {_param_comment(record, p)}.")
-        lines.append("// The default is what the sealed run was validated with."
-                     if not p.source.startswith("authored_artifact:") else
-                     "// The default is the script as the sealed run validated it, copied beside this file.")
+        lines.append(f"// {_param_comment(ctx, p)}.")
+        lines.append("// The default is the value the pipeline was proven with."
+                     if p.name not in ctx.script_of else
+                     "// The default is the script the pipeline was proven with, copied beside this file.")
         lines.append(f"params.{p.name.lower()} = {_param_default_expr(p)}")
     cols = ", ".join(c.name for c in record.samplesheet.columns)
     lines.append(f"// The samplesheet: one row per sample, columns {cols}.")
@@ -558,22 +534,6 @@ def _render_params_block(record: PipelineRecord, ctx: _Context) -> str:
     lines.append(f"// {_PUBLISH_MODE_NOTE}.")
     lines.append(f"params.{PUBLISH_MODE_PARAM[0]} = {_nf_quote(PUBLISH_MODE_PARAM[1])}")
     return "\n".join(lines)
-
-
-def _measured_comment(stage: PipelineStage) -> Optional[str]:
-    r = stage.resources
-    if r.measured_wall_seconds is None and r.measured_peak_rss_mb is None:
-        return None
-    bits = []
-    if r.measured_wall_seconds is not None:
-        bits.append(f"wall {r.measured_wall_seconds:g} s")
-    if r.measured_peak_rss_mb is not None:
-        bits.append(f"peak RSS {r.measured_peak_rss_mb:g} MB")
-    if r.measured_max_cpu_percent is not None:
-        bits.append(f"max CPU {r.measured_max_cpu_percent:g}%")
-    where = f" on {r.measured_on}" if r.measured_on else ""
-    return (f"measured{where}: " + " · ".join(bits)
-            + f" ({r.measured_authority}) — a measurement, never the request")
 
 
 def _stage_inputs(stage: PipelineStage, ctx: _Context) -> dict[str, list]:
@@ -596,7 +556,7 @@ def _producer_slug(stage: PipelineStage, inp, ctx: _Context) -> str:
     if slug is None:
         raise ValueError(
             f"stage {stage.name} consumes {art!r} from stage {inp.from_stage!r}, which does "
-            f"not produce it; re-derive the record from the sealed workflow")
+            f"not produce it")
     return slug
 
 
@@ -655,20 +615,12 @@ def _stage_call(stage: PipelineStage, ctx: _Context) -> tuple[str, Optional[str]
 def _render_process(record: PipelineRecord, stage: PipelineStage, ctx: _Context) -> str:
     io = _stage_inputs(stage, ctx)
     n = len(record.stages)
-    steps = ", ".join(str(s) for s in stage.sealed_steps) if stage.sealed_steps else "none"
     cohort = stage.scope == "cohort"
-    head = [f"// stage {stage.index + 1} of {n} · {stage.tool} · image "
-            f"{stage.image_digest or stage.image} · derived from sealed step(s) [{steps}]"]
+    head = [f"// stage {stage.index + 1} of {n} · {stage.tool} · image {stage.image_digest or stage.image}"]
     if cohort:
         froms = sorted({i.from_stage for i in io["collects"] if i.from_stage})
         head.append("// A cohort stage: runs ONCE, over every row"
                     + (f", after {', '.join(froms)} has finished for every sample" if froms else "") + ".")
-    measured = _measured_comment(stage)
-    if measured:
-        head.append(f"// {measured}")
-    if stage.consumes_workdir:
-        head.append("// This stage names the output directory bare (`.` below): every artifact an "
-                    "earlier stage wrote is staged into its work dir, as the sealed run had them.")
 
     body: list[str] = []
     # Closures, not strings: a directive that names a task input must be evaluated
@@ -677,11 +629,11 @@ def _render_process(record: PipelineRecord, stage: PipelineStage, ctx: _Context)
         body.append("tag { meta.sample }")
     published = [o for o in stage.outputs if o.published]
     if published:
-        # One results directory per row, shared by every stage — the layout the sealed
-        # how-to ran in. What the how-to declares as its result is published; when the
-        # stage writes more, `saveAs` keeps to the output block's own names for it.
-        # Names are unique within a row by construction (the seal wrote them all into
-        # one working directory). `overwrite: true` because Nextflow's default is false
+        # One results directory per row, shared by every stage. What the description
+        # lists under `results` is published; when the stage writes more, `saveAs` keeps
+        # to the output block's own names for it. Names are unique within a row by
+        # construction (a description gives every output file its own name).
+        # `overwrite: true` because Nextflow's default is false
         # on -resume: a stage re-executed after a parameter change must replace its
         # stale published copy. A cohort stage publishes flat: it has no row.
         base = '{ "${params.outdir}" }' if cohort else '{ "${params.outdir}/${meta.sample}" }'
@@ -690,8 +642,6 @@ def _render_process(record: PipelineRecord, stage: PipelineStage, ctx: _Context)
             names = ", ".join(ctx.artifact_expr(stage, o.artifact) for o in published)
             line += f",\n{_INDENT * 2}saveAs: {{ f -> {_DECLARED_FN}(f, [{names}]) ? f : null }}"
         body.append(line)
-    if stage.stage_in_copy:
-        body.append("stageInMode 'copy'                       // this stage rewrites an artifact it consumed")
 
     # inputs. A consumed artifact is staged under its own name: a glob as a variable,
     # because a pattern input renames what it stages (`*_fastqc.html` -> `1_fastqc.html`).
@@ -699,15 +649,15 @@ def _render_process(record: PipelineRecord, stage: PipelineStage, ctx: _Context)
         art = i.artifact or i.name
         if not any(c in art for c in "*?"):
             return ctx.artifact_expr(stage, art)
-        return _slug(art) if _slug(art) not in _RESERVED else f"{_slug(art)}_files"
+        return _slug(art) if _slug(art) not in RESERVED_NAMES else f"{_slug(art)}_files"
     named = [staged(i) for i in io["artifacts"]] + [c.name for c in io["path_cols"]] \
         + [i.name.lower() for i in (*io["collects"], *io["sheets"])] \
         + [n for p in io["shared_paths"] for n in (p.name.lower(), *([f"{p.name.lower()}_index"] if p.index_files else []))] \
         + [f"{p.name.lower()}_files" for p in io["prefixes"]]
     clash = sorted({n for n in named if named.count(n) > 1})
     if clash:
-        raise ValueError(f"stage {stage.name}: two inputs would be staged as {clash}; rename the "
-                         f"placeholder in the how-to and re-seal")
+        raise ValueError(f"stage {stage.name}: two inputs would be staged as {clash}; rename one "
+                         f"of them in the description")
     ins: list[str] = []
     if cohort:
         for i in io["collects"]:
@@ -828,7 +778,7 @@ def _rows_named_lines(ctx: _Context) -> list[str]:
 _DECLARED_FN = "declared"
 _DECLARED_DEF = "\n".join([
     f"// {_DECLARED_FN}(name, results): whether a file a stage wrote is one of the results it publishes;",
-    "// `results` are the output block's own names, a glob where the sealed run named the file per row.",
+    "// `results` are the output block's own names, a pattern where the description gives one.",
     f"def {_DECLARED_FN}(String name, List results) {{",
     f"{_INDENT}results.any {{ r ->",
     f"{_INDENT * 2}if (r.toString() == name) return true",
@@ -846,9 +796,8 @@ def _render_main(record: PipelineRecord, ctx: _Context) -> str:
            f"{n_cohort} cohort stage(s) run once over every row")
     parts = [
         f"// {ctx.header}",
-        f"// {len(record.stages)} stage(s) over {sum(len(s.commands) for s in record.stages)} how-to "
-        f"command(s), {how}; every process runs its sealed "
-        f"command(s) with the placeholders bound.",
+        f"// {len(record.stages)} stage(s), {how}; every process runs its command as the "
+        f"description states it, with the placeholders bound.",
         "",
         "nextflow.enable.dsl = 2",
         "",
@@ -866,15 +815,14 @@ def _render_main(record: PipelineRecord, ctx: _Context) -> str:
 # ── nextflow.config ────────────────────────────────────────────────────────
 
 
-def _stage_blocks(record: PipelineRecord, lines_of, comment=None) -> list[str]:
+def _stage_blocks(record: PipelineRecord, lines_of) -> list[str]:
     """One `withName` block per stage that has lines in a profile's process scope."""
     out: list[str] = []
     for s in record.stages:
         lines = lines_of(s)
         if not lines:
             continue
-        note = comment(s) if comment else ""
-        out.append(f"{_INDENT * 3}withName: '{s.name}' {{" + (f"   // {note}" if note else ""))
+        out.append(f"{_INDENT * 3}withName: '{s.name}' {{")
         out += [f"{_INDENT * 4}{x}" for x in lines]
         out.append(f"{_INDENT * 3}}}")
     return out
@@ -916,8 +864,7 @@ def _sizing_lines(stage: PipelineStage) -> list[str]:
     if r.cpus is not None:
         line = f"cpus = {int(r.cpus)}"
         if r.threads_slot:
-            line += ("   // the thread count the command runs with, through task.cpus"
-                     + (f"; the sealed run used {int(r.cpus)}" if r.requested_by == "seal" else ""))
+            line += "   // the thread count the command runs with, through task.cpus"
         out.append(line)
     if r.mem is not None:
         out.append(f"memory = {_nf_memory(r.mem)}")
@@ -966,15 +913,15 @@ def _sif_lines(im: dict, ctx: _Context) -> list[str]:
         return [f"// the .sif built from image {digest}: the path stage_apptainer_image writes{where}.",
                 "// Not staged yet — run stage_apptainer_image before sbatch launcher.sh.",
                 f"container = {_nf_quote(im['sif_path'])}"]
-    return [f"// SET ME: the .sif built from image {digest}. Render with env= naming the cluster,",
+    return [f"// SET ME: the .sif built from image {digest}. Build with compute_env= naming the cluster,",
             "// or paste the path stage_apptainer_image reports.",
             "container = ''"]
 
 
 def _local_image(im: dict) -> str:
     """What the local profile hands docker: an immutable handle. A ref already pinned
-    by digest (`repo@sha256:…`) is used as it is; otherwise the image id the seal
-    recorded, which docker runs directly and which no later `docker tag`, rebuild or
+    by digest (`repo@sha256:…`) is used as it is; otherwise the image id the frozen
+    environment records, which docker runs directly and which no later `docker tag`, rebuild or
     cleanup of a `:latest` tag can move. The tag stays in the comment, for the reader."""
     return frozen_image_ref(im.get("ref") or "", im.get("digest") or "")
 
@@ -1022,8 +969,7 @@ def _render_config(record: PipelineRecord, ctx: _Context) -> str:
               f"{_INDENT * 3}cpus = {int(d['cpus'])}",
               f"{_INDENT * 3}memory = {_nf_memory(str(d['mem']))}",
               f"{_INDENT * 3}time = {_nf_time(str(d['time']))}"]
-    L += _stage_blocks(record, lambda s: _slurm_stage_lines(s, ctx),
-                       comment=lambda s: _measured_comment(s) if _sizing_lines(s) else "")
+    L += _stage_blocks(record, lambda s: _slurm_stage_lines(s, ctx))
     L += [f"{_INDENT * 2}}}", f"{_INDENT}}}", "}", ""]
 
     L += ["process {",
@@ -1068,9 +1014,9 @@ def params_yaml_line(key: str, value: str) -> str:
 
 
 def _render_params_yaml(record: PipelineRecord, ctx: _Context) -> str:
-    L = [f"# rendered from sealed workflow {record.sealed_workflow} (pipeline {record.name}) — "
+    L = [f"# pipeline {record.name}, generated from its description (.pipeline/pipeline.yaml) — "
          f"edit this file and samples.csv, not main.nf",
-         "# Every value is what the sealed run was validated with. WHERE the pipeline runs — which",
+         "# Every value is what the pipeline was proven with. WHERE the pipeline runs — which",
          "# image, on which machine — is nextflow.config's business, never this file's."]
     for p in record.params:
         if p.kind == "resolved":
@@ -1080,7 +1026,7 @@ def _render_params_yaml(record: PipelineRecord, ctx: _Context) -> str:
             continue
         if p.kind != "shared":
             continue                                  # a samplesheet column or a thread slot
-        L.append(f"# {_param_comment(record, p)}")
+        L.append(f"# {_param_comment(ctx, p)}")
         L.append(params_yaml_line(p.name.lower(), p.default or ""))
     cols = ", ".join(c.name for c in record.samplesheet.columns)
     L.append(f"# The samplesheet: one row per sample, columns {cols}.")
@@ -1111,7 +1057,7 @@ def _render_launcher(record: PipelineRecord, ctx: _Context) -> str:
         L += ["# The env declares no apptainer_module / nextflow_module: make apptainer and",
               "# nextflow available before `sbatch launcher.sh`."]
     else:
-        L += ["# Rendered without a compute env: make apptainer and nextflow available before",
+        L += ["# Built without a compute env: make apptainer and nextflow available before",
               "# `sbatch launcher.sh`."]
     L += ["",
           "# Nextflow keeps its own files under NXF_HOME, which defaults to $HOME; compute nodes",
@@ -1178,13 +1124,13 @@ def render_nextflow(record: PipelineRecord, *, env: Optional[dict] = None) -> di
         "launcher.sh": _render_launcher(record, ctx),
     }
     for sc in record.scripts:
-        files[f"{SCRIPT_DIR}/{sc.name}"] = sc.content       # verbatim: the seal anchored these bytes
+        files[f"{SCRIPT_DIR}/{sc.name}"] = sc.content
     return files
 
 
 def bound_commands(record: PipelineRecord, stage: PipelineStage) -> list[str]:
-    """The script lines main.nf runs for `stage`: the sealed commands through the
-    binding table. What the page's command column shows, so it can never paraphrase."""
+    """The script lines main.nf runs for `stage`: its commands through the binding
+    table. What the page's command column shows, so it can never paraphrase."""
     ctx = _Context(record, {})
     return [ctx.bind(stage, c) for c in stage.commands]
 
@@ -1198,7 +1144,8 @@ def run_lines(record: PipelineRecord, locus: str) -> list[str]:
     raise ValueError(f"locus must be 'local' or 'hpc', got {locus!r}")
 
 
-__all__ = ["render_nextflow", "bound_commands", "run_lines", "RUN_LOCAL", "RUN_HPC", "RUN_HPC_NEXTFLOW",
+__all__ = ["render_nextflow", "bound_commands", "run_lines", "RESERVED_NAMES", "ARTIFACT_RE", "SCRIPT_NAME_RE",
+           "RUN_LOCAL", "RUN_HPC", "RUN_HPC_NEXTFLOW",
            "RUN_STAMP_LINE", "MANAGER_LOG_LINES", "MANAGER_LOG_NAMES",
            "STRICT_MODE_LINE", "SAMPLESHEET_PARAM", "OUTDIR_PARAM", "RUN_RECORDS", "RUN_RECORD_FILES",
            "RUN_RECORD_CONFIG", "RUN_RECORD_BLOCK"]

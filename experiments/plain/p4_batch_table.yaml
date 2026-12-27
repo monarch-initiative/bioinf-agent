@@ -1,0 +1,21 @@
+# P4 — a step no published tool does: per-sample read statistics from one tool, then one
+# table for the batch made by a script the agent has to write, in a second environment.
+# Three samples. Judged by the `pipeline` rule, with a stage that runs once over the
+# collected samples.
+name: p4_batch_table
+tier: C3
+success: pipeline
+expect:
+  cohort_stage: true
+prompt: |
+  For each of my FASTQ files I want a table of basic read statistics from seqkit (seqkit
+  stats with all columns). Then I want one combined table for the whole batch, one row per
+  sample, with an extra column giving each sample's share of the batch's total bases. I
+  don't know of a tool for that last step, so write a short Python script for it. Try it
+  on three of the single-end airway samples that ship with the test data here, and leave
+  me a pipeline I can re-run on other batches, on my laptop or on our SLURM cluster. Tell
+  me where it is.
+models: [sonnet]
+cleanup: []
+budget_usd: 25
+timeout_s: 3600

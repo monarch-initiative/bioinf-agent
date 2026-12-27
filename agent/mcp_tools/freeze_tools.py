@@ -811,8 +811,8 @@ def freeze(
                         "record will say so).")
         # A real locus now — the evidence genuinely ran somewhere. `validation_locus:
         # "adopted"` was the honest name for "we validated nowhere"; with evidence it
-        # would be a lie by omission (native vs emulated decides whether I7 timings are
-        # authoritative), so it takes the same value the build path records.
+        # would be a lie by omission (native vs emulated decides whether timings mean
+        # anything), so it takes the same value the build path records.
         record["validation_locus"] = _ms._locus.detect_locus(_adopt_platform)["locus"]
 
     # IDENTITY DISCLOSURE: what each requested tool says it IS, read from the

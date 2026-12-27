@@ -121,13 +121,10 @@ REGISTRY: dict[str, ToolPosition] = {t.tool: t for t in [
     _t(tool="freeze_from_image", position=PRIMITIVE),
     _t(tool="build_env_from_authors_recipe", position=PRIMITIVE),
     _t(tool="inspect_image", position=PRIMITIVE),
-    _t(tool="seal_workflow", position=PRIMITIVE),
+    _t(tool="run_command", position=PRIMITIVE),
+    _t(tool="build_pipeline", position=PRIMITIVE),
     _t(tool="download_reference_database", position=PRIMITIVE),
-    _t(tool="run_pipeline_step", position=PRIMITIVE),
-    _t(tool="run_step_in_container", position=PRIMITIVE),
-    _t(tool="stage_authored_artifact", position=PRIMITIVE),
     _t(tool="start_service", position=PRIMITIVE),
-    _t(tool="verify_service_dependency", position=PRIMITIVE),
     _t(tool="stop_service", position=PRIMITIVE),
     _t(tool="phenopacket_to_vcf", position=PRIMITIVE),
     _t(tool="snapshot_project", position=PRIMITIVE),
@@ -139,8 +136,6 @@ REGISTRY: dict[str, ToolPosition] = {t.tool: t for t in [
     _t(tool="cluster_job_status", position=PRIMITIVE),
     _t(tool="stage_apptainer_image", position=PRIMITIVE),
     _t(tool="run_production_pipeline", position=PRIMITIVE),
-    _t(tool="run_step_on_cluster", position=PRIMITIVE),
-    _t(tool="render_pipeline", position=PRIMITIVE),
 
     # ---- PRIMITIVE rather than guard-railed ----------------------------------------
     # Each is either query-only (so it cannot bypass a gate — pure navigation, and
@@ -153,11 +148,6 @@ REGISTRY: dict[str, ToolPosition] = {t.tool: t for t in [
             "most needs."),
     _t(tool="interpret_request", position=PRIMITIVE,
        note="query-only. The typed front door: RequestIntent -> completeness gate -> rail."),
-    _t(tool="plan_request", position=PRIMITIVE,
-       note="query-only. ExecutionPlan -> I8 lifted to authoring time -> topo order."),
-    _t(tool="describe_sealed_step", position=PRIMITIVE,
-       note="query-only typed read of a sealed WorkflowSpec. Re-running one recorded step "
-            "of a sealed pipeline has no other entry point."),
     _t(tool="synth_fetch", position=PRIMITIVE,
        note="network-only fetch into a temp dir; writes no draft record. Paired with "
             "synth_build as the reconstruct-from-the-authors'-repo path."),
@@ -171,9 +161,8 @@ REGISTRY: dict[str, ToolPosition] = {t.tool: t for t in [
             "Naming it nowhere made that claim uncheckable in practice."),
     _t(tool="show_pipeline_draft", position=PRIMITIVE,
        note="query-only; its own docstring says 'Does not modify or finalize anything'. "
-            "The draft is what seal_workflow will judge, so being able to LOOK at it "
-            "before sealing is not a debugging convenience — it is how an agent finds a "
-            "missing usage block before a refusal does."),
+            "The install draft is what freeze replays, so being able to LOOK at it before "
+            "freezing is how an agent finds a failed install step before a refusal does."),
     _t(tool="list_available_resources", position=PRIMITIVE,
        note="query-only. The data-side sibling of list_installed_pipelines: what test data "
             "and genomes are already on disk. Asking BEFORE downloading is the same "
@@ -189,18 +178,15 @@ REGISTRY: dict[str, ToolPosition] = {t.tool: t for t in [
             "nothing is supplied by hand. Feeds phenopacket_to_vcf, which is already in "
             "the table — the producer was missing while its consumer was listed."),
     _t(tool="acquire_reference_via_recipe", position=PRIMITIVE,
-       note="runs the tool's OWN gather script on a compute node, sha256-sidecars every "
-            "produced file and patches reference_databases with a cluster-locus entry — "
-            "the use-the-authors'-own-machinery path for reference data."),
+       note="runs the tool's OWN gather script on a compute node and sha256-sidecars every "
+            "produced file — the use-the-authors'-own-machinery path for reference data."),
 
     # ---- PROTOCOL — named in the operator instructions where it is used --------------
-    _t(tool="start_pipeline", position=PROTOCOL, note="protocol step 1."),
-    _t(tool="select_test_data", position=PROTOCOL, note="protocol step 3; the only "
-       "producer of test_data.content_anchors, which I8 re-verifies at seal."),
-    _t(tool="patch_pipeline", position=PROTOCOL, note="protocol step 5; its allowed-key "
-       "list is spelled out in CLAUDE.md and enforced in code."),
-    _t(tool="mark_step_validated", position=PROTOCOL, note="the narrow agent-asserted "
-       "override described in the I3 row."),
+    _t(tool="start_pipeline", position=PROTOCOL, note="opens the install draft a "
+       "non-conda install records its steps in."),
+    _t(tool="patch_pipeline", position=PROTOCOL, note="licence and accelerator claims "
+       "before the freeze; its allowed-key list is spelled out in CLAUDE.md and enforced "
+       "in code."),
     _t(tool="run_in_background", position=PROTOCOL, note="the async pattern section."),
     _t(tool="check_job", position=PROTOCOL, note="the async pattern section; carries a "
        "backgrounded tool's real return value inline under `result`."),
@@ -208,14 +194,12 @@ REGISTRY: dict[str, ToolPosition] = {t.tool: t for t in [
        "did I background', which is what a RESUMED session needs and check_job cannot give "
        "it — check_job needs a job_id you have to already hold."),
     _t(tool="install_pipeline_brief", position=PROTOCOL,
-       note="POSITIONED, NOT SETTLED. This is one of the 'three front doors' the project "
-            "intends to collapse to one, alongside interpret_request/plan_request and the "
-            "bare protocol — which is a DESIGN decision scheduled for the front-door pass, "
+       note="POSITIONED, NOT SETTLED. This is one of the front doors the project "
+            "intends to collapse to one, alongside interpret_request and the bare "
+            "protocol — which is a DESIGN decision scheduled for the front-door pass, "
             "not something to settle as a side effect of drawing the menu. Positioned "
             "PROTOCOL so the lint has an answer and the tool is not invisible; expect this "
-            "entry to change when the front door is decided. Its Layer-2 invariant roster "
-            "is already derived from agent/skills/invariants.py rather than hand-listed, "
-            "so it cannot go stale in the meantime."),
+            "entry to change when the front door is decided."),
 
     # ---- LOW_LEVEL — below the table, guardrail composed onto the description -------
     _t(tool="run_install_command", position=LOW_LEVEL,
@@ -236,18 +220,11 @@ REGISTRY: dict[str, ToolPosition] = {t.tool: t for t in [
 
     _t(tool="run_in_env", position=LOW_LEVEL,
        mutates="runs arbitrary shell inside a conda env",
-       prefer=("run_pipeline_step", "run_step_in_container"),
-       records_more="a `pipeline_step` carrying detected outputs, per-file validation and "
-                    "resource_usage — the evidence I3 and I7 read at seal. A command run "
-                    "here produced nothing, as far as the sealed record is concerned",
-       direct_use="you want an exploratory command whose output is not a workflow "
-                  "artifact"),
-
-    _t(tool="validate_output", position=LOW_LEVEL,
-       prefer=("run_pipeline_step", "run_step_in_container"),
-       records_more="the same type-aware validation, run automatically over every detected "
-                    "output and ATTACHED to the step — which is what makes it count for I3",
-       direct_use="checking a file that was produced outside the step surface"),
+       prefer=("run_command",),
+       records_more="the same command INSIDE the frozen image, which is where a pipeline's "
+                    "stages run. A command that works in the host env says nothing about "
+                    "the image that ships",
+       direct_use="the env is not frozen yet and you are still working out the install"),
 
     _t(tool="verify_installation", position=LOW_LEVEL,
        mutates="runs the verify command inside the env",
@@ -292,12 +269,9 @@ REGISTRY: dict[str, ToolPosition] = {t.tool: t for t in [
 
     _t(tool="check_service_health", position=LOW_LEVEL,
        mutates="runs the health command inside the conda env",
-       prefer=("verify_service_dependency", "start_service"),
-       records_more="a probe appended to the dependency's `health_check_log` — the "
-                    "evidence I10 reads at seal. This tool records nothing, so a service "
-                    "checked only here is an undeclared runtime prerequisite",
-       direct_use="you want an ad-hoc liveness check on a service you are not going "
-                  "to declare"),
+       caveat="a built pipeline starts no service: a stage that needs one starts it in "
+              "its own command, and a probe made here is not part of any record",
+       direct_use="an ad-hoc liveness check on a service you started with start_service"),
 
     _t(tool="check_gpu", position=LOW_LEVEL,
        caveat="it probes the HOST, not the shipped image, and returns none of the keys I12 "
@@ -311,8 +285,8 @@ REGISTRY: dict[str, ToolPosition] = {t.tool: t for t in [
        mutates="SIGTERM then SIGKILL to the job's whole process group, then rewrites its "
                "status file to `cancelled`",
        caveat="cancelling a backgrounded PRIMITIVE kills the child before it merges its "
-              "install_step or pipeline_step, so whatever it already wrote to the conda "
-              "prefix or the image layers survives on disk with NO draft record",
+              "install_step, so whatever it already wrote to the conda prefix or the image "
+              "layers survives on disk with NO draft record",
        direct_use="a backgrounded job is genuinely stuck and you accept that what it "
                   "half-wrote is unrecorded"),
 
@@ -320,9 +294,8 @@ REGISTRY: dict[str, ToolPosition] = {t.tool: t for t in [
        mutates="unlinks the draft yaml and its lock sentinel, irreversibly",
        prefer=("start_pipeline",),
        records_more="nothing — but a FRESH `pipeline_name` gets you a clean draft without "
-                    "destroying anything, and this deletes every pipeline_step, "
-                    "install_step, verification and test_data content anchor accumulated "
-                    "so far",
+                    "destroying anything, and this deletes every install_step and "
+                    "verification accumulated so far",
        direct_use="you deliberately want the SAME pipeline_name with no resume semantics"),
 ]}
 

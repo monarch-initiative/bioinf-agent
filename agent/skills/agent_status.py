@@ -1,9 +1,9 @@
 """
-agent_status — the "where am I in this workflow?" snapshot.
+agent_status — the "where am I?" snapshot.
 
 A pure-read survey of every subsystem the agent maintains state in. No
 mutation, no LLM-tier work, no subprocess except the optional git probe.
-Stitches together pipeline drafts, frozen envs, sealed workflows, test
+Stitches together install drafts, frozen envs, built pipelines, test
 data, the compute-env bridge, background jobs, and the repo state into
 ONE digestible record.
 
@@ -37,9 +37,9 @@ from agent.skills import workspace
 # ---------------------------------------------------------------------------
 
 def _drafts_summary(pipeline_state, env_cache) -> list[dict]:
-    """In-progress pipeline drafts the agent has been building. Every entry is a draft
-    that hasn't been discarded yet (a sealed draft persists — seal doesn't pop it — so
-    `state` may read 'sealed').
+    """Install drafts the agent has open. Every entry is a draft that hasn't been
+    discarded yet (a draft persists after its env is frozen, so `state` may read
+    'env_frozen').
 
     Goes through `all_drafts()`, which re-reads from disk — never the in-memory
     `_drafts` map, which holds only what the server saw at STARTUP: a background
@@ -48,8 +48,7 @@ def _drafts_summary(pipeline_state, env_cache) -> list[dict]:
     from agent.skills.pipeline_state import current_state, state_checks
     try:
         out: list[dict] = []
-        # ONE lifecycle answer per draft, re-earned from the artifacts — replaces
-        # the dead env_status/pipeline_status nominal stamps.
+        # ONE lifecycle answer per draft, re-earned from the artifacts.
         checks = state_checks(env_cache)
         drafts = pipeline_state.all_drafts() or {}
         drafts_dir = getattr(pipeline_state, "drafts_dir", None)
@@ -60,7 +59,6 @@ def _drafts_summary(pipeline_state, env_cache) -> list[dict]:
                 "state":           current_state(draft, **checks),
                 "conda_env":       draft.get("conda_env"),
                 "install_steps":   len(draft.get("install_steps") or []),
-                "pipeline_steps":  len(draft.get("pipeline_steps") or []),
                 "packages":        len(draft.get("packages") or []),
                 "verifications":   len(draft.get("verifications") or {}),
             }
@@ -112,34 +110,14 @@ def _frozen_envs_summary(env_cache) -> list[dict]:
         return [{"error": f"frozen envs query failed: {e}"}]
 
 
-def _sealed_workflows_summary() -> list[dict]:
-    """Sealed Layer-2 workflow specs on disk. One row per
-    environments/<env>/<name>.workflow.yaml — these are the user-facing
-    deliverables from seal_workflow."""
+def _pipelines_summary() -> list[dict]:
+    """The pipelines built here, one row per directory in the pipelines zone — the
+    same rows `list_installed_pipelines` gives."""
+    from agent.skills.resources import built_pipelines
     try:
-        out: list[dict] = []
-        for spec_path in workspace.sealed_workflow_paths():
-            try:
-                spec = yaml.safe_load(spec_path.read_text()) or {}
-            except Exception:
-                spec = {}
-            name = spec.get("workflow_name") or spec_path.stem.replace(".workflow", "")
-            run_report = spec_path.parent / f"{name}.RUN.html"
-            # Envs the spec pins (multi-env workflows record several).
-            env_blocks = spec.get("envs") or []
-            env_digests = [b.get("image_digest") for b in env_blocks if b.get("image_digest")]
-            out.append({
-                "name":          name,
-                "spec":          str(spec_path),
-                "run_report":    str(run_report) if run_report.exists() else None,
-                "description":   (spec.get("description") or "")[:120],
-                "validated_in_shipped_image": spec.get("validated_in_shipped_image"),
-                "pinned_env_digests": env_digests,
-                "pipeline_steps": len(spec.get("pipeline_steps") or []),
-            })
-        return out
+        return built_pipelines()
     except Exception as e:
-        return [{"error": f"sealed workflows query failed: {e}"}]
+        return [{"error": f"pipelines query failed: {e}"}]
 
 
 def _core_test_data_summary(data_dir: Path) -> dict:
@@ -338,7 +316,7 @@ def agent_status(
       include_repo:    If True, runs cheap git probes for branch/ahead/behind.
 
     Returns a dict with keys:
-      drafts, envs_on_disk, frozen_envs, sealed_workflows,
+      drafts, envs_on_disk, frozen_envs, pipelines,
       core_test_data, compute_env_bridge, background_jobs, repo (optional)
     """
     data_dir = workspace.resources_root()
@@ -355,7 +333,7 @@ def agent_status(
         "drafts":            _drafts_summary(pipeline_state, env_cache),
         "envs_on_disk":      _envs_on_disk_summary(envs_root),
         "frozen_envs":       _frozen_envs_summary(env_cache),
-        "sealed_workflows":  _sealed_workflows_summary(),
+        "pipelines":         _pipelines_summary(),
         "core_test_data":    _core_test_data_summary(data_dir),
         "compute_env_bridge": _compute_env_bridge_summary(access_path),
         "background_jobs":   _background_jobs_summary(job_manager),
