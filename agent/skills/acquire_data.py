@@ -495,7 +495,7 @@ def acquire_to_cluster(*, name: str, url: str, compute_env: str,
         "host":          env.get("host"),
         "follow_up": {
             "poll":  f"cluster_job_status(project, {compute_env!r}, job_id={job_id!r})",
-            "then":  "once COMPLETED, seal_workflow verifies the DB over ssh (I5)",
+            "then":  "once COMPLETED, the data is at db_path on the cluster",
         },
     }
     manifest_path = submit_workflow._write_submission_manifest(

@@ -212,9 +212,14 @@ def run_command(env: str,
         if not d.is_dir() or not (p.exists() or glob.glob(v + "*")):
             absent.append(f"{name}={v}")
             continue
-        d = d.resolve()
-        if not any(d == Path(h) or Path(h) in d.parents for h, _ in mounts):
-            mounts.append((str(d), str(d)))
+        # The image sees the directory under the path the command names, wherever a
+        # symlink on the way really leads; a file that is itself a link also needs the
+        # directory its target is in.
+        if not any(d == Path(c) or Path(c) in d.parents for _, c in mounts):
+            mounts.append((str(d.resolve()), str(d)))
+        target = p.resolve().parent
+        if p.is_file() and target != d.resolve() and not any(str(target) == c for _, c in mounts):
+            mounts.append((str(target), str(target)))
     if absent:
         return refused("command.path_missing", success=False,
                        error=f"value(s) name a path that is not on this machine: {absent}",

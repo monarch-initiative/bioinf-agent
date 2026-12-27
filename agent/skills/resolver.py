@@ -1905,7 +1905,7 @@ def _install_call(tier: str, tool: str, version: str, detail: dict, github_repo:
                 f'synth_build(env, "{url}", "{tool}", commit, commands=[...], evidence="...")')
     if tier == "source":
         return f'install_git_repo(env, "https://github.com/{github_repo}", "{tool}", ref="<tag/commit>")'
-    return "# no automatable tier — author a manual path (and stage_authored_artifact for any scripts)"
+    return "# no automatable tier — author a manual path"
 
 
 def pullable_image(availability: dict[str, dict], tool: str,
@@ -3070,9 +3070,8 @@ def resolve(
                   + (f", which this pipeline pins at '{_needs}'" if _needs else "")
                   + ". Note what that does NOT buy you: the engine runs each step in its OWN "
                     "environment, none of which this system freezes, pins or validates, so "
-                    "freezing the engine and sealing the run would mark the launcher "
-                    "validated-in-shipped-image while every tool that did the work ran "
-                    "somewhere we never looked.",
+                    "a frozen engine would be a record of the launcher while every tool "
+                    "that did the work ran somewhere we never looked.",
                   "no install_call is emitted for a pipeline — the engine is the tool")
 
     # A BROKEN RELIABILITY GATE MUST REACH THE CALLER, not sit in `probed`.

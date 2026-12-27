@@ -909,7 +909,7 @@ class EnvManager:
         when the host can't compile the target (e.g. x86 SIMD intrinsics under
         Apple Silicon clang). Use this when the host arch ≠ the freeze
         platform. The shipped image is the only place this tool will run; pair
-        with `run_step_in_container` once frozen.
+        with `run_command` once frozen.
 
         Returns: {success, tool_name, clone_path, commit_sha, repo_url, ref,
                   verify_command, verify_output, host_build, log}.
