@@ -83,7 +83,8 @@ def backgroundable(*name_from: str,
 
     `name_from` names the parameters tried, in order, to build a human-readable
     job_id (`freeze.talos.a1b2c3d4`) — the first one holding a non-empty string
-    wins. They are checked against the real signature AT IMPORT, so a typo is a
+    wins. A dotted name reads a key of a dict parameter (`description.name`).
+    They are checked against the real signature AT IMPORT, so a typo is a
     startup error rather than a silently ugly job_id at 3 a.m.
 
     `preflight` is a zero-arg callable run BEFORE the spawn (background path
@@ -106,7 +107,7 @@ def backgroundable(*name_from: str,
                     f"{fn.__name__} takes {p.kind.description}; @backgroundable "
                     "needs an explicit keyword signature to cross the subprocess")
         for want in name_from:
-            if want not in sig.parameters:
+            if want.split(".")[0] not in sig.parameters:
                 raise TypeError(
                     f"@backgroundable({want!r}) on {fn.__name__}: no such parameter. "
                     f"Choose from {sorted(sig.parameters)}")
@@ -225,7 +226,9 @@ def _job_id(tool: str, kwargs: dict, name_from: tuple[str, ...]) -> str:
     background runs of the same tool on the same target."""
     slug = ""
     for p in name_from:
-        v = kwargs.get(p)
+        v: Any = kwargs
+        for part in p.split("."):
+            v = v.get(part) if isinstance(v, dict) else None
         if isinstance(v, str) and v.strip():
             slug = v.strip()
             break

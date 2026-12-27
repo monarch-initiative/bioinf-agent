@@ -1,6 +1,6 @@
 """The detachment contract — `@backgroundable` + `job_runner` + `check_job`.
 
-Six primitives can legitimately run past the agent's ~600 s stream-watchdog. Each
+Some primitives can legitimately run past the agent's ~600 s stream-watchdog. Each
 carries a `background: bool = False` flag from ONE decorator rather than a
 hand-copied branch, because the protocol has six moving parts that must agree:
 
@@ -8,7 +8,7 @@ hand-copied branch, because the protocol has six moving parts that must agree:
     guard · the result file · the read-back
 
 Hand-copying that per tool is how four of them drift while the suite stays green.
-These tests hold every decorated tool to the same contract, so adding a seventh
+These tests hold every decorated tool to the same contract, so adding another
 tool is one line plus one row in `MINIMAL_ARGS` — and forgetting the row is a
 FAILURE, not a silent coverage hole.
 
@@ -51,16 +51,16 @@ MINIMAL_ARGS: dict[str, dict] = {
     "install_release_binary": {
         "env_name": "detach_bin", "tool_name": "dorado",
         "url": "https://example.invalid/dorado.tar.gz"},
-    "run_step_in_container": {
-        "freeze_request_key": "rk-detach", "command": "samtools --version",
-        "pipeline_id": "pid-detach", "tool": "samtools"},
-    "seal_workflow": {
-        "pipeline_id": "pid-detach", "freeze_request_key": "rk-detach",
-        "workflow_name": "detach_wf"},
-    # The render ends with a proof run over every sealed sample: a multi-sample proof
-    # outlasts the stream watchdog.
-    "render_pipeline": {
-        "sealed_workflow": "detach_wf", "name": "detach_pipe"},
+    # One command line in a frozen image: an index build outlasts the stream watchdog.
+    "run_command": {
+        "env": "samtools", "command": "samtools --version"},
+    # The build ends with a proof run over every row of the description: a multi-sample
+    # proof outlasts the stream watchdog.
+    "build_pipeline": {
+        "description": {"name": "detach_pipe", "samples": {"columns": {}, "rows": [{"sample": "s1"}]},
+                        "stages": {"v": {"env": "samtools", "run": "samtools --version > v.txt",
+                                         "out": {"v": "v.txt"}}},
+                        "results": ["v.v"]}},
     # A directory pulled over Globus outlasts the ~9-minute sync wait: a results tree
     # of tens of thousands of files does, at the rate measured against the cluster.
     "upload": {
@@ -78,9 +78,8 @@ EXPECTED_SLUG = {
     "build_env_from_authors_recipe": "detach_recipe",
     "install_conda_packages": "detach_conda",
     "install_release_binary": "dorado",        # tool_name before env_name
-    "run_step_in_container": "samtools",         # `tool` before pipeline_id
-    "seal_workflow": "detach_wf",                # workflow_name before pipeline_id
-    "render_pipeline": "detach_pipe",            # name before sealed_workflow
+    "run_command": "samtools",                   # the environment's name
+    "build_pipeline": "detach_pipe",             # the description's name
     "upload": "detach_proj",
     "download": "detach_proj",
 }
@@ -144,9 +143,13 @@ def test_every_decorated_tool_is_importable_from_mcp_server(name):
 
 @pytest.fixture
 def spawned(monkeypatch, tmp_path):
-    """Capture the spawn instead of forking. Yields the recorded command."""
+    """Capture the spawn instead of forking. Yields the recorded command. The in-call
+    preflight (docker, disk) passes here; the tests below that pin its refusals stand
+    in their own failing check."""
     import agent.mcp_server as ms
     rec: dict = {}
+    monkeypatch.setattr(ms, "_check_docker_available", lambda: None)
+    monkeypatch.setattr(ms, "_check_disk_failsafe", lambda: None)
 
     def _stub_start(command, *, env_name="", job_id="", working_dir="", tool=""):
         rec["command"], rec["job_id"] = command, job_id
@@ -435,12 +438,13 @@ def test_decorator_registers_and_appends_the_contract():
 # --------------------------------------------------------------------------
 
 @pytest.mark.parametrize("name", ["freeze", "freeze_from_image",
-                                  "build_env_from_authors_recipe"])
+                                  "build_env_from_authors_recipe",
+                                  "run_command", "build_pipeline"])
 def test_a_dead_daemon_refuses_in_call_instead_of_spawning(name, spawned, monkeypatch):
-    """Every image-producing tool checks docker in its body. Detaching would turn
-    that instant, correctly-named refusal into a job that dies minutes later
-    inside a log the agent has to go find — so the check is hoisted ahead of the
-    spawn as well."""
+    """Every tool that builds or runs an image checks docker in its body. Detaching
+    would turn that instant, correctly-named refusal into a job that dies minutes
+    later inside a log the agent has to go find — so the check is hoisted ahead of
+    the spawn as well."""
     import agent.mcp_server as ms
     monkeypatch.setattr(ms, "_check_docker_available",
                         lambda: {"success": False, "code": "freeze.docker_unavailable"})

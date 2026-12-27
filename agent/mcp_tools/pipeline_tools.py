@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import glob
 import json
-import re
+import os
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -46,10 +46,37 @@ COMMAND_LOG = ".run_command.jsonl"
 #: variable — the way Nextflow runs a stage's script (`bash -ue`), so a line that works
 #: here works as a stage. A failure inside a pipe stops neither.
 STRICT_SHELL = "set -eu"
-#: `{name}` or `{stage.output}`: a placeholder as a description's `run:` line spells it.
-_PLACEHOLDER_RE = re.compile(r"\{([a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)?)\}")
 #: How many written files a `run_command` answer lists.
 _FILES_LISTED = 200
+#: How many links of a chain are followed when a path is made visible in an image: the
+#: kernel's own limit.
+_LINK_HOPS = 40
+
+
+def _docker_preflight() -> Optional[dict]:
+    """The machine-level check both tools make in their body, hoisted so it also runs
+    BEFORE a detached spawn: a dead daemon is refused at once, not minutes later inside
+    a job's log."""
+    return _ms._check_docker_available()
+
+
+def _see_in_image(path: Path, mounts: list[tuple[str, str]]) -> None:
+    """Add to `mounts` (host directory, path in the image) what `path` needs to be read
+    inside an image at the path the command names. A directory is mounted under the path
+    as written, wherever a symlink on the way really leads. A file that is itself a link
+    is followed inside the image by the link's own text, so the directory that text names
+    is mounted too, at that path, for every link of a chain."""
+    for _ in range(_LINK_HOPS):
+        d = path if path.is_dir() else path.parent
+        if not d.is_dir():
+            return
+        real = d.resolve()
+        if not any((d == Path(c) or Path(c) in d.parents) and Path(h) / d.relative_to(c) == real
+                   for h, c in mounts):
+            mounts.append((str(real), str(d)))
+        if path.is_dir() or not path.is_symlink():
+            return
+        path = Path(os.path.normpath(path.parent / os.readlink(path)))
 
 
 def _local_runtime() -> Optional[dict]:
@@ -70,8 +97,9 @@ def _frozen_env(env: str) -> tuple[Optional[dict], Optional[dict]]:
     hits = _ms._env_cache.named(str(env or ""))
     if not hits:
         frozen = sorted({str(r.get("name") or k) for k, r in _ms._env_cache.all().items()})
+        where = f"frozen environments: {frozen}" if frozen else "nothing is frozen yet"
         return None, refused("pipeline.env_not_frozen", success=False,
-                             error=f"no frozen environment is named {env!r}", frozen_envs=frozen,
+                             error=f"no frozen environment is named {env!r}; {where}", frozen_envs=frozen,
                              remedy="freeze the environment first, or name one of frozen_envs")
     if len(hits) > 1:
         return None, refused("pipeline.env_ambiguous", success=False,
@@ -133,7 +161,7 @@ def _image_ready(rec: dict, code: str) -> tuple[str, Optional[dict]]:
 
 
 @mcp.tool()
-@backgroundable("env")
+@backgroundable("env", preflight=_docker_preflight)
 def run_command(env: str,
                 command: str,
                 values: Optional[dict[str, Any]] = None,
@@ -163,8 +191,13 @@ def run_command(env: str,
     both with ``returncode``, the output's tails, ``out_dir``, the ``files`` written there
     (name and size), the literal ``command`` that ran and the ``image``. Each run appends
     one line to ``.run_command.jsonl`` in ``out_dir``: what built the files beside it.
-    Refuses (``command.unbound``, ``command.path_missing``, ``command.out_dir_read_only``,
-    ``pipeline.env_not_frozen``) before anything runs. Records nothing else: a pipeline is
+    Refuses before anything runs: ``command.not_one_line``, ``command.unbound`` (a
+    placeholder with no value, or one not in lower case), ``command.path_missing``,
+    ``command.out_dir_relative``, ``command.out_dir_read_only``, and an environment that
+    cannot be used (``pipeline.env_not_frozen``, which lists the frozen ones ·
+    ``pipeline.env_ambiguous`` · ``pipeline.env_contract_violated`` ·
+    ``pipeline.env_without_image``). ``command.image_missing`` is a frozen image that is
+    neither in the local daemon nor in a registry. Records nothing else: a pipeline is
     proven by ``build_pipeline``.
     """
     rec, stop = _frozen_env(env)
@@ -176,16 +209,16 @@ def run_command(env: str,
                        error="command must be ONE non-empty line",
                        remedy="join commands with `&&` or a pipe; longer logic belongs in a script the command calls")
     given = {str(k): v for k, v in (values or {}).items()}
-    wanted = list(dict.fromkeys(_PLACEHOLDER_RE.findall(line)))
+    wanted = list(dict.fromkeys(m.group(0)[1:-1] for m in _desc.REF_RE.finditer(line)))
     missing = [n for n in wanted if n not in given]
-    odd = [m for m in re.findall(r"\{[A-Za-z_][A-Za-z0-9_.]*\}", line) if not _PLACEHOLDER_RE.fullmatch(m)]
+    odd = [m.group(0) for m in _desc.BRACED_RE.finditer(line) if not _desc.REF_RE.fullmatch(m.group(0))]
     if missing or odd:
         return refused("command.unbound", success=False,
                        error="; ".join(([f"no value for {['{' + n + '}' for n in missing]}"] if missing else [])
                                        + ([f"{odd} are not placeholders (write `{{name}}` in lower case)"] if odd else [])),
                        placeholders=wanted, values_given=sorted(given),
                        remedy="pass values={name: value} for every placeholder in the command")
-    literal = _PLACEHOLDER_RE.sub(lambda m: str(given[m.group(1)]), line)
+    literal = _desc.REF_RE.sub(lambda m: str(given[m.group(0)[1:-1]]), line)
 
     resources = _workspace.resources_root().resolve()
     if out_dir:
@@ -212,14 +245,8 @@ def run_command(env: str,
         if not d.is_dir() or not (p.exists() or glob.glob(v + "*")):
             absent.append(f"{name}={v}")
             continue
-        # The image sees the directory under the path the command names, wherever a
-        # symlink on the way really leads; a file that is itself a link also needs the
-        # directory its target is in.
-        if not any(d == Path(c) or Path(c) in d.parents for _, c in mounts):
-            mounts.append((str(d.resolve()), str(d)))
-        target = p.resolve().parent
-        if p.is_file() and target != d.resolve() and not any(str(target) == c for _, c in mounts):
-            mounts.append((str(target), str(target)))
+        for seen in ([p] if p.exists() else [Path(f) for f in sorted(glob.glob(v + "*"))]):
+            _see_in_image(seen, mounts)
     if absent:
         return refused("command.path_missing", success=False,
                        error=f"value(s) name a path that is not on this machine: {absent}",
@@ -305,7 +332,7 @@ def _read_inputs(desc: "_desc.PipelineDescription") -> tuple[dict[str, str], lis
 
 
 @mcp.tool()
-@backgroundable()
+@backgroundable("description.name", preflight=_docker_preflight)
 def build_pipeline(description: dict[str, Any],
                    compute_env: Optional[str] = None,
                    overwrite: bool = False,
@@ -331,7 +358,7 @@ def build_pipeline(description: dict[str, Any],
         stages:                                         # in order
           align:
             env: bwa                                    # a frozen environment's name
-            cpus: 4                                     # optional sizing: cpus, mem (8G), time (HH:MM:SS), gpus
+            cpus: 2                                     # optional sizing: cpus, mem (8G), time (HH:MM:SS), gpus
             run: bwa mem -t {cpus} {index} {r1} {r2} > {sample}.sam
             out: {sam: "{sample}.sam"}
           sort:
@@ -382,10 +409,17 @@ def build_pipeline(description: dict[str, Any],
     **Refuses** before a file is written, in ONE answer listing every problem
     (``pipeline.description_invalid``): an unknown key, a placeholder nothing declares, a
     stage reading a later stage, an output two stages write, a column or param nothing
-    uses, a path that is not there. Also ``pipeline.env_not_frozen``,
-    ``pipeline.dir_edited`` (the directory holds hand edits; ``overwrite=True`` replaces
-    them) and ``pipeline.proof_no_runtime`` · ``pipeline.proof_image_missing`` ·
-    ``pipeline.proof_inputs_missing``.
+    uses, a path that is not there. Also an environment that cannot be used
+    (``pipeline.env_not_frozen``, which lists the frozen ones · ``pipeline.env_ambiguous`` ·
+    ``pipeline.env_contract_violated`` · ``pipeline.env_without_image``),
+    ``pipeline.env_unknown`` (``compute_env`` names no compute env), a script that cannot
+    be carried (``pipeline.script_unread`` · ``pipeline.script_too_large``), a directory
+    that is not this tool's to replace (``pipeline.dir_edited``: it holds hand edits;
+    ``pipeline.dir_not_a_render``: something else wrote it; ``overwrite=True`` replaces
+    either), ``pipeline.form_refused`` (the description cannot be written as Nextflow; the
+    message says what to change), ``pipeline.render_drift`` (a generator defect to report)
+    and what the proof needs: ``pipeline.proof_no_runtime`` ·
+    ``pipeline.proof_image_missing`` · ``pipeline.proof_inputs_missing``.
 
     Returns ``proven("pipeline.built")`` with ``dir``, ``page``, ``files``, how to ``run``
     it, the ``proof`` (verdict, tasks, every result with its size and sha256), the

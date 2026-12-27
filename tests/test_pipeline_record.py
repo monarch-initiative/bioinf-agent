@@ -306,6 +306,47 @@ class TestCommands:
             assert (f"stage samtools: {problem}, which Nextflow rewrites before the command runs; move that logic "
                     f"into a script and call it ({{script: …}} under params)") in problems
 
+    def test_a_path_on_this_machine_written_into_a_command_is_refused_naming_it(self, tmp_path, monkeypatch):
+        """A file the pipeline reads is declared and named by its placeholder: a path under
+        this machine's workspace, test data, conda envs or the user's home, written into the
+        command, makes a pipeline that runs nowhere else. A path inside the image is left alone."""
+        from pathlib import Path
+
+        from agent.skills import workspace
+        home = tmp_path / "home"
+        zones = {"workspace_root": tmp_path / "ws", "resources_root": tmp_path / "res",
+                 "conda_envs_dir": tmp_path / "envs"}
+        for fn, where in zones.items():
+            monkeypatch.setattr(workspace, fn, lambda where=where: where)
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+        for written in (f"{zones['workspace_root']}/common_data/chr22.gtf", f"{zones['resources_root']}/reads.fq",
+                        f"{zones['conda_envs_dir']}/x/bin/tool", f"{home}/Desktop/panel.bed"):
+            desc = rnaseq_description()
+            desc["stages"]["samtools"]["run"] = RUN["samtools"] + f" && samtools view -L {written} {{hisat2.bam}}"
+            assert problems_of(desc) == [
+                f"stage samtools: run names a path on this machine ({written}); a pipeline that carries a "
+                f"machine path runs nowhere else. Declare it under params ({{file: …}} or {{prefix: …}}) or as "
+                f"a column, and write its {{name}}"], written
+        desc = rnaseq_description()
+        desc["stages"]["samtools"]["run"] = RUN["samtools"] + " && ls /opt/tool/db /usr/local/share/x > /dev/null"
+        assert problems_of(desc) == []
+
+    @pytest.mark.parametrize("extra, fragment", [
+        ("pip install pysam==0.22 && ", "pip install"),
+        ("micromamba install -y -c bioconda bcftools && ", "micromamba install"),
+        ("cp fix.py /usr/lib/python3/site-packages/tool/fix.py && ", "cp fix.py /usr/lib/python3/site-packages/tool/fix.py"),
+    ])
+    def test_a_command_that_changes_the_image_before_running_the_tool_is_refused(self, extra, fragment):
+        """A stage runs in the frozen image as it is; what a command installs or writes into
+        the image at run time is not in the image that was frozen, and a cluster's image is
+        read-only."""
+        desc = rnaseq_description()
+        desc["stages"]["samtools"]["run"] = extra + RUN["samtools"]
+        assert problems_of(desc) == [
+            f"stage samtools: run modifies the image before running the tool (`{fragment}`); a stage runs in the "
+            f"frozen image as it is, and on a cluster that image is read-only. Build the fix into the environment "
+            f"and freeze that"]
+
 
 class TestValues:
     def test_a_value_yaml_read_as_a_bool_or_a_float_is_refused_with_the_advice_to_quote_it(self):

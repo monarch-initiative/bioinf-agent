@@ -64,8 +64,9 @@ from typing import Any, Literal, Mapping, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from agent.models.core_data import default_step_tool, sha256_text
+from agent.models.core_data import SLOT_RE, default_step_tool, sha256_text, slots_in
 from agent.skills.cluster_jobs import _ABS_SAFE_PATH_RE
+from agent.skills.env_honesty import image_mutation
 from agent.skills.pipeline_record import (NEXTFLOW_QUEUE_SIZE, NEXTFLOW_SUBMIT_RATE, SCRIPT_DIR,
                                           SHEET_CELL_BREAKERS, BoundInput, IndexFile, LocalRuntime,
                                           PipelineDefault, PipelineParam, PipelineRecord, PipelineRefusal,
@@ -86,10 +87,13 @@ _TAKEN = frozenset({*BUILT_INS, OUTDIR_PARAM[0], PUBLISH_MODE_PARAM[0], "run_sta
 SAMPLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 #: Text that can be pasted into a command line as one word: a path, a word, a number.
 VALUE_RE = re.compile(r"^[A-Za-z0-9_./+:,=@%-]{0,4096}$")
-#: `{name}` or `{stage.output}`.
-_REF_RE = re.compile(r"\{([a-z][a-z0-9_]*)(?:\.([a-z][a-z0-9_]*))?\}")
+#: A placeholder as a description and `run_command` spell it: `{name}` or `{stage.output}`.
+REF_RE = re.compile(r"\{([a-z][a-z0-9_]*)(?:\.([a-z][a-z0-9_]*))?\}")
 #: Anything in single braces that reads like a name: the shape of a placeholder written wrong.
-_BRACED_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_.]*)\}")
+BRACED_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_.]*)\}")
+#: An absolute path written into a command (`/data/idx/chr22`); a placeholder's own
+#: `{index}/x.bam` is not one.
+_ABS_PATH_RE = re.compile(r"(?<![\w{}])/(?:[\w.@%+-]+/)*[\w.@%+-]+")
 #: What Nextflow's script block rewrites in transit, and how the refusal names each.
 _NOT_EXPRESSIBLE = (('"""', 'three double quotes'), ("\\", "a backslash"), ("$", "a `$`"))
 #: What a file's path may be made of, in words: the rule a launch holds every path to.
@@ -249,7 +253,7 @@ def _companions(base: str, with_: list[Companion], where: str, problems: list[st
 def _refs(text: str) -> list[tuple[str, Optional[str]]]:
     """Every `{name}` / `{stage.output}` in `text`, first-occurrence order."""
     seen: list[tuple[str, Optional[str]]] = []
-    for m in _REF_RE.finditer(text):
+    for m in REF_RE.finditer(text):
         ref = (m.group(1), m.group(2))
         if ref not in seen:
             seen.append(ref)
@@ -258,6 +262,23 @@ def _refs(text: str) -> list[tuple[str, Optional[str]]]:
 
 def _out_files(spec: Union[str, list[str]]) -> list[str]:
     return [spec] if isinstance(spec, str) else list(spec)
+
+
+def machine_paths_in(command: str) -> list[str]:
+    """Absolute paths in a command that lie under this machine's workspace, test data or
+    conda envs, or under the user's home: the places a file a pipeline reads would be
+    named from. A path inside the image (`/opt/tool/db`) is none of them and is left alone."""
+    from pathlib import Path
+
+    from agent.skills import workspace
+    roots: list[str] = []
+    for fn in (workspace.workspace_root, workspace.resources_root, workspace.conda_envs_dir, Path.home):
+        try:
+            roots.append(str(fn()).rstrip("/"))
+        except Exception:
+            pass
+    return [tok for tok in dict.fromkeys(_ABS_PATH_RE.findall(command))
+            if any(tok == r or tok.startswith(r + "/") for r in roots if r)]
 
 
 def check(desc: PipelineDescription) -> list[str]:
@@ -399,8 +420,18 @@ def check(desc: PipelineDescription) -> list[str]:
             if needle in run:
                 problems.append(f"{where}: run contains {what}, which Nextflow rewrites before the command "
                                 f"runs; move that logic into a script and call it ({{script: …}} under params)")
-        for m in _BRACED_RE.finditer(run):
-            if not _REF_RE.fullmatch(m.group(0)):
+        machine = machine_paths_in(run)
+        if machine:
+            problems.append(f"{where}: run names a path on this machine ({', '.join(machine[:3])}); a pipeline "
+                            f"that carries a machine path runs nowhere else. Declare it under params "
+                            f"({{file: …}} or {{prefix: …}}) or as a column, and write its {{name}}")
+        patch = image_mutation(run)
+        if patch:
+            problems.append(f"{where}: run modifies the image before running the tool (`{patch}`); a stage runs "
+                            f"in the frozen image as it is, and on a cluster that image is read-only. Build "
+                            f"the fix into the environment and freeze that")
+        for m in BRACED_RE.finditer(run):
+            if not REF_RE.fullmatch(m.group(0)):
                 problems.append(f"{where}: {m.group(0)} is not a placeholder; write `{{name}}` or "
                                 f"`{{stage.output}}` in lower case")
         for ref, output in _refs(run):
@@ -451,14 +482,14 @@ def check(desc: PipelineDescription) -> list[str]:
             if not files:
                 problems.append(f"{where} output {oname}: no file named")
             for f in files:
-                internal = _REF_RE.sub(lambda m: "{" + m.group(1).upper() + "}", f)
+                internal = REF_RE.sub(lambda m: "{" + m.group(1).upper() + "}", f)
                 if not f or "/" in f or not ARTIFACT_RE.match(internal) or internal in (".", ".."):
                     problems.append(f"{where} output {oname}: {f!r} must be a bare file name in the stage's "
                                     f"working directory (letters, digits, `_.-`, `*` or `?` for a pattern, "
                                     f"placeholders)")
                     continue
-                for m in _BRACED_RE.finditer(f):
-                    if not _REF_RE.fullmatch(m.group(0)):
+                for m in BRACED_RE.finditer(f):
+                    if not REF_RE.fullmatch(m.group(0)):
                         problems.append(f"{where} output {oname}: {m.group(0)} is not a placeholder; write "
                                         f"`{{sample}}` or a value's name in lower case")
                 for ref, output in _refs(f):
@@ -606,7 +637,7 @@ def build_record(desc: PipelineDescription, *, written: Mapping[str, Any],
             sheet_stages.append(sname.upper())
 
     def artifact(file_name: str) -> str:
-        return _REF_RE.sub(lambda m: "{" + m.group(1).upper() + "}", file_name)
+        return REF_RE.sub(lambda m: "{" + m.group(1).upper() + "}", file_name)
 
     # ── params ──
     params: list[PipelineParam] = []
@@ -692,9 +723,9 @@ def build_record(desc: PipelineDescription, *, written: Mapping[str, Any],
                     artifacts.append(StageInput(name=f, origin="stage", from_stage=ref.upper(), artifact=f))
             return files[0]
 
-        command = _REF_RE.sub(bind, st.run.strip())
+        command = REF_RE.sub(bind, st.run.strip())
         collected = {i.name for i in inputs_}
-        for ph in dict.fromkeys(re.findall(r"\{([A-Z][A-Z0-9_]*)\}", command)):
+        for ph in slots_in(command):
             if ph in collected:
                 continue
             p = by_name[ph]
@@ -705,7 +736,7 @@ def build_record(desc: PipelineDescription, *, written: Mapping[str, Any],
                                published=f"{sname}.{oname}" in results)
                    for oname, spec in st.out.items() for f in _out_files(spec)]
         for o in outputs:
-            for ph in re.findall(r"\{([A-Z][A-Z0-9_]*)\}", o.artifact):
+            for ph in slots_in(o.artifact):
                 if proc not in by_name[ph].used_by:
                     by_name[ph].used_by.append(proc)
         for i in (*inputs_, *artifacts):
@@ -717,7 +748,7 @@ def build_record(desc: PipelineDescription, *, written: Mapping[str, Any],
         tool = str(default_step_tool(command) or sname)
         if tool in _INTERPRETERS:
             # `Rscript {script} …`: the script, not the interpreter, is what the stage does
-            m = re.search(re.escape(tool) + r"\s+\{([A-Z][A-Z0-9_]*)\}", command)
+            m = re.search(re.escape(tool) + r"\s+" + SLOT_RE.pattern, command)
             run_script = next((sc for sc in script_recs if m and sc.param == m.group(1)), None)
             if run_script is not None:
                 tool = f"{tool} {run_script.name}"
