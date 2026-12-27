@@ -405,7 +405,7 @@ def check(desc: PipelineDescription) -> list[str]:
     used: set[str] = set()
     sheet_stages: list[str] = []
     for sname, st in desc.stages.items():
-        ok = name_ok("stage", sname)
+        name_ok("stage", sname)
         if sname in columns or sname in desc.params:
             problems.append(f"stage {sname}: a column or param has that name; name them apart")
         where = f"stage {sname}"
@@ -518,8 +518,9 @@ def check(desc: PipelineDescription) -> list[str]:
             problems.append(f"{where}: mem {st.mem!r} must look like 8G or 12000M")
         if st.time is not None and not _TIME_RE.match(st.time):
             problems.append(f"{where}: time {st.time!r} must look like HH:MM:SS or D-HH:MM:SS")
-        if ok:
-            declared[sname] = st
+        # A stage whose name is refused still counts as one the later stages can read: the
+        # name is its one problem, and a read of it is checked like any other read.
+        declared[sname] = st
 
     # ── results, and what nothing uses ──
     if not desc.results:

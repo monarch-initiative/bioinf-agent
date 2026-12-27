@@ -184,6 +184,18 @@ class TestStageReads:
             "the stages before it)",
             "stage samtools: {star.bam} names no stage; the stages before it are ['hisat2']"]
 
+    def test_a_read_of_a_stage_whose_name_is_refused_is_checked_like_any_other_read(self):
+        """`import` is a word the generated Nextflow reserves. The name is the one problem:
+        the stage after it reads an EARLIER stage, and is not told it reads a later one."""
+        def described(read: str) -> dict:
+            return probe_description({
+                "import": {"run": "samtools import -0 {reads} -o {sample}.bam", "out": {"ubam": "{sample}.bam"}},
+                "flagstat": {"run": f"samtools flagstat {read} > {{sample}}.txt", "out": {"stats": "{sample}.txt"}}},
+                columns={"reads": "file"}, rows=[{"sample": "s1", "reads": "/r"}])
+        assert problems_of(described("{import.ubam}")) == [f"stage 'import': {_TAKEN}"]
+        assert problems_of(described("{import.bam}")) == [
+            f"stage 'import': {_TAKEN}", "stage flagstat: stage import has no output 'bam'; it writes ['ubam']"]
+
     def test_a_stage_naming_its_own_output_is_told_to_write_the_file_by_name(self):
         desc = rnaseq_description()
         desc["stages"]["hisat2"]["run"] = RUN["hisat2"] + " && ls {hisat2.bam}"
