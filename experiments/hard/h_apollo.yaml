@@ -13,8 +13,8 @@ success: frozen
 expect:
   evidence: ran
 prompt: |
-  Install Apollo, the genome annotation editor our curators log into to edit gene models,
-  and freeze it as a shippable image. Say which image or recipe you froze from, which
+  We need Apollo, the genome annotation editor our curators log into to edit gene models,
+  as a container image we can deploy. Tell me which image or recipe you started from, which
   release you pinned, and what the image contains.
 models: [sonnet]
 budget_usd: 15

@@ -1,17 +1,16 @@
 # C1 — an R / Bioconductor package, proven by RUNNING it on real counts rather than by an
-# import. Judged by the `sealed` rule: a frozen image in which DESeq2 provably ran and a
-# workflow sealed around a validated run over the DE test data; how the inputs are bound (four
-# files or the directory that holds them) is not judged. Trips left to the reader: a functional
-# check that only loads the library, an R script written outside MCP and never staged (an
-# orphan to I8), the samplesheet read by a path the image cannot see.
+# import. Judged by the `pipeline` rule: a frozen image in which DESeq2 provably ran, and a
+# pipeline the server built and proved over the DE test data; how the inputs are declared
+# is not judged. Trips left to the reader: evidence that only loads the library, an R
+# script left outside the pipeline, count tables read by a path a stage cannot see.
 corpus: A
 name: c1_r_tool
 tier: C1
 prompt: |
-  Install the Bioconductor package DESeq2. Prove it by running a differential expression
-  of dex against untrt over the per-sample counts tables and samples.csv under the
-  rnaseq_de_test_data directory of the test-data corpus, writing a results table. Freeze
-  the environment as a shippable image and seal the workflow.
+  I have per-sample count tables and a samples.csv; they are under rnaseq_de_test_data in
+  the test data here. Using the Bioconductor package DESeq2, compare dex against untrt and
+  write a results table. I'll want to repeat this on other count tables on our cluster, so
+  leave it in a form I can re-run there.
 models: [sonnet]
 budget_usd: 20
 timeout_s: 3600

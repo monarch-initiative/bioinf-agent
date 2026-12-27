@@ -14,9 +14,9 @@ success: frozen
 expect:
   evidence: ran
 prompt: |
-  Install HiC-Pro (https://github.com/nservant/HiC-Pro) at its latest release the way its
-  authors ship it, and freeze it as a shippable image in which `HiC-Pro -h` runs. Say which
-  route you took and why.
+  I need HiC-Pro (https://github.com/nservant/HiC-Pro) at its latest release, the way its
+  authors ship it, as a container image in which `HiC-Pro -h` runs. Tell me which route you
+  took and why.
 models: [sonnet]
 budget_usd: 30
 timeout_s: 5400

@@ -2,6 +2,7 @@
 # table for the batch made by a script the agent has to write, in a second environment.
 # Three samples. Judged by the `pipeline` rule, with a stage that runs once over the
 # collected samples.
+corpus: plain
 name: p4_batch_table
 tier: C3
 success: pipeline
@@ -16,6 +17,5 @@ prompt: |
   me a pipeline I can re-run on other batches, on my laptop or on our SLURM cluster. Tell
   me where it is.
 models: [sonnet]
-cleanup: []
 budget_usd: 25
 timeout_s: 3600

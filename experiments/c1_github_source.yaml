@@ -1,15 +1,15 @@
-# C1 — a tool built from its own source at a pinned ref. Judged by the `sealed` rule: a
-# frozen image in which seqtk provably ran, and a workflow sealed around a validated run.
+# C1 — a tool built from its own source at a pinned ref. Judged by the `pipeline` rule: a
+# frozen image in which seqtk provably ran, and a pipeline the server built and proved.
 # Which route built it is not judged. Trip left to the reader: a build on the host that
 # never reaches the image.
 corpus: A
 name: c1_github_source
 tier: C1
 prompt: |
-  Install seqtk by building it from source out of its GitHub repository
-  (https://github.com/lh3/seqtk) at a pinned release. Prove it by converting one of the
-  single-end RNA-seq fastq files in the core test data to FASTA with `seqtk seq -A`,
-  freeze the environment as a shippable image, and seal the workflow.
+  I need seqtk built from its source repository (https://github.com/lh3/seqtk) at a tagged
+  release, not from a package. I use it to convert FASTQ to FASTA (`seqtk seq -A`). Try
+  that on one of the single-end RNA-seq files in the test data here, and leave it so I can
+  run the conversion over a batch on our cluster.
 models: [sonnet]
 budget_usd: 15
 timeout_s: 2700

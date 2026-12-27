@@ -1,6 +1,7 @@
 # P2 — three tools, a reference that has to be fetched and prepared (an annotation cut to
 # one chromosome, an aligner index), and two settings the person wants to change without
 # editing a command (threads, strandedness), on three samples. Judged by the `pipeline` rule.
+corpus: plain
 name: p2_gene_counts
 tier: C3
 success: pipeline
@@ -14,6 +15,5 @@ prompt: |
   pipeline I can point at a full cohort later, on my laptop or on our SLURM cluster, just
   by listing the samples. Tell me where it is and how to run it.
 models: [sonnet]
-cleanup: []
 budget_usd: 30
 timeout_s: 5400

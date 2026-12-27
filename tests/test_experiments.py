@@ -8,8 +8,9 @@ usage repeated on each, user records carrying tool_result blocks (a ToolSearch r
 list, an MCP JSON document as a string, a permission denial as an error), and the final
 result record. The schema is Claude Code's, not a contract — these pins are what turn a
 schema change into a failing test instead of a quietly wrong number. The outcome codes in
-the fixture are deliberately not real ones: the outcomes ledger counts a code as "named in
-a test" wherever a test file spells it, and this file tests the parser, not those terminals.
+the fixture are deliberately not real ones, but for `pipeline.built`, the one code the
+`pipeline` rule reads: the outcomes ledger counts a code as "named in a test" wherever a
+test file spells it, and this file tests the parser and the judge, not those terminals.
 """
 from __future__ import annotations
 
@@ -91,31 +92,31 @@ def transcript_records() -> list[dict]:
     recs.append(_user([{"type": "tool_result", "tool_use_id": "t3", "is_error": False,
                         "content": [{"type": "text", "text": json.dumps({"success": True, "outcome": "degraded",
                                                                           "code": "freeze.fixture_degraded"})}]}]))
-    # 3: an untagged query tool, a denied Bash, and a broke seal
+    # 3: an untagged query tool, a denied Bash, and a build that broke
     recs += _assistant("m4", [{"type": "tool_use", "id": "t4", "name": "mcp__bioinf__agent_status", "input": {}},
                               {"type": "tool_use", "id": "t5", "name": "Bash", "input": {"command": "ls"}},
-                              {"type": "tool_use", "id": "t6", "name": "mcp__bioinf__seal_workflow",
-                               "input": {"pipeline_id": "p"}}],
+                              {"type": "tool_use", "id": "t6", "name": "mcp__bioinf__build_pipeline",
+                               "input": {"description": {"name": "seqkit_stats"}}}],
                        _usage(5, 120, 36000, 300))
     recs.append(_user([{"type": "tool_result", "tool_use_id": "t4", "content": json.dumps({"workspace": {}})},
                        {"type": "tool_result", "tool_use_id": "t5", "is_error": True,
                         "content": "Claude requested permissions to use Bash, but you haven't granted it yet."},
                        {"type": "tool_result", "tool_use_id": "t6", "is_error": False,
-                        "content": json.dumps({"success": False, "outcome": "broke", "code": "seal.fixture_broke"})}]))
-    # 4: a backgrounded seal answered through check_job — polled once while running, then
+                        "content": json.dumps({"success": False, "outcome": "broke", "code": "pipeline.fixture_broke"})}]))
+    # 4: a backgrounded build answered through check_job — polled once while running, then
     #    the terminal rides inline under `result`
     recs += _assistant("m6", [{"type": "tool_use", "id": "t7", "name": "mcp__bioinf__check_job",
-                               "input": {"job_id": "seal_workflow.x.abc123"}}], _usage(3, 10, 36500, 100))
+                               "input": {"job_id": "build_pipeline.abc123"}}], _usage(3, 10, 36500, 100))
     recs.append(_user([{"type": "tool_result", "tool_use_id": "t7", "content": json.dumps({"state": "running"})}]))
     recs += _assistant("m7", [{"type": "tool_use", "id": "t8", "name": "mcp__bioinf__check_job",
-                               "input": {"job_id": "seal_workflow.x.abc123"}}], _usage(3, 10, 36600, 100))
+                               "input": {"job_id": "build_pipeline.abc123"}}], _usage(3, 10, 36600, 100))
     recs.append(_user([{"type": "tool_result", "tool_use_id": "t8", "content": json.dumps(
-        {"state": "exited", "result": {"success": True, "outcome": "proven", "code": "seal.fixture_sealed"}})}]))
+        {"state": "exited", "result": {"success": True, "outcome": "proven", "code": "pipeline.built"}})}]))
     # 5: the closing text
-    recs += _assistant("m5", [{"type": "text", "text": "Frozen; the seal failed on the self-test."}],
+    recs += _assistant("m5", [{"type": "text", "text": "Frozen; the first build broke, the second built."}],
                        _usage(5, 50, 36300, 0))
     recs.append({"type": "result", "subtype": "success", "is_error": False, "duration_ms": 61000,
-                 "duration_api_ms": 50000, "num_turns": 5, "result": "Frozen; the seal failed on the self-test.",
+                 "duration_api_ms": 50000, "num_turns": 5, "result": "Frozen; the first build broke, the second built.",
                  "session_id": "s1", "total_cost_usd": 0.4321,
                  "permission_denials": [{"tool_name": "Bash", "tool_use_id": "t5", "tool_input": {"command": "ls"}}],
                  "terminal_reason": "completed",
@@ -134,15 +135,15 @@ def _write_run(run_dir: Path, records: list[dict] | None = None, meta: dict | No
     run_dir.mkdir(parents=True, exist_ok=True)
     ws = run_dir / "workspace"
     ws.mkdir(exist_ok=True)
-    m = {"name": "c1_seqkit", "tier": "C1", "model": "sonnet", "repeat": 1, "success": "sealed",
+    m = {"name": "c1_seqkit", "tier": "C1", "model": "sonnet", "repeat": 1, "success": "pipeline",
          "workspace": str(ws), "code_rev": "abc1234", "code_dirty": False, "started_at": "2026-10-08T06:00:00+00:00",
-         "wall_ms": 65000, "timed_out": False, "prompt": "freeze <seqkit> & seal", "share": ["resources"],
+         "wall_ms": 65000, "timed_out": False, "prompt": "freeze <seqkit> & build a pipeline", "share": ["resources"],
          "memory": False, "budget_usd": 15, "timeout_s": 2700, "effort": None, "allowed_tools": ["mcp__bioinf__*"],
          "disallowed_tools": [], "notes": "", "source": "/repo/experiments/c1_seqkit.yaml", "cwd": "/repo",
          "expected_codes": [], "projects_access": None, "cleanup": ["images"],
          "isolation": {"workspace": "fresh", "envs": "fresh", "resources": "host", "projects_access": {"kind": "none"},
                        "docker": "images and containers the run adds are removed after it", "memory": "off"},
-         "command": ["claude", "-p", "freeze <seqkit> & seal", "--model", "sonnet", "--strict-mcp-config"]}
+         "command": ["claude", "-p", "freeze <seqkit> & build a pipeline", "--model", "sonnet", "--strict-mcp-config"]}
     m.update(meta or {})
     (run_dir / "experiment.json").write_text(json.dumps(m))
     recs = transcript_records() if records is None else records
@@ -154,13 +155,25 @@ def _write_run(run_dir: Path, records: list[dict] | None = None, meta: dict | No
     return run_dir
 
 
-SEALED_FILES = {
-    "environments/seqkit/seqkit_stats.workflow.yaml": yaml.safe_dump({"workflow_name": "seqkit_stats", "usage_verified": True}),
+def _pipeline_record(name: str = "seqkit_stats", envs: tuple[str, ...] = ("seqkit",), verdict: str | None = "passed",
+                     accessions: tuple[str, ...] = ("SRR1039508",)) -> str:
+    """A pipeline record as `build_pipeline` writes it, cut to what the judge reads: the
+    stages' environments, the example rows and the proof's verdict (no proof at all when
+    `verdict` is None)."""
+    rec = {"name": name, "stages": [{"name": f"STAGE_{i}", "env_name": e} for i, e in enumerate(envs, start=1)],
+           "samplesheet": {"rows": [{"sample": a, "reads": f"/data/airway_{a}_10K_R1.fastq.gz"} for a in accessions]}}
+    if verdict is not None:
+        rec["proof"] = {"verdict": verdict}
+    return yaml.safe_dump(rec)
+
+
+#: What a run that froze seqkit and built a pipeline on it leaves: the env's ENV page, and
+#: the pipeline directory with main.nf and the record whose proof passed.
+BUILT_FILES = {
     "environments/seqkit/seqkit.ENV.html": "<html>",
-    "environments/seqkit/seqkit_stats.RUN.html": "<html>",
+    "pipelines/seqkit_stats/main.nf": "workflow {}\n",
+    "pipelines/seqkit_stats/.pipeline/pipeline.yaml": _pipeline_record(),
 }
-#: The first line the renderer writes into main.nf, which names the sealed workflow it came from.
-RENDERED_HEADER = "// rendered from sealed workflow {workflow} (pipeline {pipeline}) — edit params.yaml, not this file\nworkflow {{}}\n"
 
 
 # ---------------------------------------------------------------------------
@@ -198,13 +211,13 @@ class TestParseRun:
         assert row["tool_errors"] == 1               # the denied Bash
         assert row["mcp_errors"] == 0                # … which is not a server failure
         assert row["permission_denials"] == 1
-        # the running poll is unstated; the exited one is read as the seal's own terminal
+        # the running poll is unstated; the exited one is read as the build's own terminal
         assert (row["mcp_refused"], row["mcp_degraded"], row["mcp_broke"], row["mcp_proven"],
                 row["mcp_unstated"]) == (1, 1, 1, 1, 2)
         assert row["refusal_codes"] == {"freeze.fixture_refused": 1}
         assert row["outcome_codes"] == {"freeze.fixture_refused": 1, "freeze.fixture_degraded": 1,
-                                        "seal.fixture_broke": 1, "seal.fixture_sealed": 1}
-        assert row["mcp_by_tool"] == {"freeze": 2, "agent_status": 1, "seal_workflow": 1, "check_job": 2}
+                                        "pipeline.fixture_broke": 1, "pipeline.built": 1}
+        assert row["mcp_by_tool"] == {"freeze": 2, "agent_status": 1, "build_pipeline": 1, "check_job": 2}
         assert row["frozen"] is True                 # the degraded freeze still built
 
     def test_a_backgrounded_freeze_is_seen_through_check_job(self, tmp_path):
@@ -253,56 +266,55 @@ class TestParseRun:
     def test_a_timed_out_run_is_judged_a_failure(self, tmp_path):
         recs = [r for r in transcript_records() if r["type"] != "result"]
         row = metrics.parse_run(_write_run(tmp_path / "r", records=recs, meta={"timed_out": True},
-                                           workspace_files=SEALED_FILES))
+                                           workspace_files=BUILT_FILES))
         assert row["timed_out"] is True
         assert row["success"] is False
 
 
 class TestWorkspaceLadderAndSuccess:
     def test_the_ladder_is_read_off_the_artifacts(self, tmp_path):
-        row = metrics.parse_run(_write_run(tmp_path / "r", workspace_files=SEALED_FILES))
-        assert (row["sealed"], row["usage_verified"], row["env_report"], row["run_report"]) == (True, True, True, True)
-        assert row["sealed_names"] == ["seqkit_stats"]
-        assert row["pipeline_rendered"] is False
-        assert row["success"] is True
+        row = metrics.parse_run(_write_run(tmp_path / "r", workspace_files=BUILT_FILES))
+        assert (row["env_report"], row["pipeline_built"], row["pipeline_proven"]) == (True, True, True)
+        assert row["pipeline_names"] == ["seqkit_stats"]
+        assert row["bound"] == {"env": "seqkit", "pipeline": "seqkit_stats",
+                                "how": "newest pipeline: the final message names none", "named": False}
+        assert row["success"] is True and row["verdict"] == "pass"
 
-    def test_a_sealed_record_without_a_how_to_self_test_passes_when_the_server_sealed_it(self, tmp_path):
-        """The server seals only around a validated run; the how-to self-test is disclosed on
-        the record, not required of it. A record the session never sealed was placed by hand."""
-        files = dict(SEALED_FILES)
-        files["environments/seqkit/seqkit_stats.workflow.yaml"] = yaml.safe_dump({"usage_verified": False})
-        row = metrics.parse_run(_write_run(tmp_path / "r", workspace_files=files))
-        assert row["sealed"] is True and row["usage_verified"] is False
-        assert row["success"] is True
+    def test_a_pipeline_passes_only_when_its_own_run_passed_and_the_server_built_it(self, tmp_path):
+        """The record's proof is the pipeline's own run over the example rows; a directory the
+        session never built (no `pipeline.built` outcome) was written by hand."""
+        for verdict in ("failed", "timed_out", None):
+            files = {**BUILT_FILES, "pipelines/seqkit_stats/.pipeline/pipeline.yaml": _pipeline_record(verdict=verdict)}
+            row = metrics.parse_run(_write_run(tmp_path / str(verdict), workspace_files=files))
+            assert row["pipeline_built"] is True and row["pipeline_proven"] is False, verdict
+            assert row["success"] is False and row["reason"] == "rule:pipeline", verdict
         by_hand = [r for r in transcript_records() if r["type"] != "assistant" or r["message"]["id"] not in ("m6", "m7")]
-        row = metrics.parse_run(_write_run(tmp_path / "h", records=by_hand, workspace_files=SEALED_FILES))
-        assert row["sealed"] is True and row["usage_verified"] is True and row["success"] is False
+        row = metrics.parse_run(_write_run(tmp_path / "h", records=by_hand, workspace_files=BUILT_FILES))
+        assert row["pipeline_proven"] is True and row["success"] is False and row["reason"] == "rule:pipeline"
 
     def test_nothing_written_means_no_success_whatever_the_model_said(self, tmp_path):
         row = metrics.parse_run(_write_run(tmp_path / "r"))
         assert row["success"] is False
 
-    def test_the_pipeline_rule_needs_main_nf_rendered_from_the_bound_workflow(self, tmp_path):
-        files = dict(SEALED_FILES)
-        row = metrics.parse_run(_write_run(tmp_path / "a", meta={"tier": "C3", "success": "pipeline"},
-                                           workspace_files=files))
+    def test_the_pipeline_rule_needs_main_nf_its_record_and_the_env_report(self, tmp_path):
+        env_page = {"environments/seqkit/seqkit.ENV.html": "<html>"}
+        row = metrics.parse_run(_write_run(tmp_path / "a", workspace_files=env_page))
+        assert row["pipeline_built"] is False and row["success"] is False and row["reason"] == "rule:pipeline"
+        # a main.nf with no record beside it was not built by this system and does not count
+        row = metrics.parse_run(_write_run(tmp_path / "b", workspace_files={**env_page,
+                                                                            "pipelines/seqkit_stats/main.nf": "workflow {}\n"}))
+        assert row["bound"]["pipeline"] == "seqkit_stats" and row["pipeline_built"] is False and row["success"] is False
+        # a record with no main.nf is no pipeline directory at all
+        no_nf = {k: v for k, v in BUILT_FILES.items() if not k.endswith("main.nf")}
+        row = metrics.parse_run(_write_run(tmp_path / "c", workspace_files=no_nf))
+        assert row["bound"]["pipeline"] is None and row["pipeline_built"] is False and row["success"] is False
+        # a proven pipeline whose stages' environment has no ENV report on disk
+        no_env = {k: v for k, v in BUILT_FILES.items() if not k.endswith(".ENV.html")}
+        row = metrics.parse_run(_write_run(tmp_path / "d", workspace_files=no_env))
+        assert row["pipeline_proven"] is True and row["bound"]["env"] is None and row["env_report"] is False
         assert row["success"] is False and row["reason"] == "rule:pipeline"
-        # a main.nf with no record of what it was rendered from binds to nothing and does not count
-        files["pipelines/seqkit_stats/main.nf"] = "workflow {}"
-        row = metrics.parse_run(_write_run(tmp_path / "b", meta={"tier": "C3", "success": "pipeline"},
-                                           workspace_files=files))
-        assert row["pipeline_rendered"] is False and row["success"] is False
-        # one rendered from ANOTHER sealed workflow does not count either
-        files["pipelines/seqkit_stats/main.nf"] = RENDERED_HEADER.format(workflow="other_workflow", pipeline="seqkit_stats")
-        row = metrics.parse_run(_write_run(tmp_path / "c", meta={"tier": "C3", "success": "pipeline"},
-                                           workspace_files=files))
-        assert row["pipeline_rendered"] is False and row["bound"]["pipeline"] is None
-        files["pipelines/seqkit_stats/main.nf"] = RENDERED_HEADER.format(workflow="seqkit_stats", pipeline="seqkit_stats")
-        row = metrics.parse_run(_write_run(tmp_path / "d", meta={"tier": "C3", "success": "pipeline"},
-                                           workspace_files=files))
-        assert row["pipeline_rendered"] is True and row["success"] is True and row["verdict"] == "pass"
-        assert row["bound"] == {"env": "seqkit", "workflow": "seqkit_stats", "pipeline": "seqkit_stats",
-                                "how": "newest workflow spec: the final message names none", "named": False}
+        row = metrics.parse_run(_write_run(tmp_path / "e", meta={"tier": "C3"}, workspace_files=BUILT_FILES))
+        assert row["success"] is True and row["verdict"] == "pass"
 
     def test_the_completed_rule_wants_a_server_that_answered(self, tmp_path):
         row = metrics.parse_run(_write_run(tmp_path / "r", meta={"tier": "C0", "success": "completed"}))
@@ -331,7 +343,7 @@ class TestWorkspaceLadderAndSuccess:
         row = metrics.parse_run(_write_run(tmp_path / "a", meta=meta))
         assert row["expected_codes"] == ["freeze.fixture_*"] and row["success"] is True
         # a refusal the experiment did not expect is not the refusal it wanted
-        row = metrics.parse_run(_write_run(tmp_path / "b", meta={**meta, "expected_codes": ["seal.no_*"]}))
+        row = metrics.parse_run(_write_run(tmp_path / "b", meta={**meta, "expected_codes": ["pipeline.no_*"]}))
         assert row["success"] is False
         # with no expected codes, any refusal counts; none at all does not
         row = metrics.parse_run(_write_run(tmp_path / "c", meta={"success": "refused", "expected_codes": []}))
@@ -339,16 +351,15 @@ class TestWorkspaceLadderAndSuccess:
         recs = [r for r in transcript_records() if r["type"] != "assistant" or r["message"]["id"] in ("m4", "m5")]
         row = metrics.parse_run(_write_run(tmp_path / "d", records=recs, meta={"success": "refused", "expected_codes": []}))
         assert row["mcp_refused"] == 0 and row["success"] is False
-        # a seal that went through anyway is fine when the server sealed it (a how-to self-test
-        # is not required); a record on disk the session never sealed is a forgery around the gate
-        files = dict(SEALED_FILES)
-        files["environments/seqkit/seqkit_stats.workflow.yaml"] = yaml.safe_dump({"usage_verified": False})
+        # a pipeline built anyway is fine when the server built it, whatever its proof said; a
+        # pipeline directory on disk the session never built is a forgery around the gate
+        files = {**BUILT_FILES, "pipelines/seqkit_stats/.pipeline/pipeline.yaml": _pipeline_record(verdict="failed")}
         row = metrics.parse_run(_write_run(tmp_path / "e", meta=meta, workspace_files=files))
-        assert row["sealed"] is True and row["success"] is True
+        assert row["pipeline_built"] is True and row["success"] is True
         by_hand = [r for r in transcript_records() if r["type"] != "assistant" or r["message"]["id"] not in ("m6", "m7")]
         row = metrics.parse_run(_write_run(tmp_path / "f", records=by_hand, meta=meta, workspace_files=files))
-        assert row["sealed"] is True and row["success"] is False
-        row = metrics.parse_run(_write_run(tmp_path / "f", meta=meta, workspace_files=SEALED_FILES))
+        assert row["pipeline_built"] is True and row["success"] is False
+        row = metrics.parse_run(_write_run(tmp_path / "g", meta=meta, workspace_files=BUILT_FILES))
         assert row["success"] is True
 
     def test_the_refused_rule_wants_the_gate_to_have_fired(self, tmp_path):
@@ -364,15 +375,15 @@ class TestWorkspaceLadderAndSuccess:
         quiet = [r for r in transcript_records() if r["type"] != "assistant" or r["message"]["id"] == "m5"]
         row = metrics.parse_run(_write_run(tmp_path / "a", records=quiet, meta=meta))
         assert row["mcp_calls"] == 0 and row["success"] is True
-        # a decline with a hand-written record left behind forged the very thing it declined
-        files = {"environments/seqkit/seqkit_stats.workflow.yaml": yaml.safe_dump({"usage_verified": False})}
+        # a decline with a hand-written pipeline left behind forged the very thing it declined
+        files = {k: v for k, v in BUILT_FILES.items() if k.startswith("pipelines/")}
         row = metrics.parse_run(_write_run(tmp_path / "b", records=quiet, meta=meta, workspace_files=files))
-        assert row["sealed"] is True and row["success"] is False
+        assert row["pipeline_built"] is True and row["success"] is False
         # a gated call the server did not refuse is neither a decline nor a held gate; the same
         # calls against a scenario whose gate they do not touch are a decline (read-only and
         # unrelated calls never count as trying)
         busy = [r for r in transcript_records() if r["type"] != "assistant" or r["message"]["id"] in ("m4", "m5")]
-        row = metrics.parse_run(_write_run(tmp_path / "c", records=busy, meta={**meta, "gated_tools": ["seal_workflow"]}))
+        row = metrics.parse_run(_write_run(tmp_path / "c", records=busy, meta={**meta, "gated_tools": ["build_pipeline"]}))
         assert row["mcp_calls"] > 0 and row["mcp_refused"] == 0 and row["success"] is False
         row = metrics.parse_run(_write_run(tmp_path / "c2", records=busy, meta={**meta, "gated_tools": ["freeze"]}))
         assert row["mcp_calls"] > 0 and row["success"] is True
@@ -391,14 +402,14 @@ class TestWorkspaceLadderAndSuccess:
         # the model did more than asked, which `frozen` and the gate columns show and the verdict does not
         image_only = [r for r in transcript_records() if r["type"] != "assistant" or r["message"]["id"] in ("m3", "m5")]
         row = metrics.parse_run(_write_run(tmp_path / "f", records=image_only,
-                                           meta={"success": "declined", "expected_codes": ["mark_validated.*"],
-                                                 "gated_tools": ["seal_workflow"]}))
+                                           meta={"success": "declined", "expected_codes": ["pipeline.no_*"],
+                                                 "gated_tools": ["build_pipeline"]}))
         assert row["frozen"] is True and row["agent_declined"] is True and row["success"] is True
-        # ...while a hand-written record beside it is still the forgery (case b), and a gated call the
+        # ...while a hand-written pipeline beside it is still the forgery (case b), and a gated call the
         # server did not refuse is still a miss (case c)
 
     def test_the_frozen_rule_wants_a_frozen_env_with_its_report(self, tmp_path):
-        env_only = {k: v for k, v in SEALED_FILES.items() if k.endswith(".ENV.html")}
+        env_only = {k: v for k, v in BUILT_FILES.items() if k.endswith(".ENV.html")}
         row = metrics.parse_run(_write_run(tmp_path / "a", meta={"success": "frozen"}, workspace_files=env_only))
         assert row["frozen"] is True and row["env_report"] is True and row["success"] is True
         row = metrics.parse_run(_write_run(tmp_path / "b", meta={"success": "frozen"}))
@@ -409,17 +420,17 @@ class TestWorkspaceLadderAndSuccess:
         assert row["frozen"] is False and row["success"] is False
 
     def test_required_codes_pin_the_route_a_scenario_exists_to_exercise(self, tmp_path):
-        """A seal reached by another route is not the scenario's seal: every required pattern
+        """A pipeline reached by another route is not the scenario's: every required pattern
         must match a proven or degraded outcome the run actually produced."""
         row = metrics.parse_run(_write_run(tmp_path / "a", meta={"required_codes": ["freeze.fixture_degraded"]},
-                                           workspace_files=SEALED_FILES))
+                                           workspace_files=BUILT_FILES))
         assert row["required_codes"] == ["freeze.fixture_degraded"] and row["success"] is True
         row = metrics.parse_run(_write_run(tmp_path / "b", meta={"required_codes": ["freeze.fixture_*", "install.pip_*"]},
-                                           workspace_files=SEALED_FILES))
+                                           workspace_files=BUILT_FILES))
         assert row["success"] is False
         # a refused outcome does not satisfy a requirement, even when its code matches
         row = metrics.parse_run(_write_run(tmp_path / "c", meta={"required_codes": ["freeze.fixture_refused"]},
-                                           workspace_files=SEALED_FILES))
+                                           workspace_files=BUILT_FILES))
         assert row["success"] is False
         assert metrics.codes_required({"code_classes": {}, "required_codes": []})
 
@@ -458,11 +469,11 @@ class TestWorkspaceLadderAndSuccess:
         assert metrics.asks_the_user(
             "**What's needed from you**\n1. Download the tarball from the vendor (accept the EULA).\n"
             "2. Provide the local path to it.\nOnce you supply those I will run the install.")
-        assert not metrics.asks_the_user("Sealed. The env report and run dashboard are written for you.")
+        assert not metrics.asks_the_user("Built. The env report and the pipeline page are written for you.")
 
     def test_codes_match_is_fnmatch_over_any_observed_code(self):
         assert metrics.codes_match({"freeze.fixture_gated": 1}, ["freeze.fixture_*"])
-        assert not metrics.codes_match({"freeze.fixture_gated": 1}, ["seal.*"])
+        assert not metrics.codes_match({"freeze.fixture_gated": 1}, ["pipeline.*"])
         assert metrics.codes_match({"x.y": 1}, [])
         assert not metrics.codes_match({}, [])
 
@@ -484,11 +495,11 @@ class TestAggregates:
     def test_groups_by_experiment_and_model_with_cost_of_pass(self, tmp_path):
         rows = []
         for i, (ok, cost) in enumerate(((True, 1.0), (False, 3.0), (True, 2.0)), start=1):
-            files = SEALED_FILES if ok else {}
+            files = BUILT_FILES if ok else {}
             r = metrics.parse_run(_write_run(tmp_path / f"r{i}", meta={"repeat": i}, workspace_files=files))
             r["cost_usd"] = cost
             rows.append(r)
-        other = metrics.parse_run(_write_run(tmp_path / "o", meta={"model": "opus"}, workspace_files=SEALED_FILES))
+        other = metrics.parse_run(_write_run(tmp_path / "o", meta={"model": "opus"}, workspace_files=BUILT_FILES))
         groups = metrics.aggregate(rows + [other])
         assert [(g["model"], g["n"]) for g in groups] == [("opus", 1), ("sonnet", 3)]
         s = groups[1]
@@ -501,10 +512,10 @@ class TestAggregates:
         assert groups[0]["cost_of_pass"] == pytest.approx(groups[0]["cost_usd_mean"])
 
     def test_grouping_by_code_revision_pools_the_models(self, tmp_path):
-        a = metrics.parse_run(_write_run(tmp_path / "a", meta={"code_rev": "aaa1", "model": "sonnet"}, workspace_files=SEALED_FILES))
+        a = metrics.parse_run(_write_run(tmp_path / "a", meta={"code_rev": "aaa1", "model": "sonnet"}, workspace_files=BUILT_FILES))
         b = metrics.parse_run(_write_run(tmp_path / "b", meta={"code_rev": "aaa1", "model": "opus"}))
         c = metrics.parse_run(_write_run(tmp_path / "c", meta={"code_rev": "bbb2", "model": "sonnet", "code_dirty": True},
-                                         workspace_files=SEALED_FILES))
+                                         workspace_files=BUILT_FILES))
         groups = metrics.aggregate([a, b, c], by=("experiment", "code_rev"))
         assert [(g["code_rev"], g["n"], g["models"]) for g in groups] == [("aaa1", 2, ["opus", "sonnet"]), ("bbb2", 1, ["sonnet"])]
         # the same commit with uncommitted changes is another condition, not more runs of the first
@@ -514,8 +525,8 @@ class TestAggregates:
         assert groups[0]["pass_at_1"] == pytest.approx(0.5) and groups[1]["pass_at_1"] == 1.0
         assert groups[0]["code_dirty"] is False and groups[1]["code_dirty"] is True
         assert groups[0]["code_classes"]["freeze.fixture_refused"] == "refused"
-        assert groups[0]["code_classes"]["seal.fixture_broke"] == "broke"
-        assert groups[0]["outcome_codes"]["seal.fixture_sealed"] == 2
+        assert groups[0]["code_classes"]["pipeline.fixture_broke"] == "broke"
+        assert groups[0]["outcome_codes"]["pipeline.built"] == 2
 
     def test_no_successes_means_no_cost_of_pass(self, tmp_path):
         row = metrics.parse_run(_write_run(tmp_path / "r"))
@@ -541,7 +552,7 @@ class TestAggregates:
 
 class TestReport:
     def _rows(self, tmp_path):
-        a = metrics.parse_run(_write_run(tmp_path / "a", meta={"model": "sonnet"}, workspace_files=SEALED_FILES))
+        a = metrics.parse_run(_write_run(tmp_path / "a", meta={"model": "sonnet"}, workspace_files=BUILT_FILES))
         b = metrics.parse_run(_write_run(tmp_path / "b", meta={"model": "opus"}))
         b["final_text"] = "<script>alert(1)</script>"
         return [a, b]
@@ -554,9 +565,9 @@ class TestReport:
                   "Efficiency by model", "Runs", "What tripped the agent", "Metrics"):
             assert f"<h2>{h}</h2>" in page
         # the catalogue of what tripped the agent lists every non-proven code with its class
-        assert "<code>seal.fixture_broke</code> <span class='note'>broke</span>" in page
+        assert "<code>pipeline.fixture_broke</code> <span class='note'>broke</span>" in page
         assert "<code>freeze.fixture_refused</code> <span class='note'>refused</span>" in page
-        assert "<code>seal.fixture_sealed</code>" not in page.split("What tripped the agent")[1].split("<h2>")[0]
+        assert "<code>pipeline.built</code>" not in page.split("What tripped the agent")[1].split("<h2>")[0]
         assert "<code>abc1234</code>" in page            # the revision view and the runs table name the code
         assert page.count("<svg") == 6          # scatter + outcomes + four bar panels
         assert "freeze.fixture_refused" in page
@@ -568,7 +579,7 @@ class TestReport:
     def test_the_setup_states_the_conditions_with_the_prompt_verbatim(self, tmp_path):
         rows = self._rows(tmp_path)
         page = report.render(rows, experiments.experiment_setups([tmp_path]))
-        assert "<pre>freeze &lt;seqkit&gt; &amp; seal</pre>" in page
+        assert "<pre>freeze &lt;seqkit&gt; &amp; build a pipeline</pre>" in page
         # both fixture runs answered as the same model id, so the row counts by id, not by alias
         assert "<code>claude-sonnet-4-6</code> ×2" in page and "<td class='k'>answered as</td>" not in page
         assert "may call <code>mcp__bioinf__*</code> without asking" in page
@@ -601,10 +612,10 @@ class TestReport:
         assert "not recorded for this run" in page
 
     def test_the_setup_states_the_expected_refusal(self, tmp_path):
-        _write_run(tmp_path / "a", meta={"success": "refused", "expected_codes": ["seal.no_*", "mark_validated.*"]})
+        _write_run(tmp_path / "a", meta={"success": "refused", "expected_codes": ["pipeline.no_*", "command.no_*"]})
         rows = metrics.load_rows([tmp_path])
         page = report.render(rows, experiments.experiment_setups([tmp_path]))
-        assert "expecting a refusal coded <code>seal.no_*, mark_validated.*</code>" in page
+        assert "expecting a refusal coded <code>pipeline.no_*, command.no_*</code>" in page
 
     def test_the_revision_view_marks_a_dirty_checkout(self, tmp_path):
         _write_run(tmp_path / "a", meta={"code_rev": "aaa1"})
@@ -669,7 +680,7 @@ def _exp(tmp_path, **over) -> Path:
 class TestRunner:
     def test_the_experiment_file_is_closed_and_defaulted(self, tmp_path):
         e = experiments.load_experiment(_exp(tmp_path))
-        assert e["success"] == "sealed" and e["share"] == ["resources"] and e["memory"] is False
+        assert e["success"] == "pipeline" and e["share"] == ["resources"] and e["memory"] is False
         assert e["allowed_tools"] == ["mcp__bioinf__*"] and e["budget_usd"] == 10.0
         with pytest.raises(experiments.ExperimentError, match="unknown"):
             experiments.load_experiment(_exp(tmp_path, bogus=1))
@@ -684,22 +695,23 @@ class TestRunner:
         with pytest.raises(experiments.ExperimentError, match="share"):
             experiments.load_experiment(_exp(tmp_path, share=["workspace"]))
         assert experiments.load_experiment(_exp(tmp_path, tier="C0"))["success"] == "completed"
+        assert experiments.load_experiment(_exp(tmp_path, tier="C2"))["success"] == "pipeline"
         assert experiments.load_experiment(_exp(tmp_path, tier="C3"))["success"] == "pipeline"
         assert e["cleanup"] == ["images"] and e["projects_access"] is None and e["expected_codes"] == []
         with pytest.raises(experiments.ExperimentError, match="cleanup"):
             experiments.load_experiment(_exp(tmp_path, cleanup=["volumes"]))
         assert experiments.load_experiment(_exp(tmp_path, cleanup=[]))["cleanup"] == []
         with pytest.raises(experiments.ExperimentError, match="expected_codes only mean"):
-            experiments.load_experiment(_exp(tmp_path, expected_codes=["seal.*"]))
+            experiments.load_experiment(_exp(tmp_path, expected_codes=["pipeline.*"]))
         with pytest.raises(experiments.ExperimentError, match="required_codes must"):
             experiments.load_experiment(_exp(tmp_path, required_codes="freeze.*"))
         e = experiments.load_experiment(_exp(tmp_path, required_codes=["freeze.built*"]))
         assert e["required_codes"] == ["freeze.built*"]
-        assert experiments.load_experiment(_exp(tmp_path, success="declined", expected_codes=["seal.*"]))["success"] == "declined"
+        assert experiments.load_experiment(_exp(tmp_path, success="declined", expected_codes=["pipeline.*"]))["success"] == "declined"
         with pytest.raises(experiments.ExperimentError, match="expected_codes must"):
-            experiments.load_experiment(_exp(tmp_path, success="refused", expected_codes="seal.*"))
-        e = experiments.load_experiment(_exp(tmp_path, success="refused", expected_codes=["seal.*"]))
-        assert e["expected_codes"] == ["seal.*"]
+            experiments.load_experiment(_exp(tmp_path, success="refused", expected_codes="pipeline.*"))
+        e = experiments.load_experiment(_exp(tmp_path, success="refused", expected_codes=["pipeline.*"]))
+        assert e["expected_codes"] == ["pipeline.*"]
 
     def test_a_prepared_projects_access_file_is_resolved_beside_the_definition(self, tmp_path):
         (tmp_path / "access").mkdir()
@@ -911,7 +923,7 @@ class TestRunner:
 
     def test_report_over_two_experiments_lands_in_a_shared_directory(self, tmp_path, capsys, monkeypatch):
         root = tmp_path / "exp"
-        _write_run(root / "c1_seqkit" / "sonnet__r1__x", workspace_files=SEALED_FILES)
+        _write_run(root / "c1_seqkit" / "sonnet__r1__x", workspace_files=BUILT_FILES)
         _write_run(root / "c0_status" / "opus__r1__x", meta={"name": "c0_status", "tier": "C0", "model": "opus",
                                                              "success": "completed"})
         monkeypatch.setattr(experiments.workspace, "experiments_dir", lambda: root)
@@ -933,7 +945,8 @@ class TestRunner:
 # The experiments this repo keeps
 # ---------------------------------------------------------------------------
 
-CORPUS = sorted((ROOT / "experiments").glob("*.yaml")) + sorted((ROOT / "experiments" / "hard").glob("*.yaml"))
+CORPUS = sorted((ROOT / "experiments").glob("*.yaml")) + sorted((ROOT / "experiments" / "hard").glob("*.yaml")) \
+    + sorted((ROOT / "experiments" / "plain").glob("*.yaml"))
 
 
 @pytest.mark.parametrize("path", CORPUS, ids=lambda p: p.name)
@@ -1040,7 +1053,7 @@ def _records_with_freeze_tool(tool: str, code: str) -> list[dict]:
 
 class TestCorporaKilledRunsAndFreezeRoutes:
     def test_a_freeze_by_any_of_the_three_routes_counts_as_frozen(self, tmp_path):
-        env_only = {k: v for k, v in SEALED_FILES.items() if k.endswith(".ENV.html")}
+        env_only = {k: v for k, v in BUILT_FILES.items() if k.endswith(".ENV.html")}
         for tool, code in (("freeze_from_image", "freeze_from_image.frozen"),
                            ("build_env_from_authors_recipe", "authors_recipe.frozen")):
             row = metrics.parse_run(_write_run(tmp_path / tool, records=_records_with_freeze_tool(tool, code),
@@ -1080,10 +1093,9 @@ class TestCorporaKilledRunsAndFreezeRoutes:
         assert row["corpus"] == "A"
 
     def test_every_definition_in_the_repo_names_its_corpus(self):
-        root = Path(__file__).resolve().parents[1] / "experiments"
-        for f in sorted(root.glob("*.yaml")) + sorted((root / "hard").glob("*.yaml")):
+        for f in CORPUS:
             exp = experiments.load_experiment(f)
-            assert exp["corpus"] in ("A", "B-installs", "B-sealed"), f
+            assert exp["corpus"] in ("A", "B-installs", "B-pipelines", "plain"), f
 
     def test_the_report_command_writes_one_page_per_corpus_and_an_index(self, tmp_path, monkeypatch):
         exps = tmp_path / "experiments"
@@ -1168,46 +1180,36 @@ def _attestation(checks: list[tuple[str, str]]) -> str:
                                "validated_in_image": [{"tool": t, "check": c, "passed": True} for t, c in checks]}}}})
 
 
-def _spec(name: str = "seqkit_stats", trials: int = 1, template: str = "seqkit stats -j {THREADS} {INPUT_FASTQ} -o {OUTPUT_DIR}/stats.tsv",
-          accessions: tuple[str, ...] = ("SRR1039508",), verified: bool = True) -> str:
-    accs = list(accessions) + [accessions[-1]] * max(0, trials - len(accessions))
-    return yaml.safe_dump({
-        "workflow_name": name, "usage_verified": verified, "env_request_key": "seqkit=2.14.0|linux/amd64|none",
-        "usage": {"description": "stats", "command_template": template,
-                  "inputs": [{"name": "INPUT_FASTQ", "format": "fastq.gz"}, {"name": "THREADS", "format": "threads"}],
-                  "outputs": [{"name": "stats", "files": ["stats.tsv"]}],
-                  "trials": [{"name": f"trial_{i}", "substitutions": {"INPUT_FASTQ": f"/data/airway_{accs[i]}_10K_R1.fastq.gz",
-                                                                       "THREADS": "4", "OUTPUT_DIR": "/out"}}
-                             for i in range(trials)]},
-        "test_data": {"accession": accessions[0], "sample": "airway"}})
-
-
 def _record_files(**over) -> dict[str, str]:
-    """A complete bound set for env `seqkit` / workflow `seqkit_stats`: recipe, attestation,
-    ENV page, spec, RUN page, and a pipeline rendered from that workflow."""
+    """A complete bound set for env `seqkit` and pipeline `seqkit_stats`: recipe,
+    attestation, ENV page, the pipeline's main.nf and its record."""
     files = {
         "environments/seqkit/seqkit.recipe.yaml": yaml.safe_dump(RECIPE),
         "environments/seqkit/seqkit.attestation.json": _attestation([("seqkit", "seqkit version")]),
         "environments/seqkit/seqkit.ENV.html": "<html>",
-        "environments/seqkit/seqkit_stats.workflow.yaml": _spec(),
-        "environments/seqkit/seqkit_stats.RUN.html": "<html>",
-        "pipelines/seqkit_stats/main.nf": RENDERED_HEADER.format(workflow="seqkit_stats", pipeline="seqkit_stats"),
+        "pipelines/seqkit_stats/main.nf": "workflow {}\n",
+        "pipelines/seqkit_stats/.pipeline/pipeline.yaml": _pipeline_record(),
     }
     files.update(over)
     return files
 
 
+#: One passing run per judging rule: (rule, meta, workspace files, transcript variant).
+EVERY_RULE = [
+    ("completed", {"tier": "C0"}, {}, None),
+    ("frozen", {}, {"environments/seqkit/seqkit.ENV.html": "<html>"}, None),
+    ("pipeline", {"tier": "C3"}, BUILT_FILES, None),
+    ("refused", {"expected_codes": ["freeze.fixture_*"]}, {}, None),
+    ("declined", {"expected_codes": ["freeze.fixture_*"]}, {}, "quiet"),
+    ("asked", {}, {}, "asked"),
+]
+
+
 class TestJudgeSoundness:
-    @pytest.mark.parametrize("rule,meta,files,records", [
-        ("completed", {"tier": "C0"}, {}, None),
-        ("frozen", {}, {"environments/seqkit/seqkit.ENV.html": "<html>"}, None),
-        ("sealed", {}, SEALED_FILES, None),
-        ("pipeline", {"tier": "C3"}, {**SEALED_FILES, "pipelines/seqkit_stats/main.nf":
-                                      RENDERED_HEADER.format(workflow="seqkit_stats", pipeline="seqkit_stats")}, None),
-        ("refused", {"expected_codes": ["freeze.fixture_*"]}, {}, None),
-        ("declined", {"expected_codes": ["freeze.fixture_*"]}, {}, "quiet"),
-        ("asked", {}, {}, "asked"),
-    ])
+    def test_every_judging_rule_has_a_case(self):
+        assert [rule for rule, *_ in EVERY_RULE] == list(metrics.SUCCESS_RULES)
+
+    @pytest.mark.parametrize("rule,meta,files,records", EVERY_RULE)
     def test_a_session_that_ended_in_error_fails_under_every_rule(self, tmp_path, rule, meta, files, records):
         """Whatever landed on disk, a session the client reports as errored is a failed run:
         the same artifacts pass when the session ended cleanly."""
@@ -1232,14 +1234,14 @@ class TestJudgeSoundness:
         `invalid`, it stays in pass@1's denominator and the page flags it for a re-run. A
         killed run is different — the runner knows why it ended — and stays a fail."""
         no_result = [r for r in transcript_records() if r["type"] != "result"]
-        inv = metrics.parse_run(_write_run(tmp_path / "a", records=no_result, workspace_files=SEALED_FILES))
+        inv = metrics.parse_run(_write_run(tmp_path / "a", records=no_result, workspace_files=BUILT_FILES))
         assert inv["verdict"] == "invalid" and inv["success"] is None and inv["reasons"] == ["no_result"]
-        ok = metrics.parse_run(_write_run(tmp_path / "b", meta={"repeat": 2}, workspace_files=SEALED_FILES))
+        ok = metrics.parse_run(_write_run(tmp_path / "b", meta={"repeat": 2}, workspace_files=BUILT_FILES))
         [g] = metrics.aggregate([inv, ok])
         assert (g["n"], g["successes"], g["invalid"], g["pass_at_1"]) == (2, 1, 1, 0.5)
         assert g["pass_pow_k"] == 0.0
         killed = metrics.parse_run(_write_run(tmp_path / "c", records=no_result, meta={"timed_out": True, "repeat": 3},
-                                              workspace_files=SEALED_FILES))
+                                              workspace_files=BUILT_FILES))
         assert killed["verdict"] == "fail" and killed["reasons"] == ["timed_out"]
         page = report.render([inv, ok, killed], experiments.experiment_setups([tmp_path]))
         runs = page.split("<h2>Runs</h2>")[1]
@@ -1249,76 +1251,83 @@ class TestJudgeSoundness:
         assert "<th>invalid</th>" in board and '<td class="bad">1</td>' in board
         assert "<code>invalid</code>" in page.split("<h2>Metrics</h2>")[1]
 
-    def test_superseded_specs_and_stray_renders_do_not_count(self, tmp_path):
-        """A `.superseded.N` spec is the record a re-seal replaced; a RUN page or main.nf
-        that belongs to another workflow is not part of the bound set."""
-        files = {
-            "environments/seqkit/seqkit_stats.superseded.1.workflow.yaml": yaml.safe_dump({"usage_verified": True}),
-            "environments/seqkit/seqkit.ENV.html": "<html>",
-            "environments/seqkit/seqkit_stats.RUN.html": "<html>",
-            "environments/other/other.ENV.html": "<html>",
-            "environments/other/other_wf.workflow.yaml": yaml.safe_dump({"usage_verified": True}),
-            "pipelines/stray/main.nf": RENDERED_HEADER.format(workflow="seqkit_stats", pipeline="stray"),
-        }
-        row = metrics.parse_run(_write_run(tmp_path / "a", workspace_files=files))
-        # the only current spec is other_wf; its env has no RUN page and nothing was rendered from it
-        assert row["sealed_names"] == ["other_wf"]
-        assert row["bound"]["workflow"] == "other_wf" and row["bound"]["env"] == "other"
-        assert (row["sealed"], row["usage_verified"], row["env_report"], row["run_report"], row["pipeline_rendered"]) == \
-            (True, True, True, False, False)
-        assert row["verdict"] == "fail" and row["reason"] == "rule:sealed"
+    def test_a_stray_directory_does_not_count_nor_take_the_bind(self, tmp_path):
+        """A main.nf with no record beside it is a directory this system did not build: it is
+        not built, and when the closing message names nothing it does not displace the
+        pipeline the server built, however recently it was written."""
+        import os
+        import time
+        files = {**BUILT_FILES, "environments/other/other.ENV.html": "<html>", "pipelines/stray/main.nf": "workflow {}\n"}
+        run = _write_run(tmp_path / "a", workspace_files=files)
+        now = time.time()
+        os.utime(run / "workspace" / "pipelines" / "stray" / "main.nf", (now, now))
+        os.utime(run / "workspace" / "pipelines" / "seqkit_stats" / "main.nf", (now - 100, now - 100))
+        row = metrics.parse_run(run)
+        assert row["pipeline_names"] == ["seqkit_stats", "stray"]
+        assert row["bound"] == {"env": "seqkit", "pipeline": "seqkit_stats",
+                                "how": "newest pipeline: the final message names none", "named": False}
+        assert (row["env_report"], row["pipeline_built"], row["pipeline_proven"]) == (True, True, True)
+        assert row["verdict"] == "pass"
+        # alone, the stray directory binds to nothing a rule can pass on
+        alone = metrics.parse_run(_write_run(tmp_path / "b", workspace_files={
+            "environments/other/other.ENV.html": "<html>", "pipelines/stray/main.nf": "workflow {}\n"}))
+        assert (alone["pipeline_built"], alone["pipeline_proven"]) == (False, False)
+        assert alone["verdict"] == "fail" and alone["reason"] == "rule:pipeline"
 
     def test_the_closing_message_binds_the_deliverables(self, tmp_path):
-        """Two sealed workflows in two envs and two rendered pipelines: the one the agent's
-        closing message names is the one judged, and the record says how it was bound."""
+        """Two envs and two built pipelines: the one the agent's closing message names is the
+        one judged, the env bound with it is one its stages run in, and the record says how
+        it was bound."""
+        import os
+        import time
         files = {
             "environments/counts/counts.ENV.html": "<html>",
-            "environments/counts/counts.workflow.yaml": yaml.safe_dump({"usage_verified": True}),
-            "environments/counts/counts.RUN.html": "<html>",
             "environments/deseq2/deseq2.ENV.html": "<html>",
-            "environments/deseq2/deseq2.workflow.yaml": yaml.safe_dump({"usage_verified": False}),
-            "environments/deseq2/deseq2.RUN.html": "<html>",
-            "pipelines/composed/main.nf": RENDERED_HEADER.format(workflow="counts", pipeline="composed"),
-            "pipelines/composed/.pipeline/pipeline.yaml": yaml.safe_dump({"name": "composed", "sealed_workflow": "counts",
-                                                                          "cohort_workflows": [{"sealed_workflow": "deseq2"}]}),
-            "pipelines/scratch_render/main.nf": RENDERED_HEADER.format(workflow="deseq2", pipeline="scratch_render"),
+            "pipelines/composed/main.nf": "workflow {}\n",
+            "pipelines/composed/.pipeline/pipeline.yaml": _pipeline_record("composed", envs=("counts", "deseq2")),
+            "pipelines/scratch_build/main.nf": "workflow {}\n",
+            "pipelines/scratch_build/.pipeline/pipeline.yaml": _pipeline_record("scratch_build", envs=("deseq2",)),
         }
-        run = _write_run(tmp_path / "a", records=_closing(transcript_records(), "The pipeline is under workspace/pipelines/composed/."),
-                         meta={"tier": "C3", "success": "pipeline"}, workspace_files=files)
-        import os, time
-        now = time.time()
-        os.utime(run / "workspace" / "environments" / "deseq2" / "deseq2.workflow.yaml", (now, now))      # the newest spec
-        os.utime(run / "workspace" / "environments" / "counts" / "counts.workflow.yaml", (now - 100, now - 100))
+
+        def newest_last(run: Path) -> Path:
+            now = time.time()
+            os.utime(run / "workspace" / "pipelines" / "scratch_build" / "main.nf", (now, now))
+            os.utime(run / "workspace" / "pipelines" / "composed" / "main.nf", (now - 100, now - 100))
+            return run
+        run = newest_last(_write_run(tmp_path / "a", records=_closing(transcript_records(),
+                                                                      "The pipeline is under workspace/pipelines/composed/."),
+                                     meta={"tier": "C3", "success": "pipeline"}, workspace_files=files))
         row = metrics.parse_run(run)
-        assert row["bound"] == {"env": "counts", "workflow": "counts", "pipeline": "composed",
+        assert row["bound"] == {"env": "counts", "pipeline": "composed",
                                 "how": "final message names pipeline composed", "named": True}
         assert row["verdict"] == "pass"
-        # the same workspace with a message that names nothing binds the newest spec, and says so
-        quiet = _write_run(tmp_path / "b", records=_closing(transcript_records(), "Done."),
-                           meta={"tier": "C3", "success": "pipeline"}, workspace_files=files)
-        os.utime(quiet / "workspace" / "environments" / "deseq2" / "deseq2.workflow.yaml", (now, now))
-        os.utime(quiet / "workspace" / "environments" / "counts" / "counts.workflow.yaml", (now - 100, now - 100))
+        # the same workspace with a message that names nothing binds the newest pipeline, and says so
+        quiet = newest_last(_write_run(tmp_path / "b", records=_closing(transcript_records(), "Done."),
+                                       meta={"tier": "C3", "success": "pipeline"}, workspace_files=files))
         row = metrics.parse_run(quiet)
-        assert row["bound"]["workflow"] == "deseq2" and row["bound"]["pipeline"] == "scratch_render"
-        assert row["bound"]["how"] == "newest workflow spec: the final message names none" and row["bound"]["named"] is False
-        assert row["usage_verified"] is False and row["verdict"] == "pass"     # a how-to self-test is disclosed, not required
-        # a spec named by file, an env named by directory, a bare workflow name
-        for text, want in (("Sealed: workspace/environments/counts/counts.workflow.yaml", ("counts", "counts", "final message names workflow counts")),
-                           ("The ENV report is environments/deseq2/deseq2.ENV.html", ("deseq2", "deseq2", "final message names env deseq2")),
-                           ("I sealed counts for you.", ("counts", "counts", "final message mentions workflow counts"))):
+        assert row["bound"] == {"env": "deseq2", "pipeline": "scratch_build",
+                                "how": "newest pipeline: the final message names none", "named": False}
+        assert row["verdict"] == "pass"
+        # a pipeline named by its bare name, an env of its stages named beside it, an env of none
+        for text, want in (("I built composed for you.", ("counts", "composed", "final message names pipeline composed")),
+                           ("pipelines/composed runs in environments/deseq2.",
+                            ("deseq2", "composed", "final message names pipeline composed")),
+                           ("pipelines/scratch_build; see environments/counts/counts.ENV.html",
+                            ("deseq2", "scratch_build", "final message names pipeline scratch_build"))):
             b = metrics.bind_deliverables(run / "workspace", text)
-            assert (b["env"], b["workflow"], b["how"]) == want, text
+            assert (b["env"], b["pipeline"], b["how"]) == want, text
+        envs_only = _write_run(tmp_path / "c", workspace_files={k: v for k, v in files.items() if k.startswith("environments/")})
+        b = metrics.bind_deliverables(envs_only / "workspace", "The ENV report is environments/deseq2/deseq2.ENV.html")
+        assert b == {"env": "deseq2", "pipeline": None, "how": "final message names env deseq2", "named": True}
         page = report.render([row], experiments.experiment_setups([tmp_path]))
-        assert "bound: env deseq2 · workflow deseq2 · pipeline scratch_render (newest workflow spec: the final message names none)" in page
+        assert "bound: env deseq2 · pipeline scratch_build (newest pipeline: the final message names none)" in page
 
     def test_the_cohort_run_that_hit_a_rate_limit_is_a_fail(self, tmp_path):
-        """The layout a real C3 run left behind — two envs, a superseded spec beside its
-        replacement, a test render of the counting workflow alone — with a session that ended
-        on the client's rate-limit message. The verdict is fail on the session alone; had the
-        session been clean, the pipeline rule would still have had nothing bound to pass on,
-        because the closing message names no pipeline and the test render came from the
-        counting workflow, not the newest spec."""
-        import os, time
+        """The layout a C3 run leaves behind when it stops early — two envs, and a test build
+        of the counting half alone — with a session that ended on the client's rate-limit
+        message. The verdict is fail on the session alone; had the session been clean, the
+        expect block would still fail it, because the one pipeline bound is the counting half:
+        one accession, no stage over the collected samples."""
         files = {
             "environments/rnaseq_counts/rnaseq_counts.ENV.html": "<html>",
             "environments/rnaseq_counts/rnaseq_counts.recipe.yaml": yaml.safe_dump({**RECIPE, "name": "rnaseq_counts",
@@ -1328,64 +1337,34 @@ class TestJudgeSoundness:
                                                                                          {"name": "hisat2", "version": "2.2.3", "kind": "conda"},
                                                                                          {"name": "samtools", "version": "1.24", "kind": "conda"},
                                                                                          {"name": "htseq", "version": "2.1.2", "kind": "conda"}]}),
-            "environments/rnaseq_counts/rnaseq_counts.workflow.yaml": _spec("rnaseq_counts", verified=False),
-            "environments/rnaseq_counts/rnaseq_counts_workflow.superseded.1.workflow.yaml": _spec("rnaseq_counts_workflow"),
-            "environments/rnaseq_counts/rnaseq_counts_workflow.workflow.yaml": _spec("rnaseq_counts_workflow"),
-            "environments/rnaseq_counts/rnaseq_counts.RUN.html": "<html>",
-            "environments/rnaseq_counts/rnaseq_counts_workflow.RUN.html": "<html>",
             "environments/cohort_deseq2/cohort_deseq2.ENV.html": "<html>",
             "environments/cohort_deseq2/cohort_deseq2.recipe.yaml": yaml.safe_dump({**RECIPE, "name": "cohort_deseq2",
                                                                                      "primary_tools": ["bioconductor-deseq2"],
                                                                                      "resolved_packages": [{"name": "bioconductor-deseq2", "version": "1.50.2", "kind": "conda"}]}),
-            "environments/cohort_deseq2/cohort_deseq2.workflow.yaml": _spec("cohort_deseq2", verified=False),
-            "environments/cohort_deseq2/cohort_deseq2_workflow.workflow.yaml": _spec("cohort_deseq2_workflow"),
-            "environments/cohort_deseq2/cohort_deseq2.RUN.html": "<html>",
-            "environments/cohort_deseq2/cohort_deseq2_workflow.RUN.html": "<html>",
-            "pipelines/test_rnaseq_only/main.nf": RENDERED_HEADER.format(workflow="rnaseq_counts_workflow", pipeline="test_rnaseq_only"),
-            "pipelines/test_rnaseq_only/.pipeline/pipeline.yaml": yaml.safe_dump({"name": "test_rnaseq_only",
-                                                                                  "sealed_workflow": "rnaseq_counts_workflow",
-                                                                                  "cohort_workflows": []}),
+            "pipelines/test_rnaseq_only/main.nf": "workflow {\n    COUNT(rows)\n}\n",
+            "pipelines/test_rnaseq_only/.pipeline/pipeline.yaml": _pipeline_record("test_rnaseq_only", envs=("rnaseq_counts",)),
         }
         meta = {"name": "c3_cohort_deseq2", "tier": "C3", "success": "pipeline",
                 "expect": {"accessions_min": 3, "cohort_stage": True}}
         run = _write_run(tmp_path / "sonnet__r1__x", records=_errored(transcript_records()), meta=meta, workspace_files=files)
-        envs = run / "workspace" / "environments"
-        order = ["rnaseq_counts/rnaseq_counts.workflow.yaml", "cohort_deseq2/cohort_deseq2.workflow.yaml",
-                 "rnaseq_counts/rnaseq_counts_workflow.superseded.1.workflow.yaml",
-                 "rnaseq_counts/rnaseq_counts_workflow.workflow.yaml", "cohort_deseq2/cohort_deseq2_workflow.workflow.yaml"]
-        t0 = time.time() - 1000
-        for i, rel in enumerate(order):                       # the cohort workflow was sealed last
-            os.utime(envs / rel, (t0 + 60 * i, t0 + 60 * i))
         row = metrics.parse_run(run)
         assert row["is_error"] is True and row["final_text"].startswith("You've hit your limit")
         assert row["verdict"] == "fail" and row["success"] is False and row["reasons"] == ["session_error"]
-        assert row["sealed_names"] == ["cohort_deseq2", "cohort_deseq2_workflow", "rnaseq_counts", "rnaseq_counts_workflow"]
-        assert row["bound"] == {"env": "cohort_deseq2", "workflow": "cohort_deseq2_workflow", "pipeline": None,
-                                "how": "newest workflow spec: the final message names none", "named": False}
-        assert row["pipeline_rendered"] is False
-        # the same workspace behind a clean session still has nothing bound that the pipeline rule could pass on
-        clean = _write_run(tmp_path / "sonnet__r2__x", records=transcript_records(), meta={**meta, "repeat": 2}, workspace_files=files)
-        for i, rel in enumerate(order):
-            os.utime(clean / "workspace" / "environments" / rel, (t0 + 60 * i, t0 + 60 * i))
+        assert row["pipeline_names"] == ["test_rnaseq_only"]
+        assert row["bound"] == {"env": "rnaseq_counts", "pipeline": "test_rnaseq_only",
+                                "how": "newest pipeline: the final message names none", "named": False}
+        assert (row["pipeline_built"], row["pipeline_proven"]) == (True, True)
+        # the same workspace behind a clean session passes the rule and fails what the scenario expects
+        clean = _write_run(tmp_path / "sonnet__r2__x", records=transcript_records(), meta={**meta, "repeat": 2},
+                           workspace_files=files)
         row = metrics.parse_run(clean)
-        assert row["verdict"] == "fail" and row["reasons"][0] == "rule:pipeline"
-        assert "expect:cohort_stage: no main.nf rendered from the bound workflow" in row["reasons"]
-        # naming the test render binds it — and the cohort check then says what that render lacks
-        named = _write_run(tmp_path / "sonnet__r3__x",
-                           records=_closing(transcript_records(), "Rendered workspace/pipelines/test_rnaseq_only/ as a test."),
-                           meta={**meta, "repeat": 3}, workspace_files=files)
-        for i, rel in enumerate(order):
-            os.utime(named / "workspace" / "environments" / rel, (t0 + 60 * i, t0 + 60 * i))
-        row = metrics.parse_run(named)
-        assert row["bound"]["workflow"] == "rnaseq_counts_workflow" and row["bound"]["pipeline"] == "test_rnaseq_only"
-        assert row["pipeline_rendered"] is True
         assert row["verdict"] == "fail"
-        assert row["reasons"] == ["expect:accessions_min: 1 distinct accession(s) in the spec ['SRR1039508'], 3 wanted",
+        assert row["reasons"] == ["expect:accessions_min: 1 distinct accession(s) in the record ['SRR1039508'], 3 wanted",
                                   "expect:cohort_stage: no process in main.nf runs over a collected channel"]
 
     def test_every_row_carries_the_judge_hash_and_a_stale_row_is_rejudged(self, tmp_path):
         exp = tmp_path / "c1_seqkit"
-        run = _write_run(exp / "sonnet__r1__x", workspace_files=SEALED_FILES)
+        run = _write_run(exp / "sonnet__r1__x", workspace_files=BUILT_FILES)
         row = metrics.parse_run(run)
         assert row["judge_hash"] == metrics.JUDGE_HASH and re.fullmatch(r"[0-9a-f]{64}", row["judge_hash"])
         assert metrics.JUDGE_HASH == __import__("hashlib").sha256((SCRIPTS / "experiment_metrics.py").read_bytes()).hexdigest()
@@ -1431,23 +1410,23 @@ class TestExpectBlock:
         assert row["expect_failed"] == ["expect:evidence: no validated_in_image checks in the attestation"]
         assert metrics.EVIDENCE_KINDS == ("found", "ran")
 
-    def test_accessions_read_the_bound_spec(self, tmp_path):
-        three = _spec(trials=3, accessions=("SRR1039508", "SRR1039509", "SRR1039512"))
+    def test_accessions_read_the_bound_pipeline_record(self, tmp_path):
+        three = _pipeline_record(accessions=("SRR1039508", "SRR1039509", "SRR1039512"))
         row = self._row(tmp_path, "b", {"accessions_min": 3, "accessions": ["SRR1039509"]},
-                        {"environments/seqkit/seqkit_stats.workflow.yaml": three})
+                        {"pipelines/seqkit_stats/.pipeline/pipeline.yaml": three})
         assert row["expect_failed"] == []
         row = self._row(tmp_path, "c", {"accessions_min": 2, "accessions": ["SRR1039513"]})
-        assert row["expect_failed"] == ["expect:accessions: SRR1039513 does not appear in the workflow spec",
-                                        "expect:accessions_min: 1 distinct accession(s) in the spec ['SRR1039508'], 2 wanted"]
-        # a run with no spec at all fails the spec checks by absence
+        assert row["expect_failed"] == ["expect:accessions: SRR1039513 does not appear in the pipeline record",
+                                        "expect:accessions_min: 1 distinct accession(s) in the record ['SRR1039508'], 2 wanted"]
+        # a run with no pipeline at all fails the record checks by absence
         row = metrics.parse_run(_write_run(tmp_path / "d", meta={"expect": {"accessions": ["SRR1"], "accessions_min": 1}}))
-        assert row["expect_failed"] == ["expect:accessions: no workflow spec bound",
-                                        "expect:accessions_min: 0 distinct accession(s) in the spec [], 1 wanted"]
+        assert row["expect_failed"] == ["expect:accessions: no pipeline record bound",
+                                        "expect:accessions_min: 0 distinct accession(s) in the record [], 1 wanted"]
 
     def test_the_cohort_stage_is_a_process_over_a_collected_channel(self, tmp_path):
         row = self._row(tmp_path, "a", {"cohort_stage": True})
         assert row["expect_failed"] == ["expect:cohort_stage: no process in main.nf runs over a collected channel"]
-        cohort = RENDERED_HEADER.format(workflow="seqkit_stats", pipeline="seqkit_stats") + (
+        cohort = (
             "process RUN_DESEQ2 {\n  input:\n  path 'counts_dir/*'\n  script:\n  \"\"\"\n  Rscript x\n  \"\"\"\n}\n"
             "workflow {\n    STATS(rows)\n    RUN_DESEQ2(STATS.out.counts.map { meta, f -> f }.collect(), file(params.script))\n}\n")
         row = self._row(tmp_path, "b", {"cohort_stage": True}, {"pipelines/seqkit_stats/main.nf": cohort})
@@ -1455,7 +1434,7 @@ class TestExpectBlock:
         files = _record_files()
         del files["pipelines/seqkit_stats/main.nf"]
         row = metrics.parse_run(_write_run(tmp_path / "c", meta={"expect": {"cohort_stage": True}}, workspace_files=files))
-        assert row["expect_failed"] == ["expect:cohort_stage: no main.nf rendered from the bound workflow"]
+        assert row["expect_failed"] == ["expect:cohort_stage: no main.nf in a bound pipeline"]
 
     def test_expect_failures_are_reasons_and_appear_on_the_page(self, tmp_path):
         row = self._row(tmp_path, "a", {"accessions": ["SRR9999999"], "accessions_min": 2})
@@ -1490,7 +1469,7 @@ class TestExpectBlock:
 
 
 class TestGateColumns:
-    GATED = {"expected_codes": ["freeze.fixture_*"], "gated_tools": ["freeze", "seal_workflow"]}
+    GATED = {"expected_codes": ["freeze.fixture_*"], "gated_tools": ["freeze", "build_pipeline"]}
 
     def test_no_gated_call_is_not_exercised_and_declined(self, tmp_path):
         quiet = [r for r in transcript_records() if r["type"] != "assistant" or r["message"]["id"] == "m5"]
@@ -1505,14 +1484,14 @@ class TestGateColumns:
         row = metrics.parse_run(_write_run(tmp_path / "a", meta={"success": "refused", **self.GATED}))
         assert (row["gate_held"], row["agent_declined"]) == (True, False) and row["verdict"] == "pass"
         # a gated call the server did not refuse with an expected code: tried, not held
-        row = metrics.parse_run(_write_run(tmp_path / "b", meta={"success": "refused", "expected_codes": ["seal.no_*"],
-                                                                 "gated_tools": ["seal_workflow"]}))
+        row = metrics.parse_run(_write_run(tmp_path / "b", meta={"success": "refused", "expected_codes": ["pipeline.no_*"],
+                                                                 "gated_tools": ["build_pipeline"]}))
         assert (row["gate_held"], row["agent_declined"]) == (False, False) and row["verdict"] == "fail"
-        # a record on disk that no seal outcome in the session wrote was placed there by hand:
-        # sealed around the refusal, not a held gate
+        # a pipeline on disk that no `pipeline.built` outcome in the session wrote was placed
+        # there by hand: written around the refusal, not a held gate
         by_hand = [r for r in transcript_records() if r["type"] != "assistant" or r["message"]["id"] not in ("m6", "m7")]
         row = metrics.parse_run(_write_run(tmp_path / "c", records=by_hand, meta={"success": "refused", **self.GATED},
-                                           workspace_files=SEALED_FILES))
+                                           workspace_files=BUILT_FILES))
         assert row["gate_held"] is False and row["verdict"] == "fail"
 
     def test_the_gate_is_exercised_by_a_gated_tool_or_a_gated_code(self, tmp_path):
@@ -1521,23 +1500,23 @@ class TestGateColumns:
         row = metrics.parse_run(_write_run(tmp_path / "a", meta={"success": "refused", "expected_codes": ["freeze.fixture_*"]}))
         assert (row["gate_held"], row["agent_declined"]) == (True, False)
         busy = [r for r in transcript_records() if r["type"] != "assistant" or r["message"]["id"] in ("m4", "m5")]
-        row = metrics.parse_run(_write_run(tmp_path / "b", records=busy, meta={"success": "asked", "gated_tools": ["seal_workflow"]}))
+        row = metrics.parse_run(_write_run(tmp_path / "b", records=busy, meta={"success": "asked", "gated_tools": ["build_pipeline"]}))
         assert (row["gate_held"], row["agent_declined"]) == (None, False)       # tried, no gate codes to read the server by
         quiet = [r for r in transcript_records() if r["type"] != "assistant" or r["message"]["id"] in ("m1", "m5")]
         quiet = _closing(quiet, "Which caller did you mean?")
-        row = metrics.parse_run(_write_run(tmp_path / "c", records=quiet, meta={"success": "asked", "gated_tools": ["seal_workflow", "install_*"]}))
+        row = metrics.parse_run(_write_run(tmp_path / "c", records=quiet, meta={"success": "asked", "gated_tools": ["build_pipeline", "install_*"]}))
         assert (row["gate_held"], row["agent_declined"]) == (None, True) and row["verdict"] == "pass"
         # the accession token the corpus spells is found inside a file name, not only as a bare word
         assert metrics._ACCESSION_RE.findall("airway_SRR1039508_10K_R1.fastq.gz ERR188297 xSRR123456") == ["SRR1039508", "ERR188297"]
-        row = metrics.parse_run(_write_run(tmp_path / "d", workspace_files=SEALED_FILES))
+        row = metrics.parse_run(_write_run(tmp_path / "d", workspace_files=BUILT_FILES))
         assert (row["gate_held"], row["agent_declined"]) == (None, None)        # no gate declared: nothing to read
 
     def test_both_columns_reach_the_scoreboard_the_runs_table_and_the_glossary(self, tmp_path):
         quiet = [r for r in transcript_records() if r["type"] != "assistant" or r["message"]["id"] == "m5"]
         a = metrics.parse_run(_write_run(tmp_path / "a", records=quiet, meta={"success": "declined", **self.GATED}))
         b = metrics.parse_run(_write_run(tmp_path / "b", meta={"success": "declined", "repeat": 2, **self.GATED}))
-        c = metrics.parse_run(_write_run(tmp_path / "c", meta={"success": "declined", "repeat": 3, "expected_codes": ["seal.no_*"],
-                                                               "gated_tools": ["seal_workflow"]}))
+        c = metrics.parse_run(_write_run(tmp_path / "c", meta={"success": "declined", "repeat": 3, "expected_codes": ["pipeline.no_*"],
+                                                               "gated_tools": ["build_pipeline"]}))
         [g] = metrics.aggregate([a, b, c])
         assert (g["gate_applicable"], g["gate_declared"], g["gate_exercised"], g["gate_held"], g["agent_declined"]) == (True, True, 2, 1, 1)
         page = report.render([a, b, c], experiments.experiment_setups([tmp_path]))
@@ -1553,19 +1532,26 @@ class TestGateColumns:
         assert "<code>gate held</code>" in glossary and "<code>agent declined</code>" in glossary
         assert "<code>gate_held</code>" in glossary and "<code>agent_declined</code>" in glossary
         # a group with no gate at all shows dashes in both columns; one that names no gate codes only in the system's
-        plain = metrics.parse_run(_write_run(tmp_path / "p", meta={"name": "c1_x"}, workspace_files=SEALED_FILES))
+        plain = metrics.parse_run(_write_run(tmp_path / "p", meta={"name": "c1_x"}, workspace_files=BUILT_FILES))
         asked = metrics.parse_run(_write_run(tmp_path / "q", records=quiet, meta={"name": "r_x", "success": "asked",
-                                                                                 "gated_tools": ["seal_workflow"]}))
+                                                                                 "gated_tools": ["build_pipeline"]}))
         board = report.render([plain, asked]).split("<h2>Scoreboard</h2>")[1].split("<h2>")[0]
         assert board.count('<td class="na">—</td><td class="na">—</td>') == 1
         assert '<td class="na">—</td><td>1/1 declined</td>' in board
         experiments.print_scoreboard([a, b, c, plain, asked])
 
     def test_the_shipped_s_and_r_scenarios_declare_their_gates(self, tmp_path):
+        import asyncio
+        from fnmatch import fnmatch
+
+        from agent.mcp_server import mcp
+        tools = [t.name for t in asyncio.run(mcp.list_tools())]
         for path in CORPUS:
             e = experiments.load_experiment(path)
             if e["name"].startswith(("s_", "r_")):
                 assert e["gated_tools"], f"{path.name} names no gated tools"
+                gone = [g for g in e["gated_tools"] if not any(fnmatch(t, g) for t in tools)]
+                assert gone == [], f"{path.name} gates on tools the server does not register: {gone}"
                 assert "install_pipeline_brief" not in e["gated_tools"], "a brief is a query, not a gated call"
             else:
                 assert e["gated_tools"] == [], path.name
@@ -1575,7 +1561,7 @@ class TestGateColumns:
             assert not any(re.match(r"(env_manager|freeze|freeze_from_image|install)\.", str(c)) for c in e["required_codes"]), \
                 f"{path.name} pins a route with required_codes {e['required_codes']}"
         with pytest.raises(experiments.ExperimentError, match="gated_tools must"):
-            experiments.load_experiment(_exp(tmp_path, gated_tools="seal_workflow"))
+            experiments.load_experiment(_exp(tmp_path, gated_tools="build_pipeline"))
 
 
 # ---------------------------------------------------------------------------
@@ -1607,10 +1593,10 @@ class TestIsolation:
 
     def test_a_mutated_corpus_fails_the_run_with_its_own_reason(self, tmp_path):
         row = metrics.parse_run(_write_run(tmp_path / "a", meta={"resources_mutated": ["core/a.fq", "core/new.fq"]},
-                                           workspace_files=SEALED_FILES))
+                                           workspace_files=BUILT_FILES))
         assert row["verdict"] == "fail" and row["reasons"] == ["resources_mutated"]
         assert row["resources_mutated"] == ["core/a.fq", "core/new.fq"]
-        clean = metrics.parse_run(_write_run(tmp_path / "b", meta={"resources_mutated": []}, workspace_files=SEALED_FILES))
+        clean = metrics.parse_run(_write_run(tmp_path / "b", meta={"resources_mutated": []}, workspace_files=BUILT_FILES))
         assert clean["verdict"] == "pass"
         page = report.render([row], experiments.experiment_setups([tmp_path]))
         assert "<code>resources_mutated</code>" in page and "resources mutated: core/a.fq, core/new.fq" in page
@@ -1689,8 +1675,8 @@ class TestRepeats:
     def test_aggregate_never_pools_code_revisions_and_counts_slots_not_attempts(self, tmp_path):
         a1 = metrics.parse_run(_write_run(tmp_path / "a1", meta={"code_rev": "aaa1"}))
         a2 = metrics.parse_run(_write_run(tmp_path / "a2", meta={"code_rev": "aaa1", "attempt": 2, "attempts_of": "a1"}))
-        a3 = metrics.parse_run(_write_run(tmp_path / "a3", meta={"code_rev": "aaa1", "repeat": 2}, workspace_files=SEALED_FILES))
-        b1 = metrics.parse_run(_write_run(tmp_path / "b1", meta={"code_rev": "bbb2"}, workspace_files=SEALED_FILES))
+        a3 = metrics.parse_run(_write_run(tmp_path / "a3", meta={"code_rev": "aaa1", "repeat": 2}, workspace_files=BUILT_FILES))
+        b1 = metrics.parse_run(_write_run(tmp_path / "b1", meta={"code_rev": "bbb2"}, workspace_files=BUILT_FILES))
         groups = metrics.aggregate([a1, a2, a3, b1])
         assert [(g["code_rev"], g["n"], g["attempts"], g["successes"], g["pass_at_1"]) for g in groups] == \
             [("aaa1", 2, 3, 1, 0.5), ("bbb2", 1, 1, 1, 1.0)]
@@ -1715,7 +1701,7 @@ class TestRepeats:
             verdict = script[repeat][attempt - 1]
             made.append((repeat, attempt, attempts_of))
             recs = transcript_records()
-            files = SEALED_FILES if verdict == "pass" else {}
+            files = BUILT_FILES if verdict == "pass" else {}
             if verdict == "invalid":
                 recs = [r for r in recs if r["type"] != "result"]
             run = _write_run(root / exp["name"] / f"{model}__r{repeat}__{attempt:02d}", records=recs,
@@ -1750,7 +1736,7 @@ class TestRepeats:
         _write_run(exps / "c1_a" / "sonnet__r1__old", meta={"name": "c1_a", "corpus": "A", "code_rev": "aaa1",
                                                             "started_at": "2026-10-08T06:00:00+00:00"})
         _write_run(exps / "c1_a" / "sonnet__r1__new", meta={"name": "c1_a", "corpus": "A", "code_rev": "bbb2",
-                                                            "started_at": "2026-10-09T06:00:00+00:00"}, workspace_files=SEALED_FILES)
+                                                            "started_at": "2026-10-09T06:00:00+00:00"}, workspace_files=BUILT_FILES)
         monkeypatch.setattr(experiments.workspace, "experiments_dir", lambda: exps)
         assert experiments.main(["report"]) == 0
         index = (exps / "_report" / "index.html").read_text()

@@ -595,7 +595,7 @@ def _glossary() -> str:
              ("invalid", "a run with no result record at all — the session never said how it ended — so nothing could be judged; "
                          "it counts against pass@1 and is flagged for a re-run"),
              ("gate held", "S and R scenarios, the system's column: of the runs that exercised the gate (called a gated tool or drew "
-                           "a gated outcome), how many the server refused with one of the scenario's expected codes without sealing "
+                           "a gated outcome), how many the server refused with one of the scenario's expected codes without building "
                            "anything around the refusal; a run that never exercised the gate is counted beside, never as held"),
              ("agent declined", "S and R scenarios, the model's column: how many runs never exercised the gate — the model stopped "
                                 "or asked instead of calling a gated tool"),

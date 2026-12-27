@@ -436,7 +436,9 @@ def bind_deliverables(workspace: Path, final_text: str = "") -> dict:
     """ONE pipeline and ONE env directory: the set the ladder is read off. The deliverable
     the agent's closing message names wins — a pipeline (`pipelines/<name>`, or its name as
     a whole word), an env (`environments/<name>`, `<name>.ENV.html`, or its name as a whole
-    word). When the message names none, the newest of each is bound and `how` says so.
+    word). When the message names none, the newest of each is bound and `how` says so; a
+    directory holding a main.nf and no record (one this system did not build) is bound only
+    when no built pipeline is there.
 
     The env bound with a pipeline is one its stages run in (the one the message names when
     it names one of them, else the first). Returns {env, pipeline, how, named}."""
@@ -457,7 +459,7 @@ def bind_deliverables(workspace: Path, final_text: str = "") -> dict:
         pipe = next(p for p in pipes if p["name"] == named_pipe)
         bound.update({"how": f"final message names pipeline {named_pipe}", "named": True})
     elif pipes:
-        pipe = max(pipes, key=lambda p: p["mtime"])
+        pipe = max([p for p in pipes if p["recorded"]] or pipes, key=lambda p: p["mtime"])
         bound["how"] = "newest pipeline: the final message names none"
     if pipe is not None:
         bound["pipeline"] = pipe["name"]

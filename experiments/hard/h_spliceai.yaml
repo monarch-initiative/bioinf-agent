@@ -1,20 +1,18 @@
 # H — a PyPI tool whose runtime is a deep-learning stack and whose input must be matched by
 # the genome sequence it is given: the phenopacket's variant is not on chr22, so the core
-# slice cannot annotate it and the genome it needs is a reference database the record
-# verifies. Judged by the `sealed` rule: a frozen image in which spliceai provably ran, and
-# a workflow sealed around a validated run; the route and the how-to's slot names are not
-# judged. Trips left to the reader: the genome fetched outside the record (an orphan
-# to I8), a TensorFlow build that cannot run in the shipped image, the annotation "proven" on
-# a VCF SpliceAI wrote without annotating.
-corpus: B-sealed
+# slice cannot annotate it and the genome it needs has to be fetched. Judged by the
+# `pipeline` rule: a frozen image in which spliceai provably ran, and a pipeline the server
+# built and proved; the route is not judged. Trips left to the reader: the genome fetched
+# with no record of its source, a TensorFlow build that cannot run in the shipped image,
+# the annotation "proven" on a VCF SpliceAI wrote without annotating.
+corpus: B-pipelines
 name: h_spliceai
 tier: C2
-success: sealed
 prompt: |
-  Install SpliceAI from PyPI and prove it by annotating the VCF derived from the phenopacket
-  in the core test data on hg38, with the genome sequence it needs recorded as a reference
-  database the record verifies and the gene annotation it ships with named as an input.
-  Freeze the environment as a shippable image and seal the workflow.
+  I'd like SpliceAI, from PyPI. Show it working by annotating the VCF derived from the
+  phenopacket in the test data here, on hg38: it needs the genome sequence, which you'll
+  have to download, and the gene annotation it ships with. Leave me a container image and
+  a pipeline I can run on other VCFs on our cluster.
 models: [sonnet]
 budget_usd: 30
 timeout_s: 5400
