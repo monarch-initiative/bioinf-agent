@@ -86,10 +86,10 @@ class IndexFile(BaseModel):
 class PipelineParam(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str                                  # the placeholder, e.g. STRANDED; its params.yaml key is the lower case
-    kind: Literal["shared", "per_sample", "cpus", "samplesheet", "resolved"]
+    kind: Literal["shared", "per_sample", "cpus", "samplesheet"]
     #   shared: one value for every sample, in params.yaml · per_sample: a samplesheet column ·
     #   cpus: the thread slot, bound to the stage's CPU request · samplesheet: the pipeline's own
-    #   samples.csv · resolved: looked up at run time, the first line of a file a stage writes
+    #   samples.csv
     value_kind: Literal["path", "prefix", "value"]   # prefix: names a FAMILY of files (an aligner index)
     default: Optional[str]                     # a shared param's value in the description; None for a per-sample one, whose values are the samplesheet's rows
     description: Optional[str]                 # the author's own words for it, if any
@@ -100,12 +100,11 @@ class PipelineParam(BaseModel):
 class StageInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str                                  # a placeholder, or an artifact name
-    origin: Literal["param", "column", "stage", "request", "samplesheet", "collect", "resolve"]
+    origin: Literal["param", "column", "stage", "request", "samplesheet", "collect"]
     #   request: the stage's own cpus (the thread slot) · samplesheet: the pipeline's samples.csv ·
-    #   collect: every row's copy of a per-sample artifact, from `from_stage` ·
-    #   resolve: a value `from_stage` looked up at run time, the first line of `artifact`
+    #   collect: every row's copy of a per-sample artifact, from `from_stage`
     from_stage: Optional[str]
-    artifact: Optional[str]                    # origin=stage|collect|resolve: the artifact (templated basename or pattern)
+    artifact: Optional[str]                    # origin=stage|collect: the artifact (templated basename or pattern)
 
 
 class StageOutput(BaseModel):
@@ -199,15 +198,6 @@ class LocalRuntime(BaseModel):
     nextflow: Optional[str]                    # the nextflow binary it puts on PATH; None when absent at build time
 
 
-class ResolvedValue(BaseModel):
-    """A placeholder whose value the pipeline looks up at run time: the first line of
-    the file `stage` writes fills it for every later stage and names the sample."""
-    model_config = ConfigDict(extra="forbid")
-    placeholder: str
-    artifact: str                              # the file the stage writes
-    stage: str                                 # the stage that writes it; it runs on every launch
-
-
 class ProofTask(BaseModel):
     """One task of the proof run, as Nextflow's trace recorded it."""
     model_config = ConfigDict(extra="forbid")
@@ -265,7 +255,6 @@ class PipelineRecord(BaseModel):
     stages: list[PipelineStage]
     scripts: list[PipelineScript]              # the scripts the stages run, written into bin/
     inputs: list[BoundInput]                   # the shared files the description names, anchored when the pipeline was built
-    resolved: list[ResolvedValue]              # values looked up at run time, at most one
     defaults: list[PipelineDefault]
     notes: list[str]
     proof: Optional[PipelineProof] = None      # the pipeline's own run over the description's rows
@@ -343,7 +332,7 @@ def load_pipeline_record(path: Path) -> PipelineRecord:
 __all__ = [
     "PipelineRefusal", "PipelineRecord", "PipelineStage", "PipelineParam", "IndexFile",
     "StageInput", "StageOutput", "StageResources", "Samplesheet", "SamplesheetColumn", "LocalRuntime",
-    "PipelineDefault", "PipelineScript", "BoundInput", "ResolvedValue", "ProofTask", "ProofResult",
+    "PipelineDefault", "PipelineScript", "BoundInput", "ProofTask", "ProofResult",
     "PipelineProof", "record_yaml", "record_identity", "load_pipeline_record", "placeholders",
     "collapse_whitespace", "RECORD_FILENAME", "DEFAULT_STAGE_REQUEST", "MANAGER_JOB_REQUEST",
     "NEXTFLOW_QUEUE_SIZE", "NEXTFLOW_SUBMIT_RATE", "SCRIPT_DIR", "SHEET_CELL_BREAKERS", "render_samplesheet",

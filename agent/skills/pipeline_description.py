@@ -705,7 +705,7 @@ def build_record(desc: PipelineDescription, *, written: Mapping[str, Any],
         env_digests=sorted({str(s.image_digest) for s in stages if s.image_digest}),
         params=params, samplesheet=Samplesheet(columns=cols, rows=rows),
         compute_env=compute_env, modules=list(modules or []), local_runtime=local_runtime,
-        stages=stages, scripts=script_recs, inputs=list(inputs or []), resolved=[],
+        stages=stages, scripts=script_recs, inputs=list(inputs or []),
         defaults=_defaults(any(s.resources.requested_by == "caller" for s in stages)), notes=notes)
 
 
