@@ -710,6 +710,10 @@ class TestConfig:
         """The default request is the cluster's: a laptop runs a task with what it has."""
         cfg = render_nextflow(_record())["nextflow.config"]
         assert ("process {\n"
+                "    // A stage's command runs under bash strict mode: it stops at the first failing command, at an\n"
+                "    // unset variable, and at a failure on the left of a pipe. Without pipefail a stage that runs\n"
+                "    // `tool | gzip > out.gz` ends clean when the tool failed, and publishes an empty file.\n"
+                "    shell = ['/bin/bash', '-euo', 'pipefail']\n"
                 "    // A sample that fails stops only itself: its own later stages are not run and every other\n"
                 "    // sample runs to the end. Launch again once it is put right: -resume runs the tasks that\n"
                 "    // failed and what follows them, and nothing that finished.\n"

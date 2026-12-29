@@ -43,10 +43,13 @@ from agent.skills.pipeline_render_nextflow import RUN_HPC, RUN_LOCAL, bound_comm
 
 #: The record `run_command` leaves beside the files a command wrote: one JSON line per run.
 COMMAND_LOG = ".run_command.jsonl"
-#: How a command line is run: bash, stopping at the first failing command and at an unset
-#: variable — the way Nextflow runs a stage's script (`bash -ue`), so a line that works
-#: here works as a stage. A failure inside a pipe stops neither.
-STRICT_SHELL = "set -eu"
+#: How a command line is run: bash, stopping at the first failing command, at an unset
+#: variable and at a failure on the left of a pipe — the way the generated config runs a
+#: stage's script (`process.shell`), so a line that works here works as a stage.
+STRICT_SHELL = "set -euo pipefail"
+#: The exit status of a command stopped because what it wrote to was closed: under pipefail,
+#: a writer whose reader ended early (`samtools view x.bam | head`).
+_READER_ENDED_EARLY = 141
 #: How many written files a `run_command` answer lists.
 _FILES_LISTED = 200
 #: How many links of a chain are followed when a path is made visible in an image: the
@@ -241,8 +244,9 @@ def run_command(env: str,
     value. A value that is an absolute path is made visible inside the image at that same
     path (a file by its directory, a prefix by the directory its family sits in).
 
-    The command runs the way a stage runs: under ``bash -eu`` (a failing command stops it;
-    a failure inside a pipe does not), with ``out_dir`` as its working directory, so
+    The command runs the way a stage runs: under ``bash -euo pipefail`` (a failing command
+    stops it, on either side of a pipe; a writer whose reader ends early, ``| head``, exits
+    141 and fails the line too), with ``out_dir`` as its working directory, so
     outputs written by bare name (``-o {sample}.bam``, ``> stats.tsv``) land there. ``out_dir`` defaults to a fresh directory under
     the workspace's scratch; name one (under ``<workspace>/common_data``, say) to keep
     what the command builds. It is never the shared test data: that tree is read-only.
@@ -354,6 +358,10 @@ def run_command(env: str,
     if rc != 0:
         payload["error"] = (last_informative_line(res.get("stderr")) or last_informative_line(res.get("stdout"))
                             or f"exit {rc} with nothing on stderr")
+    if rc == _READER_ENDED_EARLY:
+        payload["note"] = ("exit 141 is a command on the left of a pipe stopped because its reader ended early "
+                           "(`| head`). The line runs under pipefail, as a stage does, so that is a failure: let "
+                           "the reader take the whole stream, or put the logic in a script the command calls")
     payload = _ms._shrink_stdio_for_response(payload, label=f"command.{rec.get('name')}", log_subdir="command_logs")
     return proven("command.ran", **payload) if rc == 0 else broke("command.failed", **payload)
 

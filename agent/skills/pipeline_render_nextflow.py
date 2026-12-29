@@ -973,6 +973,10 @@ def _render_config(record: PipelineRecord, ctx: _Context) -> str:
     L += [f"{_INDENT * 2}}}", f"{_INDENT}}}", "}", ""]
 
     L += ["process {",
+          f"{_INDENT}// A stage's command runs under bash strict mode: it stops at the first failing command, at an",
+          f"{_INDENT}// unset variable, and at a failure on the left of a pipe. Without pipefail a stage that runs",
+          f"{_INDENT}// `tool | gzip > out.gz` ends clean when the tool failed, and publishes an empty file.",
+          f"{_INDENT}shell = ['/bin/bash', '-euo', 'pipefail']",
           f"{_INDENT}// A sample that fails stops only itself: its own later stages are not run and every other",
           f"{_INDENT}// sample runs to the end. Launch again once it is put right: -resume runs the tasks that",
           f"{_INDENT}// failed and what follows them, and nothing that finished.",

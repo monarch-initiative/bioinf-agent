@@ -434,6 +434,24 @@ class TestImageReady:
         assert stop["code"] == "pipeline.proof_image_missing" and stop["error"] == f"could not pull image {by_digest}: denied"
 
 
+def test_a_command_that_fails_on_the_left_of_a_pipe_fails_the_line(tmp_path):
+    """`tool | gzip > out.gz` ends clean under plain bash when the tool was never found, and
+    leaves an empty archive that reads as a result. The mode a tried command runs under,
+    and the one the generated config gives a stage, both stop there."""
+    import subprocess
+    from pipeline_fixtures import de_record
+    from agent.skills.pipeline_render_nextflow import render_nextflow
+    line = "no_such_tool_xyz --in reads.fq | gzip > out.gz"
+    plain = subprocess.run(["bash", "-c", line], cwd=tmp_path, capture_output=True)
+    assert plain.returncode == 0 and (tmp_path / "out.gz").stat().st_size > 0, "the hole this closes"
+    strict = subprocess.run(["bash", "-c", f"{PT.STRICT_SHELL}\n{line}"], cwd=tmp_path, capture_output=True)
+    assert strict.returncode != 0
+    # a stage runs under the same three flags: one spelling of them in each place
+    flags = PT.STRICT_SHELL.split()[1:]
+    assert flags == ["-euo", "pipefail"]
+    assert f"    shell = ['/bin/bash', '{flags[0]}', '{flags[1]}']\n" in render_nextflow(de_record())["nextflow.config"]
+
+
 class TestRunCommandRuns:
     def test_the_command_runs_as_written_with_its_values_and_its_record_is_appended(self, container, tmp_path):
         bam = tmp_path / "in" / "a.bam"
@@ -447,7 +465,7 @@ class TestRunCommandRuns:
         literal = f"samtools view -c -q 10 {bam} > a.mapped.txt"
         assert out["command"] == literal and out["env"] == ENV_NAME and out["image"] == IMAGE
         (call,) = container.calls
-        assert call["image"] == IMAGE and call["command"] == f"set -eu\n{literal}"
+        assert call["image"] == IMAGE and call["command"] == f"set -euo pipefail\n{literal}"
         assert call["workdir"] == str(work.resolve()) and call["timeout"] == 1800
         assert out["out_dir"] == str(work.resolve()) and out["returncode"] == 0
         assert out["files"] == [{"name": "a.mapped.txt", "size_bytes": 3}] and out["files_written"] == 1
@@ -470,6 +488,15 @@ class TestRunCommandRuns:
         out = PT.run_command(ENV_NAME, "samtools --version", out_dir=str(tmp_path / "w"))
         assert out["code"] == "command.ran" and out["files"] == [] and out["files_written"] == 0
         assert out["note"].startswith(f"the command exited 0 and wrote no file under {(tmp_path / 'w').resolve()}")
+
+    def test_a_writer_whose_reader_ended_early_is_broke_and_the_answer_says_what_141_is(self, container, tmp_path):
+        container.answer = {"returncode": 141, "stdout": "", "stderr": "", "resource_usage": None}
+        out = PT.run_command(ENV_NAME, "samtools view a.bam | head -n 5 > a.head.txt", out_dir=str(tmp_path / "w"))
+        assert out["outcome"] == "broke" and out["error"] == "exit 141 with nothing on stderr"
+        assert out["note"].startswith("exit 141 is a command on the left of a pipe stopped because its reader ended early")
+        container.answer["returncode"] = 1
+        assert "note" not in PT.run_command(ENV_NAME, "samtools view a.bam | head -n 5 > a.head.txt",
+                                            out_dir=str(tmp_path / "w2"))
 
     def test_a_failed_command_is_broke_with_the_last_line_it_said(self, container, tmp_path):
         container.answer = {"returncode": 2, "stdout": "", "stderr": "[main] reading\nsamtools: no such file a.bam\n",
