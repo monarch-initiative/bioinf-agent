@@ -212,7 +212,9 @@ def cluster_job_status(project_name: str,
     `runs/<stamp>/trace.txt` with its status, exit code, runtime, peak memory and
     SLURM job id, plus every task submitted and not finished yet with the
     scheduler's state for it (PENDING and why, RUNNING where and for how long),
-    a count per status, and a verdict over the tasks. The manager's own row is
+    a count per status and per stage, and a verdict over the tasks. A run of more
+    than TASKS_LISTED tasks lists that many (`_listed`); the counts and the verdict
+    are over all of them. The manager's own row is
     never reported as the work. A task that failed carries `log_end`, the end of
     its own `.command.log` (the first few do): what it printed, and what the
     scheduler said of it. The run goes on without it, so the verdict is `failed`
@@ -301,6 +303,8 @@ def cluster_job_status(project_name: str,
             look_s = time.monotonic() - looked
         if wait_s and "error" not in out:
             out["waited_s"] = round(time.monotonic() - started)
+        if isinstance(out.get("pipeline"), dict):
+            out["pipeline"] = _listed(out["pipeline"])      # the wait above watched every task
         return out
 
     except (ValueError, compute_access.PermissionDenied,
@@ -398,6 +402,36 @@ TASK_DONE, TASK_FAILED = frozenset({"COMPLETED", "CACHED"}), "FAILED"
 ERROR_MARK, ERROR_TEXT_CAP, _ERROR_BYTES = "ERROR ~", 4000, 65536
 #: How many failed tasks' own logs one look reads, and how much of the end of each.
 FAILED_LOGS, LOG_END_BYTES = 5, 2000
+#: How many tasks one answer lists. A run has a task per stage and sample, so past
+#: this the counts carry the answer and the list holds the tasks someone acts on.
+TASKS_LISTED = 50
+
+
+def _by_stage(tasks: list[dict]) -> dict[str, dict[str, int]]:
+    """{stage: {status: how many of its tasks}}, the stages in the order their first
+    task appears. Nextflow names a task `<PROCESS> (<tag>)`."""
+    stages: dict[str, Counter] = {}
+    for t in tasks:
+        stages.setdefault(str(t.get("name", "")).split(" (", 1)[0], Counter())[t.get("status", "")] += 1
+    return {name: dict(counts) for name, counts in stages.items()}
+
+
+def _listed(pipeline: dict) -> dict:
+    """A run's `pipeline` block as an answer carries it: every task of a run of up to
+    TASKS_LISTED, else that many (the failed first, then those not finished, then the
+    finished, each kept in the run's own order) and `tasks_listed` saying so.
+    `task_summary` and `stage_summary` count every task either way."""
+    tasks = pipeline.get("tasks")
+    if not isinstance(tasks, list) or len(tasks) <= TASKS_LISTED:
+        return pipeline
+
+    def rank(task: dict) -> int:
+        return 0 if task.get("status") == TASK_FAILED else 2 if task.get("status") in TASK_DONE else 1
+    trace = f"{pipeline['run_records']}/trace.txt" if pipeline.get("run_records") else "the run's trace.txt"
+    return {**{k: v for k, v in pipeline.items() if k != "tasks"},
+            "tasks_listed": (f"{TASKS_LISTED} of {len(tasks)} tasks: the failed first, then those not "
+                             f"finished; every finished task is in {trace}"),
+            "tasks": sorted(tasks, key=rank)[:TASKS_LISTED]}
 
 
 def error_report(text: str) -> str:
@@ -629,7 +663,7 @@ def _read_pipeline_run(env: dict, run_dir: str, job_id: str, manager_rows: list[
         }.get(verdict, "the manager job ended and left no log here: check that run_dir is "
                        "the directory it was launched in" if manager_rows else
                        "the scheduler holds no record of the job either: check the job id and run_dir")
-        return {"run_dir": run_dir, "verdict": verdict, "tasks": [], "task_summary": {},
+        return {"run_dir": run_dir, "verdict": verdict, "tasks": [], "task_summary": {}, "stage_summary": {},
                 "note": f"no manager log (<pipeline>-{job_id}.out) under {run_dir}/runs/ or beside its "
                         f"launcher.sh: {note}"}
     stamp = next((ln.split("=", 1)[1] for ln in lines if ln.startswith("STAMP=")), "")
@@ -644,7 +678,7 @@ def _read_pipeline_run(env: dict, run_dir: str, job_id: str, manager_rows: list[
     said = error_report("\n".join(_block(lines, "ERROR")))
     # the verdict and the summary lead: the task list is as long as the run
     return {"run_dir": run_dir, "verdict": _pipeline_verdict(tasks, manager_rows),
-            "task_summary": summary, "manager_log": out_log, "stamp": stamp,
+            "task_summary": summary, "stage_summary": _by_stage(tasks), "manager_log": out_log, "stamp": stamp,
             "run_records": f"{run_dir}/{stamp}" if stamp else None,
             **({"scheduler_unread": unread} if unread else {}),
             **({"nextflow_error": said} if said else {}), "tasks": tasks}

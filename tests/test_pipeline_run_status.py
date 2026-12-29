@@ -229,6 +229,67 @@ def test_a_task_the_scheduler_cannot_be_asked_about_says_submitted(tmp_path, mon
     assert [t["status"] for t in r["pipeline"]["tasks"]] == ["COMPLETED", "SUBMITTED", "SUBMITTED"]
 
 
+# ---------------------------------------------------------------------------
+# A long run: the counts carry the answer, the list holds the tasks to act on
+# ---------------------------------------------------------------------------
+
+def _row(n: int, name: str, status: str) -> str:
+    return _DONE.replace("1\t501\tBUILD (a)\tCOMPLETED", f"{n}\t{1000 + n}\t{name}\t{status}")
+
+
+def _long_trace(failed: tuple = (), aborted: tuple = ()) -> list[str]:
+    """300 tasks, an ALIGN and a SORT for each of 150 samples, finished but for the ones
+    `failed` names and the ones `aborted` names (in the trace, and not finished)."""
+    names = [f"ALIGN (S{n})" for n in range(1, 151)] + [f"SORT (S{n})" for n in range(1, 151)]
+    return [_row(n, name, "FAILED" if name in failed else "ABORTED" if name in aborted else "COMPLETED")
+            for n, name in enumerate(names, 1)]
+
+
+_IN_FLIGHT = [("502", "RUNNING", "02:10:00", "0:0", "c0412", "None", "-", "-"),
+              ("503", "PENDING", "00:00:00", "0:0", "None assigned", "Resources", "-", "-")]
+
+
+def test_a_run_of_a_few_tasks_lists_every_one_and_counts_them_by_stage(tmp_path, monkeypatch):
+    import subprocess
+    monkeypatch.setattr(subprocess, "run", _Cluster([_DONE], _IN_FLIGHT))
+    pipe = cj.cluster_job_status("demo", "hpc", "4242", run_dir="/w/run1", access_path=_access(tmp_path))["pipeline"]
+    assert [t["name"] for t in pipe["tasks"]] == ["BUILD (a)", "TRIALS (a)", "TRIALS (b)"] and "tasks_listed" not in pipe
+    assert pipe["stage_summary"] == {"BUILD": {"COMPLETED": 1}, "TRIALS": {"RUNNING": 1, "PENDING": 1}}
+    assert list(pipe)[-1] == "tasks", "the verdict and the counts lead; the list is last"
+
+
+def test_a_long_run_lists_the_tasks_to_act_on_and_counts_every_one(tmp_path, monkeypatch):
+    """A run has a task per stage and sample. Listed whole, a thousand samples made one
+    answer of hundreds of kilobytes, the tasks that failed somewhere inside it."""
+    import json
+    import subprocess
+    failed = ("ALIGN (S7)", "SORT (S10)", "SORT (S140)")
+    monkeypatch.setattr(subprocess, "run", _Cluster(_long_trace(failed, aborted=("ALIGN (S2)",)), _IN_FLIGHT))
+    r = cj.cluster_job_status("demo", "hpc", "4242", run_dir="/w/run1", access_path=_access(tmp_path))
+    pipe = r["pipeline"]
+    assert pipe["task_summary"] == {"COMPLETED": 296, "ABORTED": 1, "FAILED": 3, "SUBMITTED": 1, "RUNNING": 1,
+                                    "PENDING": 1}
+    assert pipe["stage_summary"] == {"ALIGN": {"COMPLETED": 148, "ABORTED": 1, "FAILED": 1},
+                                     "SORT": {"COMPLETED": 148, "FAILED": 2},
+                                     "BUILD": {"SUBMITTED": 1}, "TRIALS": {"RUNNING": 1, "PENDING": 1}}
+    names = [t["name"] for t in pipe["tasks"]]
+    assert len(names) == cj.TASKS_LISTED
+    assert names[:8] == [*failed, "ALIGN (S2)", "BUILD (a)", "TRIALS (a)", "TRIALS (b)", "ALIGN (S1)"], \
+        "the failed first, then those not finished, then the finished, each in the run's own order"
+    assert pipe["tasks_listed"] == (f"{cj.TASKS_LISTED} of 303 tasks: the failed first, then those not finished; "
+                                    f"every finished task is in /w/run1/runs/20261015_030500/trace.txt")
+    assert pipe["verdict"] == "running" and list(pipe)[-1] == "tasks"
+    assert len(json.dumps(r)) < 12_000
+
+
+def test_a_run_of_exactly_as_many_tasks_as_an_answer_lists_is_listed_whole(tmp_path, monkeypatch):
+    import subprocess
+    monkeypatch.setattr(subprocess, "run", _Cluster(_long_trace()[:cj.TASKS_LISTED - 3], _IN_FLIGHT))
+    pipe = cj.cluster_job_status("demo", "hpc", "4242", run_dir="/w/run1", access_path=_access(tmp_path))["pipeline"]
+    assert len(pipe["tasks"]) == cj.TASKS_LISTED and "tasks_listed" not in pipe
+    assert pipe["tasks"][0]["name"] == "ALIGN (S1)", "listed whole, a run keeps its own order"
+
+
 class _Clock:
     def __init__(self):
         self.now = 1000.0
@@ -259,6 +320,32 @@ def test_a_wait_returns_when_a_task_changes(tmp_path, monkeypatch):
                               access_path=_access(tmp_path))
     assert looks["n"] == 3 and r["waited_s"] == 60
     assert {t["native_id"]: t["status"] for t in r["pipeline"]["tasks"]}["502"] == "RUNNING"
+
+
+def test_a_wait_returns_when_a_task_the_answer_does_not_list_changes(tmp_path, monkeypatch):
+    """The wait watches every task of the run, not the ones an answer has room for."""
+    import subprocess
+    clock = _Clock()
+    monkeypatch.setattr(cj.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(cj.time, "sleep", clock.sleep)
+    every_align_failed = tuple(f"ALIGN (S{n})" for n in range(1, 151))
+    cluster = _Cluster(_long_trace(every_align_failed), [("502", "PENDING", "0", "0:0", "", "Priority", "-", "-"),
+                                                         ("503", "PENDING", "0", "0:0", "", "Priority", "-", "-")])
+    monkeypatch.setattr(subprocess, "run", cluster)
+    looks = {"n": 0}
+    orig_observe = cj._observe
+
+    def observe(*a, **kw):
+        looks["n"] += 1
+        if looks["n"] == 3:             # the third look: task 502 has started
+            cluster.inflight_rows[0] = ("502", "RUNNING", "00:00:05", "0:0", "c7", "None", "-", "-")
+        return orig_observe(*a, **kw)
+    monkeypatch.setattr(cj, "_observe", observe)
+    r = cj.cluster_job_status("demo", "hpc", "4242", run_dir="/w/run1", wait_s=300,
+                              access_path=_access(tmp_path))
+    assert looks["n"] == 3 and r["waited_s"] == 60
+    assert r["pipeline"]["task_summary"]["RUNNING"] == 1
+    assert {t["status"] for t in r["pipeline"]["tasks"]} == {"FAILED"}, "the failed fill the list; 502 is not in it"
 
 
 def test_a_wait_never_runs_past_its_cap_and_a_settled_run_returns_at_once(tmp_path, monkeypatch):
