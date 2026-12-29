@@ -471,15 +471,29 @@ def _check_images_cluster(record: PipelineRecord, env: dict, env_name: str, proj
                       not_staged=not_staged, remedy="stage each first: " + "; ".join(calls))
 
 
+#: The most names, values or paths one list in a launch's answer holds: a samplesheet
+#: may hold thousands of rows.
+_LISTED = 50
+
+
+def _first(key: str, items: list[str]) -> dict:
+    """{key: the first `_LISTED` of `items`}, and `<key>_count` when that is not all of them."""
+    return {key: items[:_LISTED], **({f"{key}_count": len(items)} if len(items) > _LISTED else {})}
+
+
+def _missing_inputs(missing: list[str], where: str, locus: str, remedy: str) -> _Refusal:
+    return _refuse("run_production.inputs_missing",
+                   f"{len(missing)} bound path(s) do not exist {where}: {missing[:5]}"
+                   + (f" (+{len(missing) - 5} more)" if len(missing) > 5 else ""),
+                   **_first("missing_inputs", missing), locus=locus, remedy=remedy)
+
+
 def _check_paths_local(paths: list[str], prefixes: list[str]) -> None:
     missing = [p for p in paths if not os.path.exists(p)]
     missing += [p for p in prefixes if not glob.glob(p + "*")]
     if missing:
-        raise _refuse("run_production.inputs_missing",
-                      f"{len(missing)} bound path(s) do not exist on this machine: {missing[:5]}"
-                      + (f" (+{len(missing) - 5} more)" if len(missing) > 5 else ""),
-                      missing_inputs=missing, locus="local",
-                      remedy="fix the samplesheet or params.yaml; a prefix names a family of files (<prefix>*)")
+        raise _missing_inputs(missing, "on this machine", "local",
+                              "fix the samplesheet or params.yaml; a prefix names a family of files (<prefix>*)")
 
 
 def _remote_prefixes_exist(env: dict, prefixes: list[str], *, timeout: int) -> dict:
@@ -511,11 +525,8 @@ def _check_paths_cluster(env: dict, paths: list[str], prefixes: list[str], *, ti
                        else res)
     missing = [*res.get("missing_paths", []), *_remote_prefixes_exist(env, prefixes, timeout=timeout)["missing"]]
     if missing:
-        raise _refuse("run_production.inputs_missing",
-                      f"{len(missing)} bound path(s) do not exist on the cluster: {missing[:5]}"
-                      + (f" (+{len(missing) - 5} more)" if len(missing) > 5 else ""),
-                      missing_inputs=missing, locus="cluster",
-                      remedy="upload the data (or point the samplesheet / params.yaml at data already there)")
+        raise _missing_inputs(missing, "on the cluster", "cluster",
+                              "upload the data (or point the samplesheet / params.yaml at data already there)")
 
 
 def _value_check(record: PipelineRecord, effective: Mapping[str, str], rows: list[dict]) -> dict:
@@ -523,7 +534,8 @@ def _value_check(record: PipelineRecord, effective: Mapping[str, str], rows: lis
     value columns, never the sample's name) against what the proof ran the pipeline
     with: {status: checked, unproven: [{param, values, proven}]}. A value the proof never
     ran is a run the pipeline was not proven on — legitimate, but not one to start
-    without being told."""
+    without being told. A column whose every row is its own value (a seed, an accession)
+    lists its first `_LISTED` and states how many there are (`values_count`)."""
     ran_with = {p.name: {str(p.default or "")} for p in record.params
                 if p.kind == "shared" and p.value_kind == "value"}
     columns = [c for c in record.samplesheet.columns if c.value_kind == "value" and c.name != _SAMPLE_KEY]
@@ -531,10 +543,13 @@ def _value_check(record: PipelineRecord, effective: Mapping[str, str], rows: lis
     bound = {p.name: {effective.get(p.name.lower(), "")} for p in record.params
              if p.kind == "shared" and p.value_kind == "value"}
     bound |= {c.placeholder: {r.get(c.name, "") for r in rows} for c in columns if rows}
-    return {"status": "checked",
-            "unproven": [{"param": name.lower(), "values": sorted(values - ran_with[name]),
-                          "proven": sorted(ran_with[name])}
-                         for name, values in sorted(bound.items()) if values - ran_with[name]]}
+    unproven = []
+    for name, values in sorted(bound.items()):
+        new = sorted(values - ran_with[name])
+        if new:
+            unproven.append({"param": name.lower(), **_first("values", new),
+                             **_first("proven", sorted(ran_with[name]))})
+    return {"status": "checked", "unproven": unproven}
 
 
 def _observe_cluster(env: dict, paths: list[str], *, timeout: int) -> dict:
@@ -821,14 +836,12 @@ def _reuse_or_refuse(state: Mapping, *, ours: str, run_dir: str, samplesheet: st
     return True, refresh
 
 
-#: How many sample names of each kind a re-launch's samplesheet change lists.
-_SHEET_NAMES_LISTED = 50
 
 
 def _sheet_change(held: str, rows: list[dict]) -> dict:
     """What a re-launch's samplesheet changes in the run's own, by sample: how many rows
-    stay as they are, and which are changed, added or dropped (the first
-    `_SHEET_NAMES_LISTED` names of each). `held` is the samples.csv the run directory
+    stay as they are, and which are changed, added or dropped (the first `_LISTED`
+    names of each). `held` is the samples.csv the run directory
     holds, read as the launch reads one; a sheet with no `sample` column holds no row."""
     lines = [r for r in csv.reader(io.StringIO(held.removeprefix("\ufeff")), quoting=csv.QUOTE_NONE) if r]
     header = lines[0] if lines else []
@@ -839,7 +852,7 @@ def _sheet_change(held: str, rows: list[dict]) -> dict:
              "dropped": [s for s in before if s not in after]}
     return {"kept": sum(1 for s in after if s in before and after[s] == before[s]),
             **{k: len(v) for k, v in kinds.items()},
-            **{f"samples_{k}": v[:_SHEET_NAMES_LISTED] for k, v in kinds.items()}}
+            **{f"samples_{k}": v[:_LISTED] for k, v in kinds.items()}}
 
 
 def _place_run_files(pdir: Path, rels: list[str], samplesheet: str, run_dir: Path,

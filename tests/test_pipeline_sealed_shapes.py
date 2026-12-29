@@ -121,6 +121,21 @@ def test_a_new_samples_name_is_never_an_unproven_value_and_its_value_columns_are
                    "unproven": [{"param": "sample_id", "values": ["SRR777"], "proven": ["SRR001", "SRR002"]}]}
 
 
+def test_a_column_whose_every_row_is_its_own_value_lists_the_first_and_counts_them_all():
+    """A sweep's seed, a public accession: a long sheet holds as many values as rows. The
+    answer names the first of them and says how many there are; a short list is whole
+    and carries no count."""
+    from agent.skills import run_production
+    rec = record_of(_two_ids())
+    cap = run_production._LISTED
+    sheet = [{"sample": f"p{i:04d}", "sample_id": f"SRR9{i:04d}", "reads": f"/d/{i}.fq"} for i in range(cap + 250)]
+    (entry,) = run_production._value_check(rec, {}, sheet)["unproven"]
+    assert entry == {"param": "sample_id", "values": [f"SRR9{i:04d}" for i in range(cap)],
+                     "values_count": cap + 250, "proven": ["SRR001", "SRR002"]}
+    (whole,) = run_production._value_check(rec, {}, sheet[:cap])["unproven"]
+    assert len(whole["values"]) == cap and "values_count" not in whole
+
+
 # ── values a command or samples.csv cannot carry ──────────────────────────
 
 

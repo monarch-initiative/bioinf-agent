@@ -363,6 +363,29 @@ def _remote_argv(cmd: str) -> list[str]:
     return argv
 
 
+def test_a_long_samplesheets_missing_paths_are_counted_whole_and_listed_in_part(tmp_path):
+    """A sheet written with the wrong root misses every path it names. The refusal says
+    how many, and lists enough to see what is wrong with them."""
+    from agent.skills import run_production as rp
+    cap = rp._LISTED
+    here = tmp_path / "here.fq"
+    here.write_text("x")
+    gone = [f"/wrong_root/run7/sample_{i:05d}_R1.fastq.gz" for i in range(cap + 900)]
+    with pytest.raises(rp._Refusal) as e:
+        rp._check_paths_local([str(here), *gone], [])
+    r = e.value.result
+    assert r["code"] == "run_production.inputs_missing" and r["missing_inputs"] == gone[:cap], r["error"]
+    assert r["missing_inputs_count"] == cap + 900 and f"{cap + 900} bound path(s)" in r["error"]
+    with pytest.raises(rp._Refusal) as e:
+        rp._check_paths_local([str(here), *gone[:cap]], [str(tmp_path / "no_such_prefix")])
+    few = e.value.result
+    assert few["missing_inputs"] == [*gone[:cap], str(tmp_path / "no_such_prefix")][:cap]
+    assert few["missing_inputs_count"] == cap + 1
+    with pytest.raises(rp._Refusal) as e:
+        rp._check_paths_local(gone[:3], [])
+    assert e.value.result["missing_inputs"] == gone[:3] and "missing_inputs_count" not in e.value.result
+
+
 def test_remote_sif_probe_body_is_one_quoted_argument(monkeypatch, tmp_path):
     seen = []
 

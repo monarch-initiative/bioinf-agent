@@ -457,7 +457,8 @@ def run_production_pipeline(project_name: str,
     still hash to what the pipeline was built and proven with, where the path is the one
     the build read. A file that diverged launches as `degraded`, never a bare success; so
     does a value (a params.yaml value or a samplesheet value column) the build's own run
-    never used, named in `value_check`.
+    never used, named in `value_check`. A list a long samplesheet fills (those values,
+    paths that are missing) holds its first 50, with `<name>_count` beside it.
 
     Inputs:
       pipeline     the name of a directory `build_pipeline` wrote under <workspace>/pipelines/,
