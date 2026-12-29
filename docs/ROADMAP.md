@@ -128,6 +128,13 @@ decided; each says what is true today so a later block starts from it.
   on a compute node (`acquire_reference_via_recipe(…, freeze_request_key=…, command=…)`).
   A proof that fails there is not resumed: the next build runs every stage again in a
   fresh directory.
+- **One failing sample stops the rest of a run where they are, and nothing is tried
+  again by itself.** The generated config sets `errorStrategy = 'finish'`: tasks already
+  submitted complete and no new one starts, so the other samples wait for a relaunch
+  into the same directory (the failed row corrected or left out), which reuses what
+  finished. No task is retried with a larger request. On a cluster a relaunch does not
+  notice a data file replaced in place by one of the same size (`cache = 'lenient'`); it
+  does notice an edit to the samplesheet or to a script.
 - **How a reference was built is not in the pipeline's record.** The record anchors
   every shared file a param names; what made the file is recorded beside it
   (`.run_command.jsonl`, `<file>.source.json`, an acquisition's manifest and sha256
