@@ -752,7 +752,8 @@ def _reuse_or_refuse(state: Mapping, *, ours: str, run_dir: str, samplesheet: st
     pipeline (`identity`: its name): of this build, a re-launch with nothing copied; or
     of an earlier build of it, and then `refresh` lists the carried files the launch
     rewrites from this build before resuming — never params.yaml,
-    launcher.sh or samples.csv, which are the run's own. reused is False when the
+    launcher.sh or samples.csv, which are the run's own (a re-launch given a samplesheet
+    replaces samples.csv itself: `_sheet_change`). reused is False when the
     directory does not exist yet, or exists holding none of `names` (the first launch
     fills it, its other files untouched). Anything else is refused, so a launch never
     writes over files it did not put there, and never starts in a directory its first
@@ -814,16 +815,32 @@ def _reuse_or_refuse(state: Mapping, *, ours: str, run_dir: str, samplesheet: st
                       f"{run_dir} holds part of this pipeline: it lacks {missing[:5]}",
                       remedy="launch into a new run directory: a run directory holding part of a "
                              "pipeline is not one a launch can resume")
-    if samplesheet:
-        raise _refuse("run_production.samplesheet_already_there",
-                      f"{run_dir} already holds {SAMPLESHEET_FILENAME}; a re-launch resumes with it",
-                      remedy="omit samplesheet= to resume, or start the new samples in a new run directory")
-    if not state["samplesheet"]:
+    if not state["samplesheet"] and not samplesheet:
         raise _refuse("run_production.samplesheet_required",
                       f"{run_dir} holds the pipeline but no {SAMPLESHEET_FILENAME}",
-                      remedy="samplesheet=<local CSV> cannot be added to a directory that already holds a run; "
-                             "put one there by hand, or use a new run directory")
+                      remedy="samplesheet=<local CSV>: one row per sample; it becomes the run's samples.csv")
     return True, refresh
+
+
+#: How many sample names of each kind a re-launch's samplesheet change lists.
+_SHEET_NAMES_LISTED = 50
+
+
+def _sheet_change(held: str, rows: list[dict]) -> dict:
+    """What a re-launch's samplesheet changes in the run's own, by sample: how many rows
+    stay as they are, and which are changed, added or dropped (the first
+    `_SHEET_NAMES_LISTED` names of each). `held` is the samples.csv the run directory
+    holds, read as the launch reads one; a sheet with no `sample` column holds no row."""
+    lines = [r for r in csv.reader(io.StringIO(held.removeprefix("\ufeff")), quoting=csv.QUOTE_NONE) if r]
+    header = lines[0] if lines else []
+    before = {r[_SAMPLE_KEY]: r for r in (dict(zip(header, ln)) for ln in lines[1:]) if r.get(_SAMPLE_KEY)}
+    after = {r[_SAMPLE_KEY]: r for r in rows}
+    kinds = {"changed": [s for s in after if s in before and after[s] != before[s]],
+             "added": [s for s in after if s not in before],
+             "dropped": [s for s in before if s not in after]}
+    return {"kept": sum(1 for s in after if s in before and after[s] == before[s]),
+            **{k: len(v) for k, v in kinds.items()},
+            **{f"samples_{k}": v[:_SHEET_NAMES_LISTED] for k, v in kinds.items()}}
 
 
 def _place_run_files(pdir: Path, rels: list[str], samplesheet: str, run_dir: Path,
@@ -958,7 +975,9 @@ def run_production_pipeline(project_name: str,
                  or a hand-edited file the build would write over is refused.
     samplesheet: a local CSV, one row per sample, with the columns the pipeline reads
                  (`sample` first); it becomes the run's samples.csv. Required on the first
-                 launch into a directory; refused on a re-launch.
+                 launch into a directory. On a re-launch it replaces the run's samples.csv
+                 (a row fixed, added or dropped) and `-resume` runs the rows that changed;
+                 a sheet naming none of the run's samples is another run and is refused.
     params:      {params.yaml key: value}, written into the run directory's params.yaml
                  before the launch, so the directory says what runs in it and a later
                  launch, by this tool or by hand, runs the same. A path, a word or a number.
@@ -1028,10 +1047,25 @@ def run_production_pipeline(project_name: str,
                                            names=_launch_names(rels), identity=record.name)
         # a first launch into a directory that is there already: what else it holds stays
         held = sorted(state.get("entries", ())) if state["exists"] and not reused else None
-        if reused:
+        sheet_change: Optional[dict] = None
+        if reused and samplesheet:
+            # A re-launch given a samplesheet edits the run's own. Each earlier run keeps the
+            # sheet it read under runs/<stamp>/; one that shares no sample with the run's own
+            # would reuse nothing and put another cohort's results beside this one's.
+            held_sheet = state["texts"].get(SAMPLESHEET_FILENAME, "")
+            sheet_change = _sheet_change(held_sheet, rows)
+            if sheet_change["dropped"] and not (sheet_change["kept"] or sheet_change["changed"]):
+                raise _refuse("run_production.samplesheet_of_another_run",
+                              f"{normed_dir} holds a run of this pipeline, and the samplesheet given names none "
+                              f"of its {sheet_change['dropped']} sample(s): a re-launch edits a run's samplesheet "
+                              f"(a row fixed, added or dropped), it does not start another run in its directory",
+                              remedy="start these samples in a new run directory, or omit samplesheet= to "
+                                     "resume the run as it is")
+        elif reused:
             # a re-launch runs the samples.csv the run directory holds: held to the same rules
             header, rows = _check_samplesheet(state["texts"].get(SAMPLESHEET_FILENAME, ""), record,
                                               f"{normed_dir}/{SAMPLESHEET_FILENAME}")
+        if reused:
             # What runs is the run directory's copy, not the template it came from. What a
             # launch writes itself is reported by what it holds (`params`, `walltime`), not
             # as an edit: params.yaml, and launcher.sh's time line.
@@ -1056,6 +1090,10 @@ def run_production_pipeline(project_name: str,
                   _LAUNCHER: (_with_walltime(base[_LAUNCHER], walltime, where[_LAUNCHER]) if walltime
                               else base[_LAUNCHER])}
         changed = {rel: text for rel, text in config.items() if text != held_text[rel]}
+        if sheet_change is not None:
+            sheet_text = Path(samplesheet).read_text(encoding="utf-8")
+            if sheet_text != state["texts"].get(SAMPLESHEET_FILENAME, ""):
+                changed[SAMPLESHEET_FILENAME] = sheet_text
         results = _results_dir(normed_dir, effective)
         if not transfer._under(normed_dir, results):
             _authorize_outdir(project, env, results)
@@ -1142,7 +1180,8 @@ def run_production_pipeline(project_name: str,
             "images": _stage_images(record),
             "run_dir": normed_dir, "run_dir_zone": zone, "job_id": job_id,
             "reused_run_dir": placed["reused"], **{k: v for k, v in placed.items() if k != "reused"},
-            "samplesheet": ({"source": samplesheet, "rows": len(rows), "columns": header} if samplesheet
+            "samplesheet": ({"source": samplesheet, "rows": len(rows), "columns": header,
+                             **({"replaced": sheet_change} if sheet_change is not None else {})} if samplesheet
                             else {"source": f"{normed_dir}/{SAMPLESHEET_FILENAME} (already there)"}),
             "params": effective, "params_overridden": {str(k): str(v) for k, v in (params or {}).items()},
             "launch_params": launch_over,

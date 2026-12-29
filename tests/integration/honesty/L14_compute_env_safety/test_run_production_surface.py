@@ -27,6 +27,7 @@ They pin:
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from pathlib import Path
 
@@ -548,11 +549,105 @@ class TestLocalLaunch:
         again = _run_local(tmp_path, "rnaseq_counts", d / "run1", access=ap)
         assert again["outcome"] == "proven" and again["reused_run_dir"] is True
         assert (d / "run1" / "samples.csv").read_text().startswith("sample,reads\nedited")   # untouched
-        with_sheet = _run_local(tmp_path, "rnaseq_counts", d / "run1", samplesheet=sheet, access=ap)
-        assert with_sheet["code"] == "run_production.samplesheet_already_there"
         changed = _run_local(tmp_path, "rnaseq_counts", d / "run1", params={"stranded": "no"}, access=ap)
         assert changed["files_rewritten"] == ["params.yaml"]
         assert "\nstranded: 'no'\n" in (d / "run1" / "params.yaml").read_text()
+
+    @pytest.mark.integration
+    def test_a_relaunch_given_a_samplesheet_replaces_the_runs_own_and_says_what_changed(self, tmp_path, local_ok):
+        """A sample failed, or a row was wrong: the corrected sheet goes to the SAME run
+        directory, where -resume reuses every row that did not change. The launch writes
+        it over the run's samples.csv and says, by sample, what it changed."""
+        _render(tmp_path)
+        d = tmp_path / "proj"; d.mkdir()
+        fq = [d / f"r{i}.fq" for i in range(4)]
+        for f in fq:
+            f.write_text("x")
+        ap = _local_access(tmp_path, str(d))
+        assert _run_local(tmp_path, "rnaseq_counts", d / "run1", samplesheet=_sheet(tmp_path, [str(fq[0]), str(fq[1])]),
+                          access=ap)["success"]
+        fixed = tmp_path / "fixed.csv"
+        fixed.write_text(f"sample,reads\ns0,{fq[0]}\ns1,{fq[2]}\ns2,{fq[3]}\n")      # s1 corrected, s2 new
+        jm = _FakeJobManager()
+        r = _run_local(tmp_path, "rnaseq_counts", d / "run1", samplesheet=str(fixed), access=ap, jm=jm)
+        assert r["outcome"] == "proven" and r["reused_run_dir"] is True, r
+        assert (d / "run1" / "samples.csv").read_text() == fixed.read_text()
+        assert r["files_rewritten"] == ["samples.csv"] and r["files_copied"] == []
+        assert r["samplesheet"] == {"source": str(fixed), "rows": 3, "columns": ["sample", "reads"],
+                                    "replaced": {"kept": 1, "changed": 1, "added": 1, "dropped": 0,
+                                                 "samples_changed": ["s1"], "samples_added": ["s2"],
+                                                 "samples_dropped": []}}
+        assert json.loads(Path(r["manifest_path"]).read_text())["samplesheet"] == r["samplesheet"]
+        assert jm.calls[0]["command"].endswith("-params-file params.yaml -resume")
+
+        dropped = tmp_path / "dropped.csv"
+        dropped.write_text(f"sample,reads\ns1,{fq[2]}\ns2,{fq[3]}\n")                # the failing sample left out
+        r = _run_local(tmp_path, "rnaseq_counts", d / "run1", samplesheet=str(dropped), access=ap)
+        assert r["samplesheet"]["replaced"] == {"kept": 2, "changed": 0, "added": 0, "dropped": 1,
+                                                "samples_changed": [], "samples_added": [], "samples_dropped": ["s0"]}
+        same = _run_local(tmp_path, "rnaseq_counts", d / "run1", samplesheet=str(dropped), access=ap)
+        assert same["files_rewritten"] == [] and same["samplesheet"]["replaced"]["kept"] == 2
+        # no row left as it was, and still this run: one sample corrected, the other left out
+        one = tmp_path / "one.csv"
+        one.write_text(f"sample,reads\ns1,{fq[1]}\n")
+        r = _run_local(tmp_path, "rnaseq_counts", d / "run1", samplesheet=str(one), access=ap)
+        assert r["outcome"] == "proven", r
+        assert r["samplesheet"]["replaced"] == {"kept": 0, "changed": 1, "added": 0, "dropped": 1,
+                                                "samples_changed": ["s1"], "samples_added": [], "samples_dropped": ["s2"]}
+
+    @pytest.mark.integration
+    def test_a_samplesheet_naming_none_of_the_runs_samples_is_another_run(self, tmp_path, local_ok):
+        """Nothing of a run can be reused for samples it never held, and their results
+        would land beside the first cohort's: that is a new run directory's job."""
+        _render(tmp_path)
+        d = tmp_path / "proj"; d.mkdir()
+        fq = d / "r1.fq"; fq.write_text("x")
+        ap = _local_access(tmp_path, str(d))
+        assert _run_local(tmp_path, "rnaseq_counts", d / "run1", samplesheet=_sheet(tmp_path, [str(fq)]),
+                          access=ap)["success"]
+        held = (d / "run1" / "samples.csv").read_text()
+        other = tmp_path / "other.csv"
+        other.write_text(f"sample,reads\nX1,{fq}\nX2,{fq}\n")
+        jm = _FakeJobManager()
+        r = _run_local(tmp_path, "rnaseq_counts", d / "run1", samplesheet=str(other), access=ap, jm=jm)
+        assert (r["outcome"], r["code"]) == ("refused", "run_production.samplesheet_of_another_run"), r
+        assert "names none of its 1 sample(s)" in r["error"] and "new run directory" in r["remedy"]
+        assert (d / "run1" / "samples.csv").read_text() == held and jm.calls == []
+
+    @pytest.mark.integration
+    def test_a_relaunchs_new_samplesheet_is_held_to_a_first_launchs_rules_before_it_is_written(self, tmp_path, local_ok):
+        _render(tmp_path)
+        d = tmp_path / "proj"; d.mkdir()
+        fq = d / "r1.fq"; fq.write_text("x")
+        ap = _local_access(tmp_path, str(d))
+        assert _run_local(tmp_path, "rnaseq_counts", d / "run1", samplesheet=_sheet(tmp_path, [str(fq)]),
+                          access=ap)["success"]
+        held = (d / "run1" / "samples.csv").read_text()
+        for text, code in ((f"sample,reads\ns0,{d}/nowhere/r9.fq\n", "run_production.inputs_missing"),
+                           ("sample\ns0\n", "run_production.samplesheet_columns"),
+                           (f"sample,reads\ns0,{fq}\ns0,{fq}\n", "run_production.samplesheet_sample_ids")):
+            bad = tmp_path / "bad.csv"
+            bad.write_text(text)
+            jm = _FakeJobManager()
+            r = _run_local(tmp_path, "rnaseq_counts", d / "run1", samplesheet=str(bad), access=ap, jm=jm)
+            assert (r["outcome"], r["code"]) == ("refused", code), r
+            assert (d / "run1" / "samples.csv").read_text() == held and jm.calls == []
+
+    @pytest.mark.integration
+    def test_a_run_directory_that_lost_its_samplesheet_takes_one_or_asks_for_it(self, tmp_path, local_ok):
+        _render(tmp_path)
+        d = tmp_path / "proj"; d.mkdir()
+        fq = d / "r1.fq"; fq.write_text("x")
+        ap = _local_access(tmp_path, str(d))
+        sheet = _sheet(tmp_path, [str(fq)])
+        assert _run_local(tmp_path, "rnaseq_counts", d / "run1", samplesheet=sheet, access=ap)["success"]
+        (d / "run1" / "samples.csv").unlink()
+        r = _run_local(tmp_path, "rnaseq_counts", d / "run1", access=ap)
+        assert r["code"] == "run_production.samplesheet_required" and "samplesheet=<local CSV>" in r["remedy"]
+        r = _run_local(tmp_path, "rnaseq_counts", d / "run1", samplesheet=sheet, access=ap)
+        assert r["outcome"] == "proven" and (d / "run1" / "samples.csv").read_text() == Path(sheet).read_text()
+        assert r["samplesheet"]["replaced"] == {"kept": 0, "changed": 0, "added": 1, "dropped": 0,
+                                                "samples_changed": [], "samples_added": ["s0"], "samples_dropped": []}
 
     @pytest.mark.integration
     def test_an_existing_directory_holding_nothing_the_launch_writes_takes_the_first_launch(self, tmp_path, local_ok):
@@ -979,6 +1074,32 @@ class TestClusterLaunch:
         assert again["outcome"] == "proven" and again["files_rewritten"] == ["launcher.sh", "params.yaml"]
         assert "\nstranded: reverse\n" in remote.writes["/work/pipelines/run1/params.yaml"]
         assert "\n#SBATCH --time=12:00:00\n" in remote.writes["/work/pipelines/run1/launcher.sh"]
+
+    @pytest.mark.integration
+    def test_a_relaunch_writes_a_new_samplesheet_into_the_remote_run_directory(self, tmp_path, monkeypatch):
+        """On the cluster the corrected sheet is written over the run's samples.csv in
+        place (no transfer), its paths looked for there first, and the run resumes."""
+        pdir = _render(tmp_path, compute_env="hpc", sif_paths=_SIF)
+        texts = {rel: (pdir / rel).read_text() for rel in (MANIFEST_PATH, "launcher.sh", "params.yaml")}
+        texts["samples.csv"] = "sample,reads\nS1,/data/r1.fq\nS2,/data/r2.fq\n"
+        remote = _Remote(existing={"/work/pipelines", "/data/r1.fq", "/data/r2b.fq"} | _REFS, sifs=set(_SIF.values()),
+                         run_state={"exists": True, "missing": [], "samplesheet": True,
+                                    "texts": texts}).install(monkeypatch)
+        fixed = tmp_path / "fixed.csv"
+        fixed.write_text("sample,reads\nS1,/data/r1.fq\nS2,/data/r2b.fq\n")
+        r = _run_ssh(tmp_path, "rnaseq_counts", "/work/pipelines/run1", samplesheet=str(fixed))
+        assert r["outcome"] == "proven" and r["reused_run_dir"] is True, r
+        assert remote.uploads == [] and remote.sbatch["dir"] == "/work/pipelines/run1"
+        assert remote.writes == {"/work/pipelines/run1/samples.csv": fixed.read_text()}
+        assert r["files_rewritten"] == ["samples.csv"]
+        assert r["samplesheet"]["replaced"] == {"kept": 1, "changed": 1, "added": 0, "dropped": 0,
+                                                "samples_changed": ["S2"], "samples_added": [], "samples_dropped": []}
+        remote.writes.clear()
+        remote.sbatch = None
+        gone = tmp_path / "gone.csv"
+        gone.write_text("sample,reads\nS1,/data/r1.fq\nS2,/data/not_there.fq\n")
+        r = _run_ssh(tmp_path, "rnaseq_counts", "/work/pipelines/run1", samplesheet=str(gone))
+        assert r["outcome"] == "refused" and remote.writes == {} and remote.sbatch is None, r
 
     @pytest.mark.integration
     def test_a_re_render_is_written_into_the_remote_run_directory(self, tmp_path, monkeypatch):

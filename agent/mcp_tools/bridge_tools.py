@@ -462,7 +462,13 @@ def run_production_pipeline(project_name: str,
                    would write over is refused.
       samplesheet  local CSV, one row per sample, with the columns the pipeline reads
                    (`sample` first; paths absolute AT THE LOCUS). Required on the first
-                   launch into a run_dir; omit on a re-launch.
+                   launch into a run_dir. On a re-launch omit it to resume the run as it is,
+                   or give the corrected sheet (a failed sample's row fixed or left out, rows
+                   added): it is written over the run's samples.csv, `samplesheet.replaced`
+                   says which samples changed, and -resume runs only those rows and what
+                   reads them; every earlier run keeps the sheet it read under
+                   `runs/<stamp>/`. A sheet naming none of the run's samples is another run
+                   (`run_production.samplesheet_of_another_run`): give it a new run_dir.
       params       {params.yaml key: value}, written into the run directory's params.yaml
                    before the launch, so the directory says what runs there and a later
                    launch, by this tool or by hand, runs the same. A path, a word or a number.
