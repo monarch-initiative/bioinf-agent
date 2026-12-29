@@ -113,10 +113,11 @@ consciously waived — scope calls are the user's.
 
 ### The written pipeline: what it gives up, and what is open
 
-Recorded 2026-12-28. `build_pipeline` (a pipeline written as a description, generated,
-and proven by running it) replaced the recorded-run design. These are the things that
-design did and this one does not, and the limits of a proof run on a cluster. None is
-decided; each says what is true today so a later block starts from it.
+Recorded 2026-12-28, the entries on a failed sample rewritten 2026-12-29.
+`build_pipeline` (a pipeline written as a description, generated, and proven by running
+it) replaced the recorded-run design. These are the things that design did and this one
+does not, the limits of a proof run on a cluster, and the limits of a run. Each says
+what is true today so a later block starts from it; where one is a ruling it says so.
 
 - **A proof on a cluster has not yet run on a real one.** `prove_on_cluster=True` is
   tested against a faked cluster: the launch, the wait, the records pulled back, the
@@ -126,15 +127,34 @@ decided; each says what is true today so a later block starts from it.
   line in a frozen image on this machine only. On a cluster the unit is the whole
   pipeline (`build_pipeline(…, prove_on_cluster=True)`), or one data-preparing command
   on a compute node (`acquire_reference_via_recipe(…, freeze_request_key=…, command=…)`).
-  A proof that fails there is not resumed: the next build runs every stage again in a
-  fresh directory.
-- **One failing sample stops the rest of a run where they are, and nothing is tried
-  again by itself.** The generated config sets `errorStrategy = 'finish'`: tasks already
-  submitted complete and no new one starts, so the other samples wait for a relaunch
-  into the same directory (the failed row corrected or left out), which reuses what
-  finished. No task is retried with a larger request. On a cluster a relaunch does not
-  notice a data file replaced in place by one of the same size (`cache = 'lenient'`); it
-  does notice an edit to the samplesheet or to a script.
+- **A proof starts from nothing every time.** Each build proves in a fresh directory,
+  on this machine and on a cluster: a build after one stage's command changed, or after
+  a proof that failed, runs every stage over the example rows again. A production run
+  is different: a relaunch into its directory reuses what finished.
+- **A failed sample's own later stages, and every cohort stage, wait for a relaunch.**
+  Ruled 2026-12-29: every other sample runs to the end by default (`errorStrategy =
+  'ignore'`, and the run ends as failed, `workflow.failOnIgnore`). A cohort stage takes
+  every row's files or none (`every_row`), so a table over the samples that got through
+  is never made by accident: launch again into the same directory with the row put
+  right, or with a samplesheet that leaves it out.
+- **Nothing is retried, and no request grows after a failure.** Ruled 2026-12-29: not a
+  default. A retry, a larger request on a second try, or another failure policy is one
+  pipeline's own add-on, and a description has no field for one yet. Today it is a hand
+  edit to `nextflow.config` in the run directory: a launch reports the file as edited
+  (`edited_since_render`), a later build that would write over it is refused until the
+  edit is set aside or carried forward (`run_production.run_dir_edited`), and no proof
+  covers it.
+- **Why a task failed is read for the first five that failed, and on a cluster.**
+  `cluster_job_status(…, run_dir=…)` carries the end of each one's own log (`log_end`,
+  2,000 bytes of `.command.log`); the rest are named with their work directories. A
+  failed proof on this machine carries the same. For a production run on this machine
+  the trace names each failed task's work directory and nothing reads the log.
+- **On a cluster a relaunch does not notice a data file replaced in place by one of the
+  same size** (`cache = 'lenient'`: path and size, no date). It does notice an edit to
+  the samplesheet or to a script (`checksum_of`).
+- **Nothing larger than a few samples has run.** The generated config holds a run to
+  500 jobs queued or running and 100 submissions a minute; neither number, nor the
+  manager job's own request, has been measured against a large samplesheet.
 - **How a reference was built is not in the pipeline's record.** The record anchors
   every shared file a param names; what made the file is recorded beside it
   (`.run_command.jsonl`, `<file>.source.json`, an acquisition's manifest and sha256
