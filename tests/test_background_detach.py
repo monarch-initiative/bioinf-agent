@@ -71,6 +71,11 @@ MINIMAL_ARGS: dict[str, dict] = {
     "download": {
         "project_name": "detach_proj", "compute_env_name": "hpc",
         "remote_abs_path": "/work/detach_src", "local_path": "/tmp/detach_dst"},
+    # The .sif is built on this machine and then sent: a multi-GB image outlasts the
+    # stream watchdog in either half.
+    "stage_apptainer_image": {
+        "project_name": "detach_proj", "compute_env_name": "hpc",
+        "freeze_request_key": "samtools=1.21|linux/amd64|none"},
 }
 
 # The slug each tool's `name_from` should pull out of MINIMAL_ARGS above.
@@ -84,6 +89,7 @@ EXPECTED_SLUG = {
     "build_pipeline": "detach_pipe",             # the description's name
     "upload": "detach_proj",
     "download": "detach_proj",
+    "stage_apptainer_image": "samtools-1.21-linux-amd64-none",   # the frozen env's request key
 }
 
 

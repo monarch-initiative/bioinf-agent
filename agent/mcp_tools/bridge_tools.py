@@ -501,6 +501,7 @@ def run_production_pipeline(project_name: str,
 
 
 @mcp.tool()
+@backgroundable("freeze_request_key")
 def stage_apptainer_image(project_name: str,
                           compute_env_name: str,
                           freeze_request_key: str,
@@ -524,8 +525,9 @@ def stage_apptainer_image(project_name: str,
 
     Budget for it accordingly: the .sif is built and transferred by US, so a
     multi-GB env costs local disk, local CPU and a real transfer — this is not
-    a cheap one-hop cluster-side pull. Idempotent: re-stages are a no-op when
-    the .sif already exists, so the cost is paid once per (env, digest).
+    a cheap one-hop cluster-side pull: start it with `background=True`.
+    Idempotent: re-stages are a no-op when the .sif already exists, so the
+    cost is paid once per (env, digest).
 
     Where the container artifact lands:
       .sif: `<env.container_upload_target>/<env_name>_<digest>.sif`
