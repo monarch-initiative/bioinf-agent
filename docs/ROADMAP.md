@@ -3,10 +3,10 @@
 This file is the canonical log of features **decided and deferred** to a later version.
 Each entry records the ruling and, where one exists, the design already agreed — so a
 future version starts from the decision, not from a re-derivation. v1 scope itself is
-defined by the end-to-end claim: *name a tool → frozen validated image → sealed workflow
-→ staged to the cluster → runs there → outputs verified at the locus → sealed record* —
-judged on the three artifacts a human reads (the ENV report, the build recipe, the RUN
-dashboard).
+defined by the end-to-end claim: *name a tool → frozen validated image → a pipeline
+written as a description and proven by running it → staged to the cluster → runs there →
+its results checked where they were written → the run's own records* — judged on the
+three artifacts a human reads (the ENV report, the build recipe, the pipeline's page).
 
 An item here is **out of v1 by decision, not by accident**. Do not build one "helpfully";
 re-scope it first.
@@ -24,11 +24,11 @@ will not stamp a false green on the launcher.
 **The "manifest of N envs" design is REJECTED (2026-10-11), not deferred.** A pipeline
 will not be one upstream image per process, adopted and validated one by one. The agent
 or the user packages tools into however many frozen environments make sense, and ONE
-rendered pipeline may run several of them, one of our frozen images per stage
-(`render_pipeline(cohort=)` already does). An upstream pipeline's own per-process images
-are never adopted. Do **not** wire up an engine-freeze route as a shortcut either —
-freezing the Nextflow engine and sealing would claim `validated_in_shipped_image` while
-every process ran in images this system never saw.
+built pipeline may run several of them, one of our frozen images per stage (every stage
+of a `build_pipeline` description names its own). An upstream pipeline's own per-process
+images are never adopted. Do **not** wire up an engine-freeze route as a shortcut either —
+freezing the Nextflow engine and building on it would record a passed proof while every
+process ran in images this system never saw.
 
 ### Long-read base-modification (5mC/m6A) methylation routing
 A real user ask, parked. The pod5 test data shipped 2026-06-04; the methylation routing
@@ -42,7 +42,8 @@ foundation; do not re-promise parallelism without a new ruling.
 ### Publication / methods-section renderer
 Explicitly not v1 — but the **information** must all be in the artifacts (a missing
 captured version is a v1 defect; a missing methods-paragraph renderer is not). A later
-`.py` script over sealed records is expected to be trivial if v1 captures everything.
+`.py` script over the records (an env's recipe and attestation, a pipeline's
+`.pipeline/pipeline.yaml`) is expected to be trivial if v1 captures everything.
 
 ### LLM-in-the-loop identity eval
 The intent corpus carries rows deferred on an identity judgment no harness can grade
@@ -66,22 +67,21 @@ Adopted 2026-08-31 as standing input; each item gets resolved, scheduled post-v1
 consciously waived — scope calls are the user's.
 
 1. **Type records at construction, seam by seam.** Runtime constructs typed observations
-   (`extra="forbid"`, no defaults — the `ShippedBinary` discipline); retire seal-walk
+   (`extra="forbid"`, no defaults — the `ShippedBinary` discipline); retire checking
    clauses as types absorb them. Typed so far: `ShippedBinary` and `ToolIdentity` at the
-   EnvCache write and the serve (WELL_FORMED), `PipelineStep`'s absolute-path and
-   resource-usage checks at construction (I6/I7), `ReferenceDatabase` at `patch_pipeline`,
-   `TestDataRef`/`TestSample` at the draft's `test_data` write. The draft itself is still
-   a dict: `pipeline_steps` as objects, constructed never merged, is the root-cause fix
-   for the compensating control systems (seal-time walk, PATCHABLE_KEYS, core_data
-   leaves, one-reading lint, render-parity tests). Parked until re-scoped.
+   EnvCache write and the serve (WELL_FORMED), and the whole pipeline side: a description
+   parses into typed models and the record generated from it is a `PipelineRecord`,
+   constructed and never merged. The install draft itself is still a dict, held in shape
+   by compensating controls (PATCHABLE_KEYS, core_data leaves, one-reading lint). Parked
+   until re-scoped.
 2. **Make observation-vs-claim structural.** Append-only observation log (runtime-only
    writer) + agent-writable claims overlay; a record is a fold of the two. Kills the
    anchor-laundering defect class by construction rather than by fill-only rules.
 3. **Schema-driven rendering.** Annotate model fields with display semantics; render
-   generically. "The page shows what the seal gated on" becomes structural instead of
-   being policed by ~145 parity tests over ~3,600 LOC of hand-per-field renderers.
+   generically. "The page shows what the record holds" becomes structural instead of
+   being policed by parity tests over hand-per-field renderers.
 4. **Scheduled real-bytes canary.** A nightly/weekly job running the docker-tier tests
-   plus one end-to-end freeze→seal on a canary tool (+ apptainer smoke where available),
+   plus one end-to-end freeze→build on a canary tool (+ apptainer smoke where available),
    so ecosystem drift (bioconda metadata, registries, apptainer versions) surfaces
    without a human driving a sea trial. CI infrastructure, not a meter.
 5. **Shrink the served tool-surface *schemas* — never the menu.** The always-resident
@@ -107,6 +107,11 @@ consciously waived — scope calls are the user's.
   resolver states the fact and the ride decides, which is the designed behaviour. A
   dedicated refusal state would add a second, name-shaped answer to a question already
   answered by disclosure.
+- **One upload is at most 5 GiB**, a file or a directory's total, on every wire
+  (`transfer._MAX_TRANSFER_BYTES`). The refusal's remedy, a compute node pulling it,
+  works for data with a URL: a larger file that exists only on this machine has no route
+  to a cluster through the agent, and a `.sif` over the limit is refused the same way
+  (`stage_apptainer_image` sends it through `upload`).
 - The accelerator probe's reach: loader-reachable `libcud*.so` layouts (or a
   *bundled-runtime* state for `accelerator`) — the docker-gated half of
   `tests/test_accelerator_probe_reach.py` fails loudly the moment the probe is widened.
@@ -119,10 +124,12 @@ it) replaced the recorded-run design. These are the things that design did and t
 does not, the limits of a proof run on a cluster, and the limits of a run. Each says
 what is true today so a later block starts from it; where one is a ruling it says so.
 
-- **A proof on a cluster has not yet run on a real one.** `prove_on_cluster=True` is
-  tested against a faked cluster: the launch, the wait, the records pulled back, the
-  results listing, and the literal text of every ssh command it sends. Its first real
-  run is still to come; drop this entry when it has passed.
+- **Nothing of the written pipeline has run on a real cluster yet.** A proof there
+  (`prove_on_cluster=True`) is tested against a faked cluster: the launch, the wait, the
+  records pulled back, the results listing, and the literal text of every ssh command it
+  sends. A production launch of a generated directory and the status read of its run are
+  tested the same way. The first real runs are still to come; drop this entry when they
+  have passed.
 - **One stage cannot be run on a cluster by itself.** `run_command` tries one command
   line in a frozen image on this machine only. On a cluster the unit is the whole
   pipeline (`build_pipeline(…, prove_on_cluster=True)`), or one data-preparing command
@@ -144,6 +151,10 @@ what is true today so a later block starts from it; where one is a ruling it say
   (`edited_since_render`), a later build that would write over it is refused until the
   edit is set aside or carried forward (`run_production.run_dir_edited`), and no proof
   covers it.
+- **A stage cannot name its own partition or QoS.** A description sizes a stage (`cpus`,
+  `mem`, `time`, `gpus`); where it is placed comes from the compute env's `slurm` block
+  (`partition` for every CPU stage, `gpu: {partition, qos}` for a GPU one). A stage that
+  needs another partition (a high-memory one) is the same hand edit to `nextflow.config`.
 - **Why a task failed is read for the first five that failed, and on a cluster.**
   `cluster_job_status(…, run_dir=…)` carries the end of each one's own log (`log_end`,
   2,000 bytes of `.command.log`); the rest are named with their work directories. A

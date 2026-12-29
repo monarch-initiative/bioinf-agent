@@ -14,7 +14,7 @@ Never write Nextflow, a launcher or a samplesheet yourself, and never hand over 
 
 ## Reading answers
 
-- Every tool answers with `outcome` (proven, degraded, refused, broke) and a `code`. A refusal names what to change: read it and change the call. Do not repeat the same call, and do not route around a refusal with shell.
+- Every answer has an `outcome` (proven, degraded, refused, broke, loop) and a `code`. A refusal names what to change: read it and change the call. Do not repeat the same call, and do not route around a refusal with shell.
 - `degraded` is a success with a stated limit. Repeat the limit when you report.
 - When the tools stop you (a gate, a licence, a missing capability), say what was found and what remains.
 

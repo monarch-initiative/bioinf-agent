@@ -181,7 +181,7 @@ flowchart TB
     end
 
     subgraph store[" YOUR ARTIFACTS · ~/bioinf_workspace "]
-        reports("environments/&lt;env&gt;/<br/>the image · env report · build recipe")
+        reports("environments/&lt;env&gt;/<br/>the record of each frozen environment:<br/>env report · build recipe (the image itself is in Docker)")
         containers("pipelines/&lt;name&gt;/<br/>built and proven pipelines, ready to copy next to the data")
     end
 
@@ -235,10 +235,10 @@ otherwise. (The last six rows need an external compute env defined in the config
 | *"Download the human reference genome"* | There is only so much the agent can infer, but will likely result in the latest release of the human genome (hg38.fa) from UCSC or Ensembl being downloaded to the common resources directory with a verifiable URL and traceable provenance. Alt contigs may or may not be included. More specific user supplied context and specification will allow the agent to make the proper decisions for your needs. | 
 | *"Install STAR and check that it actually works."* | The latest version will be installed and test read data run through it, inside the image that ships: a matching test dataset is picked from the bundled corpus. "Works" means the command exited cleanly and wrote its files; what is in them is for the agent to read and report, the system checks that they exist and are not empty. |
 | *"Download the human reference genome onto the cluster."* | The agent keeps the download off the login node: it runs as a job submitted to the scheduler (SLURM), so a compute node pulls the data straight onto the cluster and records its checksum. |
-| *"Upload these fastq files to the cluster."* | Copied up, then checksum-verified on the far side before the transfer is called done. Plain scp by default; if you configured Globus, every transfer uses it instead — and a really big one hands back a task id to check on later rather than blocking for hours. This is a generic request, but the more context here the better so the agent knows exactly what you need. |
+| *"Upload these fastq files to the cluster."* | Copied up, then checksum-verified on the far side before the transfer is called done. Plain scp by default; if you configured Globus, every transfer uses it instead, and one that outlasts the wait (about nine minutes) hands back a task id to check on later. One upload is at most 5 GiB, a file or a whole directory: anything bigger is fetched onto the cluster by a compute node from a URL, not pushed from your machine. This is a generic request, but the more context here the better so the agent knows exactly what you need. |
 | *"Make sure this pipeline works on the cluster."* | The pipeline's own test run happens on the cluster: the images are staged, the generated directory is launched there over a few example samples exactly as a real run is (`sbatch launcher.sh`), the job is waited for, and the pipeline is kept only if every stage finished and every result is there. Its page then says where it was tested, with each task's time and peak memory as measured on the cluster. Your own run is the same directory with your `samples.csv`. |
 | *"Run the pipeline over the data in my project directory."* | The built pipeline (a readable workflow plus a SLURM launcher) is copied into the run directory with your samplesheet, the images and every input path are checked on the cluster, the job is submitted, a record of the submission is saved, and it gets out of the way. Ask later *"how's the job doing?"* for status, and *"grab the results"* to fetch the outputs back, verified. |
-| *"Submit the job."* — with no account, partition, or memory given | The cluster's declared defaults fill in what you left out; anything still unknown is written on the record as unspecified rather than guessed. It can also read the available partitions and QoS off the live cluster for you. |
+| *"Submit the job."* — with no account, partition, or memory given | The account and partition you declared for the cluster fill in what you left out. A pipeline stage with no stated size gets a small default request (1 CPU, 8 GB, 4 hours), marked in the generated config as not sized for your data. It can also read the available partitions and QoS off the live cluster for you. |
 | *"Write the outputs to my colleague's directory."* — one you never granted | Refused, before anything touches the cluster. And there is no delete permission to grant at all, while uploads only ever write *new* files — the transfer surface cannot overwrite anything, anywhere. |
 
 ### Simple example — install a single tool
@@ -268,7 +268,8 @@ Docker daemon**, registered by digest. Its paper trail lands in `~/bioinf_worksp
 |----------|-----------|
 | the env image — in your local Docker daemon | for a clean conda tool like samtools, this is the community's pre-built BioContainer, adopted and pinned by content digest (`docker image ls` shows it) — the thing that actually runs; no image file is written anywhere |
 | its registry entry — `~/bioinf_workspace/environments/_env_cache.json` | maps your request to that digest, with the full package list and where validation ran — this entry is how the same ask next month comes back by hash instead of re-installing |
-| `environments/{name}/{name}.tar` — only once it ships | a registry-free `docker save` of the image, staged beside its record. The Apptainer conversion happens **on your machine** (apptainer running inside a pinned Linux container, so it works even on a Mac) and only the finished `.sif` is uploaded; until you ship somewhere, none of this exists |
+| `environments/{name}/{name}.tar` — only for an image built here | a registry-free `docker save` of the image, written beside its record when the environment is frozen. An adopted image like this one has none: it is pulled again by its digest |
+| the `.sif` — only once it ships | the Apptainer conversion happens **on your machine** (apptainer running inside a pinned Linux container, so it works even on a Mac) and the finished `.sif` is what is uploaded, with the environment's report and recipe beside it; until you ship somewhere, it does not exist |
 
 <!-- example:mapped_reads:begin · generated by scripts/readme_example.py from examples/mapped_reads/ · edit the script or the description, never this section -->
 ### A worked example, captured from a real run
@@ -417,20 +418,34 @@ generated directory is launched over its example rows the way a real run is, wai
 and kept only if every stage finished and every result is there. This is also the way for
 a pipeline too big for a laptop. What comes back is the same directory, its page saying
 the proof ran on the cluster, with each task's time and peak memory as measured there;
-your own run is that directory with your `samples.csv`.
+your own run is that directory with your `samples.csv`. While it waits, your machine has
+to stay awake with the ssh session open.
 Every path it touches must fall inside a directory your step-2 config granted, with the
 right permission; anything else is refused before a single ssh happens.
+
+**Your own samples, and when one fails.** A real run is the same directory with your
+`samples.csv`: one row per sample, with the columns of the one the pipeline was built
+with. It leaves `results/` (what the pipeline publishes), `work/` (each task's own
+directory) and `runs/<stamp>/` (the samplesheet as read, Nextflow's log, and a trace,
+report and timeline with every task's time and peak memory). A sample that fails stops
+only itself: every other sample runs to the end, and the run is then reported as failed.
+On a cluster, asking how the run is doing lists each failed task, the first few with the
+end of what they printed. Fix that sample's row, or leave it out, and launch again into
+the same directory: only the failed sample's tasks run, plus any stage that combines
+every sample, which waits until all the rows of the sheet are through. Nothing is retried
+on its own, and no job's memory or time request grows by itself.
 
 ### One environment, three forms
 
 The canonical form of every environment is a **Docker image, addressed by content
 digest** — everything builds, validates, and runs locally in that form, and no
 Apptainer is involved in local work at all. When an env ships to a cluster it is
-repackaged, not rebuilt: a `docker save` tarball for transport, converted **on your
-machine** to a `.sif` (the container format HPC clusters allow), still named by the
-same digest. Those two derived forms don't exist until you ship. Same bytes, two
-runtimes — a pipeline proven locally and one running on the cluster execute the
-identical environment.
+repackaged, not rebuilt: converted **on your machine** to a `.sif` (the container
+format HPC clusters allow), still named by the same digest, and the `.sif` is what is
+uploaded. The third form is a `docker save` tarball, kept beside the record of an image
+that was built here (an adopted image is pulled again by its digest instead). Same
+bytes, two runtimes — a pipeline proven locally and one running on the cluster execute
+the identical environment.
 
 ### When the agent asks something of you
 
@@ -449,6 +464,22 @@ this repo in the loop.
 
 ---
 
+## Where it stands
+
+Checked by real runs on a laptop: installing and freezing tools, trying a command,
+building a pipeline from a description and proving it, a production run, and a rerun
+after one sample failed. Two things are not yet shown:
+
+- **A real cluster.** A generated pipeline has not yet been launched on one: the cluster
+  launch, its status read and the test run on a cluster are so far checked against a
+  simulated cluster.
+- **Size.** Nothing larger than a handful of samples has gone through a generated
+  pipeline.
+
+The known limits of a run (what a rerun notices, what is recorded but not enforced, what
+a description cannot say yet) are listed in [docs/ROADMAP.md](docs/ROADMAP.md), under
+"The written pipeline".
+
 ## Tests
 
 pytest lives in the runtime env, so run it on that interpreter:
@@ -462,7 +493,7 @@ pytest lives in the runtime env, so run it on that interpreter:
 ## Docs
 
 - [CLAUDE.md](CLAUDE.md) — the full honesty contract, every primitive, and the protocol.
-- [docs/](docs/) — the roadmap (what is deferred, and why) and the intent grid.
+- [docs/](docs/) — the roadmap (what is deferred and why, and the known limits of a pipeline run) and the intent grid.
 - [docs/data_sources.md](docs/data_sources.md) — every dataset setup fetches, its licence, and who to credit.
 - [examples/mapped_reads/](examples/mapped_reads/) — the worked example above: its description, and what a real run of it printed.
 

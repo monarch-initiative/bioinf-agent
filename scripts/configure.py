@@ -1056,7 +1056,8 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=0,
                     help="port for --web (default: an ephemeral free port)")
     ap.add_argument("--file", default=None,
-                    help="configuration file (default: <workspace>/projects_access.yaml)")
+                    help="configuration file (default: ~/.bioinf_agent/projects_access.yaml, "
+                         "or $BIOINF_PROJECTS_ACCESS)")
     args = ap.parse_args()
 
     path = Path(args.file) if args.file else default_access_path()
