@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import shlex
 import sys
 
 import pytest
@@ -152,7 +154,7 @@ def spawned(monkeypatch, tmp_path):
     monkeypatch.setattr(ms, "_check_disk_failsafe", lambda: None)
 
     def _stub_start(command, *, env_name="", job_id="", working_dir="", tool=""):
-        rec["command"], rec["job_id"] = command, job_id
+        rec["command"], rec["job_id"], rec["working_dir"] = command, job_id, working_dir
         return {"job_id": job_id, "log_path": str(tmp_path / f"{job_id}.log"),
                 "state": "running", "pid": 4242}
 
@@ -184,6 +186,17 @@ def test_background_true_detaches_without_running_the_tool(name, spawned):
     assert "NOTHING has been produced" in out["note"]
     assert "check_job" in out["note"]
     assert f"agent.skills.job_runner {name} " in spawned["command"]
+
+
+def test_the_detached_job_starts_where_the_server_runs(spawned, tmp_path, monkeypatch):
+    """Same interpreter, same directory: `-m` then resolves `agent` for the child as
+    it did for the server (an interpreter whose installed `agent` is another checkout's
+    would run that checkout's tool), and a relative path names one file either way."""
+    import agent.mcp_server as ms
+    monkeypatch.chdir(tmp_path)
+    ms.upload(**MINIMAL_ARGS["upload"], background=True)
+    assert spawned["working_dir"] == str(tmp_path.resolve()) == os.getcwd()
+    assert spawned["command"].startswith(f"{shlex.quote(sys.executable)} -m agent.skills.job_runner upload ")
 
 
 @pytest.mark.parametrize("name", _tools())

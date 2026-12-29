@@ -177,13 +177,15 @@ def spawn_detached(tool: str, kwargs: dict, name_from: tuple[str, ...] = ()) -> 
         result_path.unlink()      # a stale result must never fool a poller
     args_path.write_text(json.dumps(kwargs))
 
-    # sys.executable, not bare `python`: the child must be the SAME interpreter
-    # the server runs under, or `import agent.mcp_server` can resolve to a
-    # different (or no) install.
+    # sys.executable, not bare `python`, started where this process runs: the
+    # child must be the SAME interpreter in the SAME directory, so that `-m`
+    # resolves `agent` as it did for the server. An interpreter whose installed
+    # `agent` is another checkout's would otherwise run that checkout's tool, and
+    # a relative path would mean one file in a call that waits and another here.
     cmd = " ".join(shlex.quote(x) for x in (
         sys.executable, "-m", "agent.skills.job_runner",
         tool, str(args_path), str(result_path)))
-    job = jm.start(cmd, job_id=job_id, tool=tool)
+    job = jm.start(cmd, job_id=job_id, tool=tool, working_dir=os.getcwd())
     if "error" in job:
         # `stage` is the key every background failure shares — the parent's
         # spawn refusal and the child's four in-runner failure modes all set it,
