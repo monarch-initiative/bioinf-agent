@@ -110,3 +110,62 @@ consciously waived — scope calls are the user's.
 - The accelerator probe's reach: loader-reachable `libcud*.so` layouts (or a
   *bundled-runtime* state for `accelerator`) — the docker-gated half of
   `tests/test_accelerator_probe_reach.py` fails loudly the moment the probe is widened.
+
+### The written pipeline: what it gives up, and what is open
+
+Recorded 2026-12-28. `build_pipeline` (a pipeline written as a description, generated,
+and proven by running it) replaced the recorded-run design. These are the things that
+design did and this one does not, and the limits of a proof run on a cluster. None is
+decided; each says what is true today so a later block starts from it.
+
+- **A proof on a cluster has not yet run on a real one.** `prove_on_cluster=True` is
+  tested against a faked cluster: the launch, the wait, the records pulled back, the
+  results listing, and the literal text of every ssh command it sends. Its first real
+  run is still to come; drop this entry when it has passed.
+- **One stage cannot be run on a cluster by itself.** `run_command` tries one command
+  line in a frozen image on this machine only. On a cluster the unit is the whole
+  pipeline (`build_pipeline(…, prove_on_cluster=True)`), or one data-preparing command
+  on a compute node (`acquire_reference_via_recipe(…, freeze_request_key=…, command=…)`).
+  A proof that fails there is not resumed: the next build runs every stage again in a
+  fresh directory.
+- **How a reference was built is not in the pipeline's record.** The record anchors
+  every shared file a param names; what made the file is recorded beside it
+  (`.run_command.jsonl`, `<file>.source.json`, an acquisition's manifest and sha256
+  sidecars), and `pipeline.html` does not show it.
+- **Time and memory are recorded, never enforced.** Each task's time, CPU use and peak
+  memory are in every run's `runs/<stamp>/trace.txt`, beside Nextflow's `report.html`
+  and `timeline.html`. The proof's are in the record, on the page beside each stage's
+  request, and in `build_pipeline`'s answer (`stages[].measured`): the cluster's own
+  numbers when the proof ran there. Nothing refuses a pipeline whose trace lacks a
+  value, no request is sized from them, and the record does not say whether a proof on
+  this machine ran under emulation (the page says it may have).
+- **A pipeline directory written by an earlier version does not load.**
+  `run_production_pipeline` refuses it (`run_production.pipeline_record_invalid`) and
+  `list_installed_pipelines` lists it with the reason its record could not be read. The
+  remedy is to build it again from its description; nothing converts one.
+- **A reference on a cluster that was cut short or replaced is not always caught at
+  launch.** A launch compares the sha256 a finished download left beside the file
+  (`<file>.source.sha256`) with the one the pipeline was built with. A file with no such
+  sidecar is reported as not compared and the launch goes ahead, downgraded
+  (`run_production.reference_unverified`); a path the pipeline was not built with (one
+  built on a laptop and pointed at the cluster's files) is reported as that and compared
+  with nothing. A file's size is read at launch and compared with nothing, though a
+  pipeline proven on the cluster recorded one, and the marker a cluster download writes
+  as its last act (`.acquired_<name>`) is read by nothing.
+- **A proof on a cluster hashes no result.** Each published result is recorded with its
+  size (nothing is hashed on a login node); a proof on this machine records its sha256
+  as well.
+- **The wait for a proof on a cluster is this machine's.** It must stay awake with the
+  ssh session open. The time limit counts queue time; a build that is interrupted
+  leaves the job running (`scancel <job id>`, from the job's log); a download of the
+  run's records that is still in flight after three tries fails the proof, with the run
+  left in its directory on the cluster.
+- **The cluster's copy of a proven pipeline can be left without its proof.** The record
+  and page that carry the proof are written over ssh into the directory the proof ran
+  in. A session that dropped, or a page too large to send as one command (roughly 96 KB;
+  the pages measured are 39 to 52 KB), leaves the ones written before the run; the
+  build's answer says so (`proof.cluster_copy`) and names the directory on this machine
+  that is the proven one.
+- **A result is checked for existence and size, not for its type**, and a description
+  has no way to name a service a stage needs while it runs (`start_service` serves the
+  session, not a pipeline).
