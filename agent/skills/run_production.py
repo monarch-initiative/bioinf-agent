@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import csv
 import glob
+import hashlib
 import io
 import os
 import base64
@@ -72,7 +73,8 @@ _LAUNCHER = "launcher.sh"
 #: params= and walltime= go into, and the samplesheet a re-launch runs.
 _RUN_TEXTS = (MANIFEST_PATH, RECORD_PATH, _PARAMS_FILE, _LAUNCHER, SAMPLESHEET_FILENAME)
 #: base64 sent per ssh hop by `_write_remote`: under the one-argument limit of a Linux
-#: command line (128 KiB) with room for the paths around it.
+#: command line (128 KiB) with room for the paths around it. A multiple of 4, so a file
+#: cut into pieces of this length is cut between base64 groups.
 _WRITE_HOP_BYTES = 96_000
 #: What a launch makes in a run directory beside the files it carries: Nextflow's own
 #: directories, the launcher's, and the published results (the default outdir).
@@ -692,7 +694,10 @@ def _write_remote(env: dict, run_dir: str, texts: Mapping[str, str], *, timeout:
     any login shell passes it intact), written beside the file and moved over it, so a
     failed write never leaves a file half written; a file in `modes` gets those
     permission bits (a script that must stay executable). Files travel in ssh hops of
-    at most `_WRITE_HOP_BYTES` of base64 each."""
+    at most `_WRITE_HOP_BYTES` of base64 each. A file larger than one hop travels in
+    pieces gathered beside it (`<file>.b64`), and is moved over the file only when what
+    they decode to has the file's sha256; a hop that fails midway leaves the pieces
+    there, and the next write of the file starts them over."""
     if not texts:
         return
     q = shlex.quote
@@ -700,16 +705,30 @@ def _write_remote(env: dict, run_dir: str, texts: Mapping[str, str], *, timeout:
     size = 0
     for rel, text in texts.items():
         path = f"{run_dir}/{rel}"
-        b64 = base64.b64encode(text.encode()).decode()
+        data = text.encode()
+        b64 = base64.b64encode(data).decode()
+        make = f"mkdir -p {q(path.rsplit('/', 1)[0])}"
+        chmod = f" && chmod {modes[rel]:o} {q(path)}" if modes and rel in modes else ""
+        land = f"mv {q(path + '.tmp')} {q(path)}{chmod} && echo {q('WROTE=' + rel)}"
+        if len(b64) > _WRITE_HOP_BYTES:
+            tmp, gathered = q(path + ".tmp"), q(path + ".b64")
+            hops += [[f"{make} && printf %s {b64[i:i + _WRITE_HOP_BYTES]} {'>>' if i else '>'} {gathered}"]
+                     for i in range(0, len(b64), _WRITE_HOP_BYTES)]
+            # sha256sum is the cluster's; shasum is what a Mac's shell has
+            hops.append([f"base64 -d < {gathered} > {tmp} && rm -f {gathered} && "
+                         f"if [ \"$( (sha256sum < {tmp} 2>/dev/null || shasum -a 256 < {tmp}) | cut -d' ' -f1)\" "
+                         f"= {hashlib.sha256(data).hexdigest()} ]; then {land}; else rm -f {tmp}; "
+                         f"echo {q('the pieces of ' + rel + ' did not add up to the file')} >&2; exit 1; fi"])
+            hops.append([])
+            size = 0
+            continue
         if hops[-1] and size + len(b64) > _WRITE_HOP_BYTES:
             hops.append([])
             size = 0
         size += len(b64)
-        chmod = f" && chmod {modes[rel]:o} {q(path)}" if modes and rel in modes else ""
-        hops[-1].append(f"mkdir -p {q(path.rsplit('/', 1)[0])} && printf %s {b64} | base64 -d > {q(path + '.tmp')} "
-                        f"&& mv {q(path + '.tmp')} {q(path)}{chmod} && echo {q('WROTE=' + rel)}")
+        hops[-1].append(f"{make} && printf %s {b64} | base64 -d > {q(path + '.tmp')} && {land}")
     wrote: list[str] = []
-    for hop in hops:
+    for hop in filter(None, hops):
         res = subprocess.run(_ssh_argv(env, _login_shell(" && ".join(hop))), capture_output=True, text=True,
                              timeout=timeout)
         wrote += [ln[len("WROTE="):] for ln in (res.stdout or "").splitlines() if ln.startswith("WROTE=")]

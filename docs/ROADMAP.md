@@ -162,10 +162,9 @@ decided; each says what is true today so a later block starts from it.
   left in its directory on the cluster.
 - **The cluster's copy of a proven pipeline can be left without its proof.** The record
   and page that carry the proof are written over ssh into the directory the proof ran
-  in. A session that dropped, or a page too large to send as one command (roughly 96 KB;
-  the pages measured are 39 to 52 KB), leaves the ones written before the run; the
-  build's answer says so (`proof.cluster_copy`) and names the directory on this machine
-  that is the proven one.
+  in, once the proof has passed. A session that dropped by then leaves the ones written
+  before the run; the build's answer says so (`proof.cluster_copy`) and names the
+  directory on this machine that is the proven one.
 - **A result is checked for existence and size, not for its type**, and a description
   has no way to name a service a stage needs while it runs (`start_service` serves the
   session, not a pipeline).

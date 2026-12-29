@@ -14,6 +14,7 @@ Two properties of the skills that build shell lines from agent-supplied text:
 from __future__ import annotations
 
 import ast
+import base64
 import os
 import shlex
 import subprocess
@@ -432,6 +433,65 @@ def test_the_run_dir_probe_reads_what_the_cluster_holds_and_the_rewrite_is_exact
     rp._write_remote(env, str(run), {"bin/x.sh": "#!/bin/sh\necho x\n"}, timeout=10, modes={"bin/x.sh": 0o755})
     assert (run / "bin" / "x.sh").read_text() == "#!/bin/sh\necho x\n"
     assert (run / "bin" / "x.sh").stat().st_mode & 0o777 == 0o755
+
+
+def _through_bash(monkeypatch, tmp_path, *, spoil=None) -> list[str]:
+    """Run every ssh hop of `run_production` through bash on this machine and return the
+    commands sent; `spoil(n, command)` may change the n-th before it runs."""
+    import subprocess
+    from agent.skills import run_production as rp
+    real, sent = subprocess.run, []
+
+    def fake_ssh(argv, **kw):
+        sent.append(argv[-1])
+        cmd = spoil(len(sent), argv[-1]) if spoil else argv[-1]
+        return real(["bash", "-c", cmd], capture_output=True, text=True,
+                    env={"PATH": "/usr/bin:/bin", "USER": "u", "HOME": str(tmp_path)})
+    monkeypatch.setattr(rp.subprocess, "run", fake_ssh)
+    return sent
+
+
+def test_a_file_larger_than_one_command_is_written_in_pieces_and_lands_whole(tmp_path, monkeypatch):
+    """One command line carries about 96 KB of a file (a Linux argument is at most
+    128 KiB), and a pipeline's page can be larger. Such a file travels in pieces and is
+    moved into place only whole; smaller files beside it travel as they always did."""
+    from agent.skills import run_production as rp
+    run = tmp_path / "run1"
+    run.mkdir()
+    (run / "pipeline.html").write_text("the page written before")
+    (run / "pipeline.html.b64").write_text("pieces left by a write that did not finish")
+    sent = _through_bash(monkeypatch, tmp_path)
+    page = "".join(f"<p>row {n}: it's \"$HOME\" `x` \\ %s é 漢</p>\n" for n in range(6000))
+    texts = {"a.txt": "small\n", "pipeline.html": page, "bin/z.sh": "#!/bin/sh\necho z\n"}
+    assert len(page.encode()) > 2 * rp._WRITE_HOP_BYTES
+    rp._write_remote({"host": "hpc.example.invalid", "user": "u"}, str(run), texts, timeout=30,
+                     modes={"bin/z.sh": 0o755})
+    assert {rel: (run / rel).read_text() for rel in texts} == texts
+    assert (run / "bin" / "z.sh").stat().st_mode & 0o777 == 0o755
+    assert sorted(p.name for p in run.rglob("*") if p.is_file()) == ["a.txt", "pipeline.html", "z.sh"], "nothing left beside"
+    assert all(len(cmd) < 128 * 1024 for cmd in sent), "every command fits in one argument"
+    pieces = -(-len(base64.b64encode(page.encode())) // rp._WRITE_HOP_BYTES)
+    assert pieces >= 3 and len(sent) == 1 + pieces + 1 + 1, "the file before, the pieces, the move, the file after"
+
+
+def test_pieces_that_do_not_add_up_to_the_file_are_not_moved_over_it(tmp_path, monkeypatch):
+    """A piece that arrives changed must not become the file: what the pieces decode to
+    is hashed where they were gathered, and the file there stays as it was."""
+    from agent.skills import run_production as rp
+    run = tmp_path / "run1"
+    run.mkdir()
+    (run / "pipeline.html").write_text("the page written before")
+    page = "".join(f"<p>row {n}</p>\n" for n in range(12000))
+    piece = base64.b64encode(page.encode()).decode()[:rp._WRITE_HOP_BYTES]
+    other = base64.b64encode(b"x" * (rp._WRITE_HOP_BYTES * 3 // 4)).decode()
+    _through_bash(monkeypatch, tmp_path, spoil=lambda n, cmd: cmd.replace(piece, other) if n == 1 else cmd)
+    with pytest.raises(rp._Refusal) as stop:
+        rp._write_remote({"host": "hpc.example.invalid", "user": "u"}, str(run), {"pipeline.html": page}, timeout=30)
+    out = stop.value.result
+    assert out["code"] == "run_production.config_write_failed" and out["rewritten"] == []
+    assert "the pieces of pipeline.html did not add up to the file" in out["error"]
+    assert (run / "pipeline.html").read_text() == "the page written before"
+    assert [p.name for p in run.iterdir()] == ["pipeline.html"], "neither the pieces nor what they decoded to are left"
 
 
 def test_a_value_reaches_nextflow_as_written():
