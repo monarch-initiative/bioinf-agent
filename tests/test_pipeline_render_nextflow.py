@@ -710,10 +710,14 @@ class TestConfig:
         """The default request is the cluster's: a laptop runs a task with what it has."""
         cfg = render_nextflow(_record())["nextflow.config"]
         assert ("process {\n"
-                "    // One failing sample stops nothing already running: in-flight tasks complete, nothing\n"
-                "    // new is submitted, and -resume re-runs the failed tasks and what follows them.\n"
-                "    errorStrategy = 'finish'\n"
-                "}") in cfg
+                "    // A sample that fails stops only itself: its own later stages are not run and every other\n"
+                "    // sample runs to the end. Launch again once it is put right: -resume runs the tasks that\n"
+                "    // failed and what follows them, and nothing that finished.\n"
+                "    errorStrategy = 'ignore'\n"
+                "}\n"
+                "// A run in which a task failed ends as a failed run, not as a clean one.\n"
+                "workflow.failOnIgnore = true\n") in cfg
+        assert "every_row" not in render_nextflow(_record())["main.nf"], "no cohort stage gathers anything here"
         assert ("            cache = 'lenient'\n"
                 "            // DEFAULT request — not sized for your data\n"
                 "            cpus = 1\n"

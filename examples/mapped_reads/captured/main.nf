@@ -26,6 +26,14 @@ def checksum_of(List files) {
     files.collect { f -> file(f, checkIfExists: true).bytes.sha256() }.join(' ')
 }
 
+// every_row(files): what a cohort stage takes from a per-sample stage: every row's files, in one list.
+// Nothing when a row's task failed on the way, so a cohort stage runs over every row of the samplesheet
+// or not at all. To run it over fewer samples, launch with a samplesheet that leaves the others out.
+def every_row(files) {
+    def n_rows = file(params.samplesheet, checkIfExists: true).splitCsv(header: true).size()
+    files.map { meta, f -> f }.collect(flat: false).filter { it.size() == n_rows }.map { it.flatten() }
+}
+
 // stage 1 of 4 · bwa · image sha256:c5d0c7ca366aa58f479e01f50cc99c35b6707c7e6d87fb919e7cd03a21ff4e89
 process ALIGN {
     tag { meta.sample }
@@ -79,7 +87,7 @@ process COUNT {
 }
 
 // stage 4 of 4 · bash combine.sh · image sha256:d1585753f42f3b89a3c64bcb4bf8f5553befd15c1b388d954a8b995e21ecf9a1
-// A cohort stage: runs ONCE, over every row, after COUNT has finished for every sample.
+// A cohort stage: runs ONCE, over every row, after COUNT has finished for every sample; not at all when a sample failed on the way (every_row).
 process TABLE {
     publishDir { "${params.outdir}" }, mode: params.publish_dir_mode, overwrite: true
 
@@ -117,5 +125,5 @@ workflow {
     ALIGN(rows, files("${params.index}*"))
     SORT(ALIGN.out.sam)
     COUNT(SORT.out.bam.join(SORT.out.bam_bai))   // .join() on meta: (meta, {SAMPLE}.bam) + (meta, {SAMPLE}.bam.bai) -> (meta, {SAMPLE}.bam, {SAMPLE}.bam.bai)
-    TABLE(COUNT.out.mapped_txt.map { meta, f -> f }.collect(), file(params.samplesheet, checkIfExists: true), file(params.combine_script), checksum_of([params.samplesheet, params.combine_script]))   // runs once, after every row's <sample>.mapped.txt from COUNT
+    TABLE(every_row(COUNT.out.mapped_txt), file(params.samplesheet, checkIfExists: true), file(params.combine_script), checksum_of([params.samplesheet, params.combine_script]))   // runs once, after every row's <sample>.mapped.txt from COUNT
 }

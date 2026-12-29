@@ -179,7 +179,10 @@ class TestNextflow:
         main = render_nextflow(de_record())["main.nf"]
         i = main.index("process MERGE_COUNTS {")
         block = main[main.rindex("// stage 4 of 5", 0, i): main.index("}\n", i) + 2]
-        assert "// A cohort stage: runs ONCE, over every row, after HTSEQ_COUNT has finished for every sample." in block
+        assert ("// A cohort stage: runs ONCE, over every row, after HTSEQ_COUNT has finished for every sample; "
+                "not at all when a sample failed on the way (every_row).\n") in block
+        # a cohort stage fed by another cohort stage gathers nothing itself
+        assert "// A cohort stage: runs ONCE, over every row.\nprocess DESEQ2 {" in main
         assert "tag {" not in block
         assert '    publishDir { "${params.outdir}" }, mode: params.publish_dir_mode, overwrite: true\n' in block
         assert ("    path 'htseq_count_counts/*' // every row's <sample>.counts.tsv, from HTSEQ_COUNT, "
@@ -204,9 +207,22 @@ class TestNextflow:
 
     def test_the_workflow_block_wires_collect_the_sheet_and_the_scripts(self):
         main = render_nextflow(de_record())["main.nf"]
-        assert ("    MERGE_COUNTS(HTSEQ_COUNT.out.counts_tsv.map { meta, f -> f }.collect(), file(params.merge_script), "
+        assert ("    MERGE_COUNTS(every_row(HTSEQ_COUNT.out.counts_tsv), file(params.merge_script), "
                 "checksum_of([params.merge_script]))"
                 "   // runs once, after every row's <sample>.counts.tsv from HTSEQ_COUNT\n") in main
+        assert ".collect()" not in main, "a plain collect would hand a cohort stage the samples that got through"
+
+    def test_a_cohort_stage_takes_every_rows_files_or_none(self):
+        """A failed task is set aside and the other samples run on: the helper a cohort stage
+        gathers through hands it every row's files, counted against the samplesheet as `rows`
+        reads it, or nothing."""
+        main = render_nextflow(de_record())["main.nf"]
+        assert ("def every_row(files) {\n"
+                "    def n_rows = file(params.samplesheet, checkIfExists: true).splitCsv(header: true).size()\n"
+                "    files.map { meta, f -> f }.collect(flat: false).filter { it.size() == n_rows }.map { it.flatten() }\n"
+                "}\n") in main
+        assert main.count("every_row(") == 3, "the comment that says what it is, the helper, and MERGE_COUNTS' one use of it"
+        assert main.index("def every_row(") < main.index("\nprocess ") and "        .splitCsv(header: true)\n" in main
         assert ("    DESEQ2(MERGE_COUNTS.out.counts_matrix_tsv, file(params.samplesheet, checkIfExists: true), "
                 "file(params.deseq2_script), checksum_of([params.samplesheet, params.deseq2_script]))\n") in main
         # donor and condition reach DESeq2 through the sheet file; no command binds them

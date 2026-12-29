@@ -66,10 +66,11 @@ channels `.join()`ed on meta; one that also consumes a path column joins `rows` 
 consuming only the row identity takes `val(meta)`.
 
 A COHORT stage has no meta: it runs once. Each of its collected inputs is the
-producer's `(meta, path)` channel mapped to its paths and `.collect()`ed — Nextflow
-runs the process only once every row has emitted — staged into one directory named
-after the placeholder; an artifact from another cohort stage is that stage's plain
-`path` channel; it publishes flat under `params.outdir`.
+producer's `(meta, path)` channel through `every_row`: the paths of every row in one
+list, staged into one directory named after the placeholder — and nothing when a row
+did not get that far, so the process runs over every row or not at all; an artifact
+from another cohort stage is that stage's plain `path` channel; it publishes flat
+under `params.outdir`.
 
 What is refused: a `$`, a backslash or a `\"\"\"` in a command (the script
 block is a Groovy triple-quoted string, which rewrites all three in transit); a stage,
@@ -559,11 +560,11 @@ def _stage_call(stage: PipelineStage, ctx: _Context) -> tuple[str, Optional[str]
     args: list[str] = []
     comment = None
     if stage.scope == "cohort":
-        # once over every row: each collected input is its producer's channel, paths only,
-        # collected — the process runs when every row has emitted; a cohort artifact is its
-        # producer's plain path channel
+        # once over every row: each collected input is its producer's channel through
+        # every_row — the process runs when every row has emitted, and not when one did not;
+        # a cohort artifact is its producer's plain path channel
         for i in io["collects"]:
-            args.append(f"{i.from_stage}.out.{_producer_slug(stage, i, ctx)}.map {{ meta, f -> f }}.collect()")
+            args.append(f"{_EVERY_ROW_FN}({i.from_stage}.out.{_producer_slug(stage, i, ctx)})")
         args += [f"{i.from_stage}.out.{_producer_slug(stage, i, ctx)}" for i in io["artifacts"]]
         if io["collects"]:
             what = " + ".join(f"every row's {ctx.words(i.artifact or i.name)} from {i.from_stage}" for i in io["collects"])
@@ -604,7 +605,8 @@ def _render_process(record: PipelineRecord, stage: PipelineStage, ctx: _Context)
     if cohort:
         froms = sorted({i.from_stage for i in io["collects"] if i.from_stage})
         head.append("// A cohort stage: runs ONCE, over every row"
-                    + (f", after {', '.join(froms)} has finished for every sample" if froms else "") + ".")
+                    + (f", after {', '.join(froms)} has finished for every sample; not at all when a "
+                       f"sample failed on the way ({_EVERY_ROW_FN})" if froms else "") + ".")
 
     body: list[str] = []
     # Closures, not strings: a directive that names a task input must be evaluated
@@ -767,6 +769,22 @@ _CHECKSUM_DEF = "\n".join([
     "}"])
 
 
+#: What a cohort stage takes from a per-sample stage, and the helper main.nf defines to
+#: gather it. A task that fails is set aside and every other sample runs on (nextflow.config,
+#: errorStrategy), so a plain `.collect()` would hand a cohort stage the samples that got
+#: through and it would publish a result over fewer samples than the samplesheet names.
+#: The row count is read with the splitter `rows` is read with, so the two cannot disagree.
+_EVERY_ROW_FN = "every_row"
+_EVERY_ROW_DEF = "\n".join([
+    f"// {_EVERY_ROW_FN}(files): what a cohort stage takes from a per-sample stage: every row's files, in one list.",
+    "// Nothing when a row's task failed on the way, so a cohort stage runs over every row of the samplesheet",
+    "// or not at all. To run it over fewer samples, launch with a samplesheet that leaves the others out.",
+    f"def {_EVERY_ROW_FN}(files) {{",
+    f"{_INDENT}def n_rows = file(params.{SAMPLESHEET_PARAM[0]}, checkIfExists: true).splitCsv(header: true).size()",
+    f"{_INDENT}files.map {{ meta, f -> f }}.collect(flat: false).filter {{ it.size() == n_rows }}.map {{ it.flatten() }}",
+    "}"])
+
+
 def _render_main(record: PipelineRecord, ctx: _Context) -> str:
     n_cohort = sum(1 for s in record.stages if s.scope == "cohort")
     how = ("each stage run once per samples.csv row" if not n_cohort else
@@ -786,6 +804,8 @@ def _render_main(record: PipelineRecord, ctx: _Context) -> str:
         parts += [_DECLARED_DEF, ""]
     if any(_stage_inputs(s, ctx)["edited"] for s in record.stages):
         parts += [_CHECKSUM_DEF, ""]
+    if any(s.scope == "cohort" and _stage_inputs(s, ctx)["collects"] for s in record.stages):
+        parts += [_EVERY_ROW_DEF, ""]
     for s in record.stages:
         parts += [_render_process(record, s, ctx), ""]
     parts.append(_render_workflow_block(record, ctx))
@@ -953,10 +973,13 @@ def _render_config(record: PipelineRecord, ctx: _Context) -> str:
     L += [f"{_INDENT * 2}}}", f"{_INDENT}}}", "}", ""]
 
     L += ["process {",
-          f"{_INDENT}// One failing sample stops nothing already running: in-flight tasks complete, nothing",
-          f"{_INDENT}// new is submitted, and -resume re-runs the failed tasks and what follows them.",
-          f"{_INDENT}errorStrategy = 'finish'"]
-    L += ["}", ""]
+          f"{_INDENT}// A sample that fails stops only itself: its own later stages are not run and every other",
+          f"{_INDENT}// sample runs to the end. Launch again once it is put right: -resume runs the tasks that",
+          f"{_INDENT}// failed and what follows them, and nothing that finished.",
+          f"{_INDENT}errorStrategy = 'ignore'",
+          "}",
+          "// A run in which a task failed ends as a failed run, not as a clean one.",
+          "workflow.failOnIgnore = true", ""]
 
     L.append(RUN_RECORD_CONFIG)
     return "\n".join(L) + "\n"
