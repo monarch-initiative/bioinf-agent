@@ -434,7 +434,8 @@ def _check_images_local(record: PipelineRecord) -> None:
                       f"{len(missing)} image(s) the pipeline runs in are not in the local Docker daemon: "
                       f"{[im['image'] for im in missing]}",
                       missing_images=missing,
-                      remedy="`docker load -i <workspace>/environments/<env>/<env>.tar`, or freeze the env again")
+                      remedy="`docker pull <image>` for one named by a registry digest, `docker load -i "
+                             "<workspace>/environments/<env>/<env>.tar` for one built here, or freeze the env again")
 
 
 def _check_images_cluster(record: PipelineRecord, env: dict, env_name: str, project_name: str, timeout: int) -> None:

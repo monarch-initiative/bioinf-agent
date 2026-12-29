@@ -211,7 +211,7 @@ class TestAuthGate:
     def test_env_without_container_upload_target_refused(
             self, tmp_path, monkeypatch):
         # No container_upload_target declared at all. Container
-        # artifacts (.sif + .tar) have nowhere legal to land; the
+        # artifacts (the .sif and the env's record) have nowhere legal to land; the
         # primitive must refuse — NOT silently fall back to
         # agent_common_data_target. The user defines the rails.
         access_path = _write_access(tmp_path, {

@@ -407,7 +407,7 @@ def stage_apptainer_image(
                 f"compute_env_access entry for compute_env "
                 f"{compute_env_name!r}")
 
-        # Container artifacts (.sif + .tar) land ONLY in the env's
+        # Container artifacts (the .sif and the env's record) land ONLY in the env's
         # container_upload_target — no fallback to agent_common_data_target
         # (that zone is for reference data, per
         # [[project-container-artifacts-routing]]). If the env doesn't
@@ -421,7 +421,7 @@ def stage_apptainer_image(
                 error=f"env {compute_env_name!r} has no `container_upload_target` "
                 f"with `upload` permission. Declare one in projects_access.yaml "
                 f"under compute_envs[name={compute_env_name!r}]; container "
-                f"artifacts (.sif + .tar) land there exclusively — they do NOT "
+                f"artifacts (the .sif and the env's record) land there exclusively — they do NOT "
                 f"fall back to agent_common_data_target.")
 
         env_name_for_sif = (record.get("name")

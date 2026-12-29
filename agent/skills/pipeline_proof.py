@@ -98,8 +98,9 @@ def check_preconditions(record: PipelineRecord) -> Optional[dict]:
         return refused("pipeline.proof_image_missing", success=False,
                        error=f"{len(missing)} image(s) the stages run in are not in the local Docker daemon: {missing}",
                        missing_images=missing,
-                       remedy="`docker load -i <workspace>/environments/<env>/<env>.tar`, or freeze the env again, "
-                              "then build again: the proof runs the stages in these images")
+                       remedy="`docker pull <image>` for one named by a registry digest, `docker load -i "
+                              "<workspace>/environments/<env>/<env>.tar` for one built here, or freeze the env "
+                              "again; then build again: the proof runs the stages in these images")
     effective = {p.name.lower(): str(p.default) for p in record.params if p.kind == "shared" and p.default}
     try:
         shared, prefixes, files = rp._bound_paths(record, effective, record.samplesheet.rows)
