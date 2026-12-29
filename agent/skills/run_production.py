@@ -323,10 +323,12 @@ def _check_samplesheet(text: str, record: PipelineRecord, where: str) -> tuple[l
 
 def _bound_paths(record: PipelineRecord, effective: Mapping[str, str], rows: list[dict]) -> tuple[dict[str, str], list[str], list[str]]:
     """What the run binds at the locus: {param key: absolute path} for the shared path
-    parameters, the prefixes (an index family) among them, and every other file the
-    run stages: each path cell of the samplesheet, and the index files the record
-    stages beside a path. A relative parameter value names a file inside the run
-    directory (a carried script) and is not checked at the locus."""
+    parameters, the prefixes (an index family) among them, and every file the run
+    stages: each shared file, each path cell of the samplesheet, and the index files
+    the record stages beside a path. A path one parameter names as a file and another
+    as a prefix (a FASTA, and the index built beside it) is in both lists. A relative
+    parameter value names a file inside the run directory (a carried script) and is
+    not checked at the locus."""
     shared: dict[str, str] = {}
     prefixes: list[str] = []
     files: list[str] = []
@@ -352,7 +354,7 @@ def _bound_paths(record: PipelineRecord, effective: Mapping[str, str], rows: lis
         shared[key] = val
         if p.value_kind == "prefix":
             prefixes.append(val)
-        elif p.index_files:
+        else:
             stage(val, p.index_files, f"params.{key}")
     for r in rows:
         for c in record.samplesheet.columns:
@@ -552,24 +554,25 @@ def _observe_cluster(env: dict, paths: list[str], *, timeout: int) -> dict:
 
 
 def _reference_check(record: PipelineRecord, shared: Mapping[str, str], *, locus: str,
-                     env: dict, timeout: int, prefixes: Collection[str] = ()) -> dict:
+                     env: dict, timeout: int) -> dict:
     """The shared files this run binds against what the pipeline was BUILT with
-    (`record.inputs`); one verdict. A `prefixes` entry names a family of files (an
-    index), observed as such rather than as one file."""
+    (`record.inputs`); one verdict. A prefix parameter names a family of files (an
+    index), observed as such rather than as one file; a path another parameter also
+    names as a file is observed as that file."""
     if not shared:
         return {"status": data_pins.NOT_ATTEMPTED, "reason": "the pipeline binds no shared path parameter",
                 "locus": locus, "findings": []}
     observed: dict[str, dict] = {}
     if locus == "cluster":
-        plain = sorted(set(shared.values()) - set(prefixes))
+        families = {p.name.lower() for p in record.params if p.kind == "shared" and p.value_kind == "prefix"}
+        plain = sorted({path for slot, path in shared.items() if slot not in families})
         observed = _observe_cluster(env, plain, timeout=timeout) if plain else {}
-        family = sorted(set(shared.values()) & set(prefixes))
+        family = sorted({path for slot, path in shared.items() if slot in families} - set(plain))
         if family:
             missing = set(_remote_prefixes_exist(env, family, timeout=timeout)["missing"])
             observed.update({p: {"exists": p not in missing, "sha256": ""} for p in family})
-    anchors = {i.path: i.model_dump() for i in record.inputs}
     findings = data_pins.check_bound_inputs(
-        anchors, shared, locus=locus,
+        [i.model_dump() for i in record.inputs], shared, locus=locus,
         remote_presence={p: o.get("exists") for p, o in observed.items()},
         remote_sha256={p: o.get("sha256", "") for p, o in observed.items()})["findings"]
     counts = {v: sum(1 for f in findings if f["verdict"] == v)
@@ -1114,8 +1117,7 @@ def run_production_pipeline(project_name: str,
                                      "or run `source scripts/activate.sh` and launch by hand")
             _check_images_local(record)
             _check_paths_local(plain, prefixes)
-        reference_check = _reference_check(record, shared, locus=locus, env=env, timeout=timeout,
-                                           prefixes=prefixes)
+        reference_check = _reference_check(record, shared, locus=locus, env=env, timeout=timeout)
         value_check = _value_check(record, effective, rows)
 
         # ─── The run directory ──────────────────────────────────────────

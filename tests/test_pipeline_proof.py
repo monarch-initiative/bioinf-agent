@@ -145,6 +145,28 @@ class TestPreconditions:
         r = PP.check_preconditions(rec)
         assert r["code"] == "pipeline.proof_inputs_missing" and r["missing_inputs"] == [prefix], r
 
+    def test_a_file_that_is_also_an_indexs_prefix_must_itself_be_there(self, monkeypatch, tmp_path):
+        """A FASTA and the index beside it share one path. The index's files being there
+        does not make the FASTA present."""
+        from pipeline_fixtures import probe_description
+
+        from agent.skills import run_production as rp
+        monkeypatch.setattr(rp, "_docker_image_present", lambda image: True)
+        fa = tmp_path / "g.fa"
+        (tmp_path / "g.fa.bwt").write_text("i")
+        rec = record_of(probe_description(
+            {"sim": {"run": "tool sim {genome} > {sample}.fq", "out": {"fq": "{sample}.fq"}},
+             "map": {"run": "tool map {index} {sim.fq} > {sample}.sam", "out": {"sam": "{sample}.sam"}}},
+            params={"genome": {"file": str(fa)}, "index": {"prefix": str(fa)}}), local_runtime=_runtime(tmp_path))
+        r = PP.check_preconditions(rec)
+        assert r["code"] == "pipeline.proof_inputs_missing" and r["missing_inputs"] == [str(fa)], r
+        fa.write_text(">1\nACGT\n")
+        assert PP.check_preconditions(rec) is None
+        (tmp_path / "g.fa.bwt").unlink()
+        fa.unlink()
+        (tmp_path / "g.fa.fai").write_text("i")   # the family alone
+        assert PP.check_preconditions(rec)["missing_inputs"] == [str(fa)]
+
 
 class TestRunProof:
     def _fake_run(self, monkeypatch, *, rc=0, trace=TRACE, timeout=False, published=PUBLISHED, stdout="out",

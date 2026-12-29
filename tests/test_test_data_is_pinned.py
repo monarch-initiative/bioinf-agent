@@ -92,7 +92,7 @@ def test_an_oversized_input_is_not_reported_as_mutated(tmp_path, monkeypatch):
     compare as a mismatch — a report crying a false mutation is itself a lie."""
     reads = _reads(tmp_path)
     built = cd.anchor_for_path(reads)
-    anchors = {reads: {"param": "r1", "path": reads, **built.model_dump()}}
+    anchors = [{"param": "r1", "path": reads, **built.model_dump()}]
     monkeypatch.setattr(cd, "ANCHOR_HASH_CAP_BYTES", 4)
     r = data_pins.check_bound_inputs(anchors, {"r1": reads})
     assert r["counts"][data_pins.DIVERGED] == 0

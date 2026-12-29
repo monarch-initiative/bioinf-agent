@@ -2,9 +2,9 @@
 data_pins — is the data this PRODUCTION run binds the data the pipeline was built with?
 
 A pipeline is proven on the shared files its description names, and the record keeps
-what each of them was at that moment (`PipelineRecord.inputs`: one anchor per file, by
-`core_data.anchor_for_path`). A production run binds shared files again, often the same
-ones. This module compares the two and says, per bound path, one of four things:
+what each of them was at that moment (`PipelineRecord.inputs`: one anchor per parameter,
+by `core_data.anchor_for_path`). A production run binds shared files again, often the
+same ones. This module compares the two and says, per bound parameter, one of four things:
 
     match       the path is one the pipeline was built with, and its content is the same
     diverged    the path is one the pipeline was built with, and its content changed
@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import glob
 from pathlib import Path
-from typing import Mapping, Optional
+from typing import Mapping, Optional, Sequence
 
 from agent.models.core_data import ANCHOR_HASH_CAP_BYTES, anchor_for_path
 
@@ -132,12 +132,21 @@ def _classify_cluster(bound_path: str, anchor: Optional[Mapping], present: Optio
     return row
 
 
-def check_bound_inputs(anchors: Mapping[str, Mapping], inputs: Mapping[str, str], *,
+def _anchor_of(anchors: Sequence[Mapping], slot: str, path: str) -> Optional[Mapping]:
+    """The anchor the build left for `path` under this parameter; failing that, one it
+    left for the path under another. Two parameters may name one path (a FASTA, and the
+    index whose prefix it is), and each is compared as what it was built as."""
+    on_path = [a for a in anchors if a.get("path") == path]
+    return next((a for a in on_path if a.get("param") == slot), on_path[0] if on_path else None)
+
+
+def check_bound_inputs(anchors: Sequence[Mapping], inputs: Mapping[str, str], *,
                        locus: str = "local",
                        remote_presence: Optional[Mapping[str, bool]] = None,
                        remote_sha256: Optional[Mapping[str, str]] = None) -> dict:
     """Compare what this run BINDS (`inputs`: {param key: path}) with what the pipeline
-    was BUILT with (`anchors`: {path: {param, kind, sha256, size_bytes}}).
+    was BUILT with (`anchors`: the record's own list, one {param, path, kind, sha256,
+    size_bytes} per parameter).
 
     Returns {status, findings[], counts}. The direction is bound input → anchor, never
     the reverse: an anchored file this run does not bind is not a divergence. `status`
@@ -145,7 +154,7 @@ def check_bound_inputs(anchors: Mapping[str, Mapping], inputs: Mapping[str, str]
     else is reported for what it is, never rounded up."""
     findings = []
     for slot, path in (inputs or {}).items():
-        anchor = anchors.get(path)
+        anchor = _anchor_of(anchors, slot, path)
         if locus == "cluster":
             row = _classify_cluster(path, anchor, (remote_presence or {}).get(path),
                                     (remote_sha256 or {}).get(path, ""))
