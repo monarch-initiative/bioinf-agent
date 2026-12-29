@@ -242,6 +242,9 @@ def _isolate_agent_record_writers(tmp_path: Path, monkeypatch):
                        str(tmp_path / "_workspace" / "projects_access.yaml"))
     monkeypatch.setenv("BIOINF_RESOURCES", str(tmp_path / "_workspace" / "resources"))
     monkeypatch.setenv("BIOINF_ENVS", str(tmp_path / "_workspace" / "envs"))
+    # A test that runs the job runner in-process (`job_runner.main`) marks its own process
+    # as a detached job, for good; no test starts with another's mark.
+    monkeypatch.delenv("BIOINF_DETACHED_TOOL", raising=False)
     yield
 
 
