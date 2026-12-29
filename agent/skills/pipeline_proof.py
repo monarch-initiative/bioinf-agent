@@ -58,8 +58,6 @@ from agent.skills.pipeline_render_nextflow import OUTDIR_PARAM, RUN_HPC
 PROOF_TIMEOUT_S_DEFAULT = 7200
 #: The columns of `trace.txt` the proof reads (nextflow.config's TRACE_FIELDS writes them).
 _TASK_FIELDS = ("name", "status", "exit", "realtime", "peak_rss", "container")
-#: How much of Nextflow's own error text a failed proof hands back.
-_ERROR_TEXT_CAP = 4000
 #: How many entries of a cluster proof's results directory one listing reads; a
 #: directory holding more is not checked.
 _RESULTS_LISTING_CAP = 20000
@@ -602,6 +600,7 @@ def nextflow_error(records_dir: Path) -> str:
     the end of what the run printed when it reported none. What the run printed is
     `proof.stdout` and `proof.stderr` of a run on this machine, and the manager job's
     `.out` and `.err` of one on the cluster."""
+    from agent.skills.cluster_jobs import error_report
     records_dir = Path(records_dir)
     files = [records_dir / "proof.stdout", records_dir / "proof.stderr",
              *sorted(records_dir.glob("*.out")), *sorted(records_dir.glob("*.err"))]
@@ -612,9 +611,9 @@ def nextflow_error(records_dir: Path) -> str:
         except OSError:
             texts.append("")
     for text in texts:
-        at = text.find("ERROR ~")
-        if at >= 0:
-            return text[at:at + _ERROR_TEXT_CAP].rstrip()
+        said = error_report(text)
+        if said:
+            return said
     said = [t.strip() for t in reversed(texts) if t.strip()]
     return said[0][-1500:] if said else ""
 

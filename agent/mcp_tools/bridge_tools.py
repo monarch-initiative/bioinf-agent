@@ -387,6 +387,11 @@ def cluster_job_status(project_name: str,
     and for how long), and a verdict over the tasks: succeeded, failed, running,
     not_started (the manager is queued) or unobserved (the manager ended and left no
     task record in run_dir — check that run_dir is where it was launched).
+    When the run reported an error, `pipeline.nextflow_error` is Nextflow's own
+    report of it: for the first task that failed, the process, its command, its
+    exit status, the end of its output and its work directory. Once that is put
+    right, `run_production_pipeline` on the same `run_dir` re-launches with
+    `-resume`: what finished is not run again.
 
     `wait_s`: block up to that many seconds (capped at 540) until something
     changes — the job's state, or a task starting or finishing — so ONE call

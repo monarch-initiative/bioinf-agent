@@ -213,7 +213,8 @@ def cluster_job_status(project_name: str,
     SLURM job id, plus every task submitted and not finished yet with the
     scheduler's state for it (PENDING and why, RUNNING where and for how long),
     a count per status, and a verdict over the tasks. The manager's own row is
-    never reported as the work.
+    never reported as the work. When the run reported an error, `nextflow_error`
+    is Nextflow's own report of it, from the manager's log (`error_report`).
 
     `wait_s` blocks up to that many seconds (capped at 540, under the stream
     watchdog) until something changes: a job's state, or a task starting or
@@ -389,6 +390,27 @@ def _progress(status: dict) -> tuple:
 #: Trace statuses a run can leave a task in, in Nextflow's own vocabulary. A task a
 #: resumed run reused is CACHED: done, as much as one it ran.
 TASK_DONE, TASK_FAILED = frozenset({"COMPLETED", "CACHED"}), "FAILED"
+#: Where Nextflow's report of an error starts in what a run printed, how much of the
+#: report an answer carries, and how many bytes of a manager's log are read for it.
+ERROR_MARK, ERROR_TEXT_CAP, _ERROR_BYTES = "ERROR ~", 4000, 65536
+
+
+def error_report(text: str) -> str:
+    """Nextflow's own report of an error, out of what a run printed: from the line that
+    marks it to the end, "" when the run reported none. For a task that failed it names
+    the process, its command, its exit status, the end of its output and its work
+    directory; Nextflow prints it for the first task that fails and for no later one.
+    A report longer than ERROR_TEXT_CAP is cut in the middle, and says so: its start
+    names the process and the command, and the reason is at the end of the output."""
+    at = text.find(ERROR_MARK)
+    if at < 0:
+        return ""
+    said = text[at:].strip()
+    if len(said) <= ERROR_TEXT_CAP:
+        return said
+    head = ERROR_TEXT_CAP * 3 // 8
+    return (f"{said[:head]}\n[... {len(said) - ERROR_TEXT_CAP} characters left out ...]\n"
+            f"{said[head - ERROR_TEXT_CAP:]}")
 
 
 def _build_pipeline_run_cmd(run_dir: str, job_id: str) -> str:
@@ -407,7 +429,13 @@ def _build_pipeline_run_cmd(run_dir: str, job_id: str) -> str:
               f'echo TRACE_BEGIN; cat {q(run_dir)}/"$stamp"/trace.txt; echo; echo TRACE_END; fi; '
               f'if [ -n "$stamp" ] && seen {q(run_dir)}/"$stamp"/nextflow.log; then '
               f'echo SUBMITTED_BEGIN; grep -o "submitted process .* > jobId: [0-9]*; workDir: [^ ]*" '
-              f'{q(run_dir)}/"$stamp"/nextflow.log; echo SUBMITTED_END; fi; exit 0')
+              f'{q(run_dir)}/"$stamp"/nextflow.log; echo SUBMITTED_END; fi; '
+              # the manager's log from the line Nextflow marks an error on, for the run read
+              # above: the last one the log opens. LC_ALL=C: what follows quotes a task's
+              # own output, not always text, and awk stops at such a byte under some locales
+              f"echo ERROR_BEGIN; LC_ALL=C awk '/^run records: /{{e=\"\"; p=0}} /{ERROR_MARK}/{{p=1}} "
+              f"p{{e = e $0 \"\\n\"}} END{{printf \"%s\", e}}' \"$out\" "
+              f"| head -c {_ERROR_BYTES}; echo; echo ERROR_END; exit 0")
     return _login_shell(script)
 
 
@@ -536,7 +564,8 @@ def _read_pipeline_run(env: dict, run_dir: str, job_id: str, manager_rows: list[
     argv = _ssh_argv(env, _build_pipeline_run_cmd(run_dir, job_id))
     hop = _hop_s(timeout, deadline)
     try:
-        res = subprocess.run(argv, capture_output=True, text=True, timeout=hop)
+        # a task's own output is in what this hop reads, and is not always text
+        res = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=hop)
     except subprocess.TimeoutExpired:
         if hop < timeout:
             raise
@@ -570,11 +599,13 @@ def _read_pipeline_run(env: dict, run_dir: str, job_id: str, manager_rows: list[
                                    deadline=deadline)
     tasks = [_task_view(r) for r in trace_rows] + in_flight
     summary = dict(Counter(t.get("status", "") for t in tasks))
+    said = error_report("\n".join(_block(lines, "ERROR")))
     # the verdict and the summary lead: the task list is as long as the run
     return {"run_dir": run_dir, "verdict": _pipeline_verdict(tasks, manager_rows),
             "task_summary": summary, "manager_log": out_log, "stamp": stamp,
             "run_records": f"{run_dir}/{stamp}" if stamp else None,
-            **({"scheduler_unread": unread} if unread else {}), "tasks": tasks}
+            **({"scheduler_unread": unread} if unread else {}),
+            **({"nextflow_error": said} if said else {}), "tasks": tasks}
 
 
 # ---------------------------------------------------------------------------

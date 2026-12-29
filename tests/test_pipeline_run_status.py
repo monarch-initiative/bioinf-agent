@@ -552,3 +552,147 @@ def test_a_look_that_hangs_still_ends_the_wait_by_its_cap(tmp_path, monkeypatch)
                               access_path=_access(tmp_path))
     assert r["waited_s"] <= 540 and r["pipeline"]["tasks"], "the last answer stands"
     assert hops[-1][1] < 60, "the hanging hop was held to the time left, not its own 60 s"
+
+
+# ---------------------------------------------------------------------------
+# What Nextflow said about a failure
+# ---------------------------------------------------------------------------
+
+#: A failed task as Nextflow reports it in a manager's log: a real run's text, its
+#: paths shortened.
+_REPORT = """\
+ERROR ~ Error executing process > 'ALIGN (MIXED01)'
+
+Caused by:
+  Process `ALIGN (MIXED01)` terminated with an error exit status (1)
+
+
+Command executed:
+
+  bwa mem -t 2 chr22.fa HG00096_R1.fastq.gz NA12878_R2.fastq.gz > MIXED01.sam
+
+Command exit status:
+  1
+
+Command output:
+  (empty)
+
+Command error:
+  [M::bwa_idx_load_from_disk] read 0 ALT contigs
+  [M::process] read 20000 sequences (1120000 bp)...
+  [mem_sam_pe] paired reads have different names: "SRR1517830.1", "ERR001268.1"
+
+Work dir:
+  /w/run1/work/40/c60c6654fa3b3375ec91f69cbf0253
+
+Container:
+  /w/containers/bwa.sif
+
+Tip: when you have fixed the problem you can continue the execution adding the option `-resume` to the run command line
+
+ -- Check '.nextflow.log' file for details
+Execution cancelled -- Finishing pending tasks before exit
+"""
+_BANNER = "N E X T F L O W  ~  version 26.04.6\nLaunching `main.nf` [tiny_murdock] - revision: 1676ca54b3\n"
+_OPENED = "run records: runs/20261228_120000/\n"
+_SUBMITTED = "[40/c60c66] Submitted process > HISAT2 (SRR1039508)\n[69/3b89b6] Submitted process > HISAT2 (SRR1039509)\n"
+
+
+def _run_with_log(root, log, *, trace_lines=3):
+    """A run directory holding the trace of the run its manager's log opens last (its
+    second task failed) and that log, read back through this machine's bash as the
+    login node runs the script."""
+    run = root / "run1"
+    (run / "runs/20261228_120000").mkdir(parents=True)
+    (run / "runs/20261228_120000/trace.txt").write_text("\n".join(TRACE.splitlines()[:trace_lines]) + "\n")
+    (run / "mapped_reads-4242.out").write_bytes(log if isinstance(log, bytes) else log.encode())
+    return cj._read_pipeline_run({"host": "h", "user": "u"}, str(run), "4242", [{"verdict": cj.DIED}], timeout=30)
+
+
+@pytest.fixture
+def through_bash(monkeypatch):
+    import shlex
+    import subprocess
+    real = subprocess.run
+    monkeypatch.setattr(subprocess, "run", lambda argv, *a, **kw: real(
+        ["bash", "-c", shlex.split(argv[-1])[-1]], capture_output=True, text=True, errors=kw.get("errors"),
+        env={"PATH": "/usr/bin:/bin", "LC_ALL": "en_US.UTF-8"}))
+
+
+def test_a_failed_run_carries_nextflows_own_report_of_it(tmp_path, through_bash):
+    """The trace names the task that failed; why it failed is in the manager's log. One
+    look brings both: the report whole, from the line that opens it, ahead of the tasks."""
+    out = _run_with_log(tmp_path, _BANNER + _OPENED + "\n" + _SUBMITTED + _REPORT)
+    assert out["verdict"] == "failed" and out["task_summary"] == {"COMPLETED": 1, "FAILED": 1}
+    assert out["nextflow_error"] == _REPORT.strip()
+    assert list(out).index("nextflow_error") < list(out).index("tasks")
+
+
+def test_the_report_is_the_last_runs_own_and_a_run_that_reported_none_carries_none(tmp_path, through_bash):
+    """A requeued manager appends its next run to the same log: an earlier run's failure
+    is not this run's, and this run's is, alone."""
+    earlier = "run records: runs/20261227_090000/\n"
+    passed = _run_with_log(tmp_path / "a", earlier + _REPORT + _OPENED + _SUBMITTED, trace_lines=2)
+    failed = _run_with_log(tmp_path / "b", earlier + _SUBMITTED + _OPENED + _REPORT)
+    assert "nextflow_error" not in passed and passed["stamp"] == "runs/20261228_120000"
+    assert failed["nextflow_error"] == _REPORT.strip()
+
+
+def test_an_error_before_the_run_opened_is_all_the_answer_has(tmp_path, through_bash):
+    """Nextflow stops on a file it cannot read before main.nf prints the run's line:
+    no stamp, no trace, and the report says why."""
+    import shlex
+    run = tmp_path / "run1"
+    run.mkdir()
+    (run / "mapped_reads-4242.out").write_text(
+        _BANNER + "ERROR ~ No such file or directory: /w/run1/samples.csv\n\n -- Check '.nextflow.log' file for details\n")
+    out = cj._read_pipeline_run({"host": "h", "user": "u"}, shlex.quote(str(run)), "4242",
+                                [{"verdict": cj.DIED}], timeout=30)
+    assert out["stamp"] == "" and out["tasks"] == [] and out["verdict"] == "failed"
+    assert out["nextflow_error"] == ("ERROR ~ No such file or directory: /w/run1/samples.csv\n\n"
+                                     " -- Check '.nextflow.log' file for details")
+
+
+def test_a_long_report_is_cut_in_the_middle_and_says_so(tmp_path, through_bash):
+    """A tool that prints its progress fills the report. Why it stopped is the last thing
+    it printed, and the work directory follows that: the end is never what is cut."""
+    progress = "".join(f"  [M::process] read {n}0000 sequences ({n}120000 bp), and more on the line besides\n"
+                       for n in range(100))
+    long = _REPORT.replace("  [M::process] read 20000 sequences (1120000 bp)...\n", progress).strip()
+    said = _run_with_log(tmp_path, _OPENED + long + "\n")["nextflow_error"]
+    note = f"\n[... {len(long) - cj.ERROR_TEXT_CAP} characters left out ...]\n"
+    assert len(long) > 2 * cj.ERROR_TEXT_CAP and said.count(note) == 1
+    head, tail = said.split(note)
+    assert len(head) + len(tail) == cj.ERROR_TEXT_CAP
+    assert long.startswith(head) and "bwa mem -t 2 chr22.fa HG00096_R1.fastq.gz" in head
+    assert long.endswith(tail) and "Work dir:\n  /w/run1/work/40/c60c6654fa3b3375ec91f69cbf0253" in tail
+    assert '[mem_sam_pe] paired reads have different names: "SRR1517830.1", "ERR001268.1"' in tail
+
+
+def test_no_more_of_a_log_than_so_many_bytes_is_read_for_the_report(tmp_path, through_bash):
+    wide = _run_with_log(tmp_path, _OPENED + _REPORT + "x" * 300_000 + "\n")["nextflow_error"]
+    assert f"[... {cj._ERROR_BYTES - cj.ERROR_TEXT_CAP} characters left out ...]" in wide
+
+
+def test_output_that_is_not_text_does_not_stop_the_read(tmp_path, through_bash):
+    """A report quotes the end of the task's own output, and a tool can print bytes that
+    are no text (an alignment written to the screen). The stamp, the trace and the
+    report are still read, under a login shell whose locale is UTF-8."""
+    log = (_OPENED + _REPORT).encode().replace(b"(empty)", b"BAM\x01\xff\xfe\x9d")
+    out = _run_with_log(tmp_path, log)
+    assert out["stamp"] == "runs/20261228_120000" and out["verdict"] == "failed" and len(out["tasks"]) == 2
+    assert "Command output:\n  BAM\x01\ufffd\ufffd\ufffd\n" in out["nextflow_error"]
+    assert out["nextflow_error"].endswith("Execution cancelled -- Finishing pending tasks before exit")
+
+
+def test_a_failed_proofs_error_is_read_the_same_way(tmp_path):
+    """One reading of what Nextflow reports: a failed proof's answer and a run's status
+    cut the same report the same way."""
+    from agent.skills import pipeline_proof
+    progress = "".join(f"  [M::process] read {n}0000 sequences\n" for n in range(300))
+    long = _REPORT.replace("  [M::process] read 20000 sequences (1120000 bp)...\n", progress)
+    (tmp_path / "proof.stdout").write_text(_BANNER + _OPENED + long)
+    assert pipeline_proof.nextflow_error(tmp_path) == cj.error_report(long)
+    assert "Work dir:\n  /w/run1/work/40/c60c6654fa3b3375ec91f69cbf0253" in pipeline_proof.nextflow_error(tmp_path)
+    assert cj.error_report(_BANNER + _OPENED + _SUBMITTED) == ""
+    assert cj.error_report("[ERROR] " + _REPORT) == _REPORT.strip(), "the compact log format marks the same line"
