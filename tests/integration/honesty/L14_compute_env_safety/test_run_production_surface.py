@@ -8,7 +8,8 @@ pipeline runs (sbatch launcher.sh / nextflow run -profile local). Pure/surface t
 no real docker, no ssh: every remote probe is a fake that records what it was asked.
 
 They pin:
-  - the gates before anything is copied: unknown pipeline, unsafe run_dir, the
+  - the gates before anything is copied: unknown pipeline, a directory whose proof did
+    not pass (the one a failed proof run leaves in the scratch zone), unsafe run_dir, the
     authorization wall (upload AND exec; never common_data / container zones), a
     parent that does not exist, the samplesheet's columns and path cells, an unknown
     or unsafe params override, a missing image, a missing bound path
@@ -35,7 +36,7 @@ import yaml
 from agent.skills import run_production, workspace
 from agent.skills.pipeline_render import MANIFEST_PATH, RECORD_PATH, parse_manifest, render_pipeline_dir
 from pipeline_fixtures import FakeCluster as _Remote
-from pipeline_fixtures import rnaseq_record
+from pipeline_fixtures import proof_of, proven, rnaseq_record
 
 
 @pytest.fixture(autouse=True)
@@ -53,12 +54,13 @@ def _proof_is_faked(monkeypatch):
 def _render(tmp_path: Path, name: str = "rnaseq_counts", *, compute_env=None, sif_paths=None,
             samples=None, sized=None, inputs=None, overwrite=False) -> Path:
     """A built pipeline under the (sandboxed) pipelines zone, generated from the fixture
-    description; `inputs` are the shared files anchored when it was built."""
-    record = rnaseq_record(
+    description and carrying its passed proof; `inputs` are the shared files anchored
+    when it was built."""
+    record = proven(rnaseq_record(
         samples, name=name, sized=sized, inputs=inputs,
         sif_paths=sif_paths, compute_env=compute_env,
         modules=["apptainer/1.5.0", "nextflow/25.04.7"] if compute_env else None,
-        local_runtime=_local_runtime(tmp_path))
+        local_runtime=_local_runtime(tmp_path)))
     out = workspace.pipelines_dir() / name
     render_pipeline_dir(record, out, overwrite=overwrite)
     return out
@@ -165,6 +167,37 @@ class TestGates:
         r = _run_local(tmp_path, "nope", d / "run1", access=_local_access(tmp_path, str(d)))
         assert r["outcome"] == "refused" and r["code"] == "run_production.no_built_pipeline"
         assert r["built_pipelines"] == ["have"]
+
+    @pytest.mark.integration
+    @pytest.mark.parametrize("verdict", [None, "failed", "timed_out"])
+    def test_a_directory_whose_proof_did_not_pass_is_not_a_built_pipeline(self, tmp_path, local_ok, verdict):
+        """CHEAT GUARD LEVEL: L5.g. A build writes its files into the scratch zone to prove
+        them and keeps that directory when the proof fails: every generated file is in it,
+        and naming its path must not launch it."""
+        from agent.skills import pipeline_proof
+        _render(tmp_path, "have")
+        record = rnaseq_record(name="unproven", local_runtime=_local_runtime(tmp_path))
+        if verdict:
+            record.proof = proof_of(record, verdict)
+        _, left = pipeline_proof.new_proof_dir("unproven")
+        render_pipeline_dir(record, left)
+        d = tmp_path / "proj"; d.mkdir()
+        jm = _FakeJobManager()
+        r = _run_local(tmp_path, str(left), d / "run1", access=_local_access(tmp_path, str(d)), jm=jm)
+        assert (r["outcome"], r["code"]) == ("refused", "run_production.pipeline_not_proven"), r
+        assert r["built_pipelines"] == ["have"] and "build again" in r["remedy"]
+        assert jm.calls == [] and not (d / "run1").exists()
+
+    @pytest.mark.integration
+    def test_no_tool_can_ask_for_the_launch_of_an_unproven_directory(self):
+        """`proving` is the build's own proof run and nothing else: the tool does not take it."""
+        import asyncio
+        import inspect
+
+        from agent.mcp_server import mcp
+        tool = next(t for t in asyncio.run(mcp.list_tools()) if t.name == "run_production_pipeline")
+        assert "proving" not in ((getattr(tool, "parameters", None) or {}).get("properties") or {})
+        assert inspect.signature(run_production.run_production_pipeline).parameters["proving"].default is False
 
     @pytest.mark.integration
     @pytest.mark.parametrize("bad", ["relative/run", "/run;rm -rf /", "/run dir"])

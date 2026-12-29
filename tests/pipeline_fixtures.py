@@ -232,6 +232,38 @@ def frozen_envs(monkeypatch, envs: Optional[Mapping[str, Mapping[str, Any]]] = N
     return table
 
 
+def proof_of(record, verdict: str = "passed", *, stamp: str = "20260101_000000", run_dir: str = "/proofs/run"):
+    """A proof of `record` as a run on this machine reports one: a task per per-sample
+    stage and row (one per cohort stage) and, on a pass, a result per published file."""
+    from agent.skills.pipeline_record import PipelineProof, ProofResult, ProofTask
+    rows = record.samplesheet.rows
+    passed = verdict == "passed"
+    tasks = [ProofTask(name=f"{s.name} ({r.get('sample', '')})" if s.scope == "per_sample" else s.name,
+                       status="COMPLETED" if passed else "FAILED", exit="0" if passed else "1",
+                       realtime="1s", peak_rss="10 MB", container=s.image or "")
+             for s in record.stages for r in (rows if s.scope == "per_sample" else [{}])]
+    results = []
+    if passed:
+        for s in record.stages:
+            for o in (o for o in s.outputs if o.published):
+                for r in (rows if s.scope == "per_sample" else [None]):
+                    fname = o.artifact.replace("{SAMPLE}", r["sample"]) if r else o.artifact
+                    path = f"{r['sample']}/{fname}" if r else fname
+                    results.append(ProofResult(path=path, stage=s.name, output=o.name, size_bytes=10,
+                                               sha256=hashlib.sha256(path.encode()).hexdigest()))
+    return PipelineProof(verdict=verdict, reason="faked", stamp=stamp, locus="local", job_id=None,
+                         run_dir=run_dir, run_record=f"runs/{stamp}",
+                         launch="nextflow run main.nf -profile local",
+                         samples=[r.get("sample", "") for r in rows], tasks_expected=len(tasks), tasks=tasks,
+                         results=results, nextflow_exit=0 if passed else 1, duration_s=1.0)
+
+
+def proven(record):
+    """`record` as a build keeps it: with its passed proof attached."""
+    record.proof = proof_of(record)
+    return record
+
+
 def fake_proof(monkeypatch, verdict: str = "passed"):
     """Stand in for the build's proof run: the preconditions pass and `run_proof` reports
     `verdict` with one task per per-sample stage and row (one per cohort stage) and, on a
@@ -240,7 +272,6 @@ def fake_proof(monkeypatch, verdict: str = "passed"):
     made, each with the proof directory as it stood when the proof was asked to run."""
     from agent import mcp_server as _ms
     from agent.skills import pipeline_proof as PP
-    from agent.skills.pipeline_record import PipelineProof, ProofResult, ProofTask
     calls: list[dict] = []
     monkeypatch.setattr(_ms, "_check_docker_available", lambda: None)
     monkeypatch.setattr(PP, "check_preconditions", lambda record: None)
@@ -251,26 +282,7 @@ def fake_proof(monkeypatch, verdict: str = "passed"):
                       "files": sorted(f.relative_to(proof_dir).as_posix() for f in proof_dir.rglob("*") if f.is_file())})
         (proof_dir / "runs" / stamp).mkdir(parents=True, exist_ok=True)
         (proof_dir / "runs" / stamp / "trace.txt").write_text("task_id\tname\tstatus\texit\n")
-        rows = record.samplesheet.rows
-        passed = verdict == "passed"
-        tasks = [ProofTask(name=f"{s.name} ({r.get('sample', '')})" if s.scope == "per_sample" else s.name,
-                           status="COMPLETED" if passed else "FAILED", exit="0" if passed else "1",
-                           realtime="1s", peak_rss="10 MB", container=s.image or "")
-                 for s in record.stages for r in (rows if s.scope == "per_sample" else [{}])]
-        results = []
-        if passed:
-            for s in record.stages:
-                for o in (o for o in s.outputs if o.published):
-                    for r in (rows if s.scope == "per_sample" else [None]):
-                        fname = o.artifact.replace("{SAMPLE}", r["sample"]) if r else o.artifact
-                        path = f"{r['sample']}/{fname}" if r else fname
-                        results.append(ProofResult(path=path, stage=s.name, output=o.name, size_bytes=10,
-                                                   sha256=hashlib.sha256(path.encode()).hexdigest()))
-        return PipelineProof(verdict=verdict, reason="faked", stamp=stamp, locus="local", job_id=None,
-                             run_dir=str(proof_dir), run_record=f"runs/{stamp}",
-                             launch="nextflow run main.nf -profile local",
-                             samples=[r.get("sample", "") for r in rows], tasks_expected=len(tasks), tasks=tasks,
-                             results=results, nextflow_exit=0 if passed else 1, duration_s=1.0)
+        return proof_of(record, verdict, stamp=stamp, run_dir=str(proof_dir))
     monkeypatch.setattr(PP, "run_proof", _run)
     return calls
 

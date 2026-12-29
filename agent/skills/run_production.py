@@ -98,10 +98,14 @@ def _refuse(code: str, error: str, **fields) -> _Refusal:
 # The built pipeline
 # ---------------------------------------------------------------------------
 
-def _load_pipeline(pipeline: str) -> tuple[PipelineRecord, Path, dict[str, str], list[str]]:
+def _load_pipeline(pipeline: str, *, proving: bool = False) -> tuple[PipelineRecord, Path, dict[str, str], list[str]]:
     """The record, its directory, the manifest {relative path: sha256} and the files
     edited since it was built. `pipeline` is a name under the pipelines zone or an absolute
-    path to a pipeline directory."""
+    path to a pipeline directory.
+
+    A directory whose record carries no passed proof is not a built pipeline: a build
+    writes its files into the scratch zone to prove them, and keeps that directory when
+    the proof fails. Only the proof run itself (`proving`) launches one."""
     if not isinstance(pipeline, str) or not pipeline.strip():
         raise _refuse("run_production.pipeline_required",
                       "name a built pipeline, or give its directory",
@@ -109,11 +113,13 @@ def _load_pipeline(pipeline: str) -> tuple[PipelineRecord, Path, dict[str, str],
     p = Path(pipeline)
     zone = workspace.pipelines_dir()
     pdir = p if p.is_absolute() else zone / pipeline
+
+    def built() -> list[str]:
+        return sorted(d.name for d in zone.iterdir() if (d / RECORD_PATH).is_file()) if zone.is_dir() else []
     if not (pdir / RECORD_PATH).is_file() or not (pdir / MANIFEST_PATH).is_file():
-        have = sorted(d.name for d in zone.iterdir() if (d / RECORD_PATH).is_file()) if zone.is_dir() else []
         raise _refuse("run_production.no_built_pipeline",
                       f"{pdir} is not a built pipeline (no {RECORD_PATH})",
-                      built_pipelines=have,
+                      built_pipelines=built(),
                       remedy="build_pipeline(description=…) first, or name one of built_pipelines")
     try:
         record = load_pipeline_record(pdir / RECORD_PATH)
@@ -123,6 +129,13 @@ def _load_pipeline(pipeline: str) -> tuple[PipelineRecord, Path, dict[str, str],
                       f"(one built by an earlier version, or not one this system wrote): "
                       f"{type(e).__name__}: {str(e)[:300]}",
                       remedy="build the pipeline again from its description")
+    if not proving and (record.proof is None or record.proof.verdict != "passed"):
+        raise _refuse("run_production.pipeline_not_proven",
+                      f"{pdir} is not a built pipeline: its record carries no passed proof. It is the directory "
+                      f"a proof run was launched from, which a build keeps when that run fails",
+                      built_pipelines=built(),
+                      remedy="name a pipeline build_pipeline kept (built_pipelines); when its proof failed, change "
+                             "the description and build again")
     manifest = parse_manifest((pdir / MANIFEST_PATH).read_text())
     return record, pdir, manifest, _edited_since_render(pdir, manifest)
 
@@ -909,10 +922,12 @@ def run_production_pipeline(project_name: str,
                             launch_params: Optional[Mapping] = None,
                             access_path: Optional[str] = None,
                             timeout: int = 300,
+                            proving: bool = False,
                             _job_manager=None) -> dict:
     """Run the built `pipeline` in production in `run_dir` on `compute_env_name`.
 
-    pipeline:    a name under <workspace>/pipelines/, or a pipeline directory's path.
+    pipeline:    a name under <workspace>/pipelines/, or a pipeline directory's path. Its
+                 record must carry a passed proof (`run_production.pipeline_not_proven`).
     run_dir:     an absolute path on the env — the launch directory, created by the first
                  launch (on the cluster, as one transfer), or filled by it when it exists
                  and holds nothing the launch writes (its other files stay); it may be in
@@ -934,6 +949,9 @@ def run_production_pipeline(project_name: str,
                  (`launcher.sh --key value`), where Nextflow lets it win over params.yaml for that
                  run; never written into the run directory, which keeps its defaults. Validated
                  like params=.
+    proving:     True only from a build's own proof run on a cluster
+                 (`pipeline_proof.run_cluster_proof`): the one launch of a directory whose
+                 record has no proof yet. No tool passes it on.
     """
     try:
         if walltime and not _WALLTIME_RE.match(str(walltime)):
@@ -953,7 +971,7 @@ def run_production_pipeline(project_name: str,
                           "walltime= sets a cluster manager job's time limit; a local run has none",
                           remedy="launch without walltime=")
 
-        record, pdir, manifest, edited = _load_pipeline(pipeline)
+        record, pdir, manifest, edited = _load_pipeline(pipeline, proving=proving)
         rels = _carried_files(pdir, manifest)
         normed_dir = submit_workflow._validate_workflow_dir(run_dir)
         zone = _authorize_run_dir(project, env, compute_env_name, normed_dir)

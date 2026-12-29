@@ -445,7 +445,9 @@ def run_production_pipeline(project_name: str,
 
     Inputs:
       pipeline     the name of a directory `build_pipeline` wrote under <workspace>/pipelines/,
-                   or a built directory's absolute path.
+                   or a built directory's absolute path. Its record must carry a passed
+                   proof: the directory a failed proof ran in is refused
+                   (`run_production.pipeline_not_proven`).
       run_dir      absolute path on the env: the launch directory, created by the first
                    launch (on the cluster, as one transfer), or filled by it when it exists and
                    holds nothing the launch writes — the granted directory itself, say — with

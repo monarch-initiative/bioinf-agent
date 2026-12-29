@@ -468,7 +468,7 @@ def run_cluster_proof(record: PipelineRecord, proof_dir: Path, stamp: str, *, pr
     remote_dir = cluster_proof_dir(env, project_name, record.name, stamp)
 
     launch = rp.run_production_pipeline(project_name, compute_env, str(proof_dir), remote_dir,
-                                        samplesheet=str(proof_dir / SAMPLESHEET_FILENAME))
+                                        samplesheet=str(proof_dir / SAMPLESHEET_FILENAME), proving=True)
     job_id = str(launch.get("job_id") or "")
     if launch.get("outcome") not in ("proven", "degraded") or not job_id:
         return None, launch

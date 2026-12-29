@@ -342,6 +342,25 @@ class TestTheTool:
         assert len(out["tasks"]) == 9 and {t["status"] for t in out["tasks"]} == {"FAILED"}
         assert "nextflow_error" in out
 
+    def test_the_directory_a_failed_proof_leaves_cannot_be_launched(self, description, tmp_path, monkeypatch):
+        """The answer of a failed build names the directory its proof ran in, and every
+        generated file is in it: a launch pointed at it is refused."""
+        import yaml
+
+        from agent.skills import run_production
+        calls = fake_proof(monkeypatch, verdict="failed")
+        assert PT.build_pipeline(description=description)["code"] == "pipeline.proof_failed"
+        left = calls[0]["proof_dir"]
+        assert (left / "main.nf").is_file() and (left / ".pipeline" / "pipeline.yaml").is_file()
+        runs = tmp_path / "runs"; runs.mkdir()
+        workspace.projects_access_path().write_text(yaml.safe_dump({
+            "compute_envs": [{"name": "laptop", "type": "local", "container_upload_target": None}],
+            "projects": [{"name": "demo", "compute_envs": ["laptop"], "directories": [
+                {"env": "laptop", "path": str(runs), "permissions": ["upload", "exec"], "description": "x"}]}]}))
+        out = run_production.run_production_pipeline("demo", "laptop", str(left), str(runs / "run1"))
+        assert (out["outcome"], out["code"]) == ("refused", "run_production.pipeline_not_proven"), out
+        assert not (runs / "run1").exists()
+
     def test_a_failed_proof_leaves_an_earlier_build_of_the_name_as_it_was(self, description, monkeypatch):
         fake_proof(monkeypatch)
         first = PT.build_pipeline(description=description)
