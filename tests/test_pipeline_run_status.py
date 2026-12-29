@@ -47,15 +47,16 @@ def test_a_field_written_over_several_lines_continues_its_record():
     assert [r["name"] for r in rows] == ["HISAT2 (S12)", "HISAT2 (S13)"]
     assert all(r["status"] == "COMPLETED" for r in rows)
     assert rows[0]["script"].startswith("hisat2 -p 4 -x chr22 -U s12.fastq.gz")
-    tasks = [cj._task_view(r) for r in rows]
+    tasks = [cj._task_view(r, {}) for r in rows]
     assert cj._pipeline_verdict(tasks, [{"verdict": cj.SUCCEEDED}]) == "succeeded"
 
 
 def test_a_task_view_carries_the_work_dir_only_when_it_did_not_complete():
-    done, failed, live = (cj._task_view(r) for r in cj._parse_trace(TRACE))
+    ends = {"/work/run1/work/ab/cd": "a finished task's log", "/work/run1/work/ef/01": "Killed"}
+    done, failed, live = (cj._task_view(r, ends) for r in cj._parse_trace(TRACE))
     assert set(done) == {"name", "native_id", "status", "exit", "realtime", "peak_rss"}
-    assert failed["workdir"] == "/work/run1/work/ef/01"
-    assert live["workdir"] == "/work/run1/work/22/33"
+    assert failed["workdir"] == "/work/run1/work/ef/01" and failed["log_end"] == "Killed"
+    assert live["workdir"] == "/work/run1/work/22/33" and "log_end" not in live
     assert "script" not in failed and "container" not in failed
 
 
@@ -63,8 +64,13 @@ def test_the_verdict_is_over_the_tasks_never_the_manager():
     rows = cj._parse_trace(TRACE)
     manager_running = [{"verdict": cj.RUNNING}]
     manager_done = [{"verdict": cj.SUCCEEDED}]
-    assert cj._pipeline_verdict([cj._task_view(r) for r in rows], manager_running) == "failed"
-    ok = [cj._task_view(r) for r in rows if r["status"] == "COMPLETED"]
+    # a run goes on after a task fails: it is failed once it is over, running until then
+    one_failed = [cj._task_view(r, {}) for r in rows]
+    assert cj._pipeline_verdict(one_failed, manager_running) == "running"
+    assert cj._pipeline_verdict(one_failed, manager_done) == "failed", \
+        "a manager that ended clean over a failed task did not run the pipeline clean"
+    assert cj._pipeline_verdict(one_failed, [{"verdict": cj.DIED}]) == "failed"
+    ok = [cj._task_view(r, {}) for r in rows if r["status"] == "COMPLETED"]
     assert cj._pipeline_verdict(ok, manager_running) == "running"       # tasks done so far, manager still going
     assert cj._pipeline_verdict(ok, manager_done) == "succeeded"
     assert cj._pipeline_verdict([], manager_running) == "running"
@@ -76,6 +82,8 @@ def test_the_verdict_is_over_the_tasks_never_the_manager():
     in_flight = ok + [{"status": "RUNNING"}]
     assert cj._pipeline_verdict(in_flight, []) == "running"
     assert cj._pipeline_verdict(ok, []) == "unobserved" and cj._pipeline_verdict([], []) == "unobserved"
+    assert cj._pipeline_verdict(one_failed, []) == "running", "a task of it is still in flight"
+    assert cj._pipeline_verdict([t for t in one_failed if t["status"] != "RUNNING"], []) == "failed"
 
 
 def test_a_run_with_no_manager_log_reads_the_managers_own_row(monkeypatch):
@@ -278,7 +286,7 @@ def test_a_resumed_task_is_done_and_a_dead_manager_never_reads_as_success():
     assert cj._pipeline_verdict(cached, [{"verdict": cj.SUCCEEDED}]) == "succeeded"
     assert cj._pipeline_verdict(cached, [{"verdict": cj.DIED}]) == "failed", \
         "a manager killed mid-run cannot submit what is left"
-    assert "workdir" not in cj._task_view({"status": "CACHED", "workdir": "/w/x"})
+    assert "workdir" not in cj._task_view({"status": "CACHED", "workdir": "/w/x"}, {"/w/x": "its log"})
 
 
 def test_a_wait_returns_at_once_when_the_manager_is_over(tmp_path, monkeypatch):
@@ -335,7 +343,7 @@ def test_a_trace_whose_first_column_is_not_task_id_still_reads_every_task():
                       for ln in TRACE.splitlines())
     rows = cj._parse_trace(moved)
     assert [r["status"] for r in rows] == ["COMPLETED", "FAILED", "RUNNING"]
-    assert cj._pipeline_verdict([cj._task_view(r) for r in rows], [{"verdict": cj.RUNNING}]) == "failed"
+    assert cj._pipeline_verdict([cj._task_view(r, {}) for r in rows], [{"verdict": cj.SUCCEEDED}]) == "failed"
 
 
 def test_the_run_read_is_the_last_one_its_manager_logged_and_its_last_task_counts(tmp_path, monkeypatch):
@@ -521,7 +529,7 @@ def _wait(tmp_path, monkeypatch, cluster):
 
 def test_a_later_look_that_sees_a_task_fail_is_the_answer_though_one_of_its_reads_failed(tmp_path, monkeypatch):
     r = _wait(tmp_path, monkeypatch, _Phased())
-    assert r["pipeline"]["verdict"] == "failed" and r["pipeline"]["task_summary"]["FAILED"] == 1
+    assert r["pipeline"]["verdict"] == "running" and r["pipeline"]["task_summary"]["FAILED"] == 1
     assert "sacct for the tasks in flight failed" in r["pipeline"]["scheduler_unread"]
 
 
@@ -696,3 +704,71 @@ def test_a_failed_proofs_error_is_read_the_same_way(tmp_path):
     assert "Work dir:\n  /w/run1/work/40/c60c6654fa3b3375ec91f69cbf0253" in pipeline_proof.nextflow_error(tmp_path)
     assert cj.error_report(_BANNER + _OPENED + _SUBMITTED) == ""
     assert cj.error_report("[ERROR] " + _REPORT) == _REPORT.strip(), "the compact log format marks the same line"
+
+
+# ---------------------------------------------------------------------------
+# What a failed task itself printed
+# ---------------------------------------------------------------------------
+#
+# A rendered pipeline sets a failed task aside and runs every other sample on, and
+# Nextflow gives such a task one line in its log. Why it failed is in the task's own
+# `.command.log`, in its work directory, which the trace names.
+
+
+def _run_with_tasks(root, tasks, *, manager=cj.DIED):
+    """A run directory whose trace holds `tasks`, each (name, status, what its
+    `.command.log` holds or None for no log), read back through this machine's bash."""
+    run = root / "run1"
+    (run / "runs/20261228_120000").mkdir(parents=True)
+    lines = [_HEADER]
+    for n, (name, status, log) in enumerate(tasks, 1):
+        wd = run / "work" / f"{n:02d}" / "abcdef"
+        wd.mkdir(parents=True)
+        if log is not None:
+            (wd / ".command.log").write_bytes(log if isinstance(log, bytes) else log.encode())
+        lines.append(f"{n}\t{500 + n}\t{name}\t{status}\t{'0' if status == 'COMPLETED' else '1'}"
+                     f"\t-\t-\t-\t1m\t100%\t1 GB\t/c.sif\t{wd}")
+    (run / "runs/20261228_120000/trace.txt").write_text("\n".join(lines) + "\n")
+    (run / "mapped_reads-4242.out").write_text(_BANNER + _OPENED)
+    return cj._read_pipeline_run({"host": "h", "user": "u"}, str(run), "4242", [{"verdict": manager}], timeout=30)
+
+
+def test_a_failed_task_carries_the_end_of_its_own_log_and_no_other_task_does(tmp_path, through_bash):
+    said = '[mem_sam_pe] paired reads have different names: "SRR1517830.1", "ERR001268.1"'
+    out = _run_with_tasks(tmp_path, [("ALIGN (HG00096)", "COMPLETED", "aligned\n"),
+                                     ("ALIGN (MIXED01)", "FAILED", f"[M::process] read 20000 sequences\n{said}\n"),
+                                     ("ALIGN (NA12878)", "RUNNING", "[M::process] read 20000 sequences\n")])
+    done, failed, live = out["tasks"]
+    assert failed["name"] == "ALIGN (MIXED01)" and failed["log_end"] == f"[M::process] read 20000 sequences\n{said}"
+    assert "log_end" not in done and "log_end" not in live
+    assert "nextflow_error" not in out, "Nextflow reported nothing that stopped the run"
+
+
+def test_the_end_of_a_long_log_is_what_is_read_and_the_first_few_failed_tasks_have_theirs(tmp_path, through_bash):
+    long = "".join(f"[M::process] read {n}0000 sequences\n" for n in range(400)) + "slurmstepd: error: Detected 1 oom_kill event\n"
+    tasks = [(f"ALIGN (S{n})", "FAILED", long if n == 1 else f"sample {n} stopped\n") for n in range(1, cj.FAILED_LOGS + 3)]
+    out = _run_with_tasks(tmp_path, tasks)
+    with_log = [t for t in out["tasks"] if "log_end" in t]
+    assert [t["name"] for t in with_log] == [f"ALIGN (S{n})" for n in range(1, cj.FAILED_LOGS + 1)]
+    assert out["task_summary"] == {"FAILED": cj.FAILED_LOGS + 2}, "every failed task is counted, logged or not"
+    first = with_log[0]["log_end"]
+    assert len(long) > 4 * cj.LOG_END_BYTES and len(first) <= cj.LOG_END_BYTES
+    assert first.endswith("slurmstepd: error: Detected 1 oom_kill event") and long.strip().endswith(first)
+
+
+def test_a_log_that_is_not_text_empty_or_not_there_stops_nothing(tmp_path, through_bash):
+    out = _run_with_tasks(tmp_path, [("ALIGN (A)", "FAILED", b"BAM\x01\xff\xfe\x9d\nKilled\n"),
+                                     ("ALIGN (B)", "FAILED", None),
+                                     ("ALIGN (C)", "FAILED", "\n\n"),
+                                     ("ALIGN (D)", "FAILED", "no space left on device\n")])
+    a, b, c, d = out["tasks"]
+    assert a["log_end"] == "BAM\x01\ufffd\ufffd\ufffd\nKilled" and d["log_end"] == "no space left on device"
+    assert "log_end" not in b and "log_end" not in c
+    assert out["verdict"] == "failed" and out["stamp"] == "runs/20261228_120000"
+
+
+def test_a_run_with_a_failed_task_is_running_until_its_manager_is_over(tmp_path, through_bash):
+    tasks = [("ALIGN (MIXED01)", "FAILED", "stopped\n"), ("ALIGN (HG00096)", "COMPLETED", "")]
+    assert _run_with_tasks(tmp_path / "a", tasks, manager=cj.RUNNING)["verdict"] == "running"
+    assert _run_with_tasks(tmp_path / "b", tasks, manager=cj.SUCCEEDED)["verdict"] == "failed"
+

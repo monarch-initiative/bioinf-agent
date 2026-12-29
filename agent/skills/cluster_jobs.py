@@ -40,7 +40,7 @@ import time
 from datetime import datetime, timezone
 from collections import Counter
 from pathlib import Path
-from typing import Optional
+from typing import Mapping, Optional
 
 from agent.skills import compute_access
 from agent.skills.outcomes import refused, broke
@@ -213,8 +213,11 @@ def cluster_job_status(project_name: str,
     SLURM job id, plus every task submitted and not finished yet with the
     scheduler's state for it (PENDING and why, RUNNING where and for how long),
     a count per status, and a verdict over the tasks. The manager's own row is
-    never reported as the work. When the run reported an error, `nextflow_error`
-    is Nextflow's own report of it, from the manager's log (`error_report`).
+    never reported as the work. A task that failed carries `log_end`, the end of
+    its own `.command.log` (the first few do): what it printed, and what the
+    scheduler said of it. The run goes on without it, so the verdict is `failed`
+    once the run is over. When Nextflow reported an error that stopped the run,
+    `nextflow_error` is its report, from the manager's log (`error_report`).
 
     `wait_s` blocks up to that many seconds (capped at 540, under the stream
     watchdog) until something changes: a job's state, or a task starting or
@@ -393,15 +396,18 @@ TASK_DONE, TASK_FAILED = frozenset({"COMPLETED", "CACHED"}), "FAILED"
 #: Where Nextflow's report of an error starts in what a run printed, how much of the
 #: report an answer carries, and how many bytes of a manager's log are read for it.
 ERROR_MARK, ERROR_TEXT_CAP, _ERROR_BYTES = "ERROR ~", 4000, 65536
+#: How many failed tasks' own logs one look reads, and how much of the end of each.
+FAILED_LOGS, LOG_END_BYTES = 5, 2000
 
 
 def error_report(text: str) -> str:
     """Nextflow's own report of an error, out of what a run printed: from the line that
-    marks it to the end, "" when the run reported none. For a task that failed it names
-    the process, its command, its exit status, the end of its output and its work
-    directory; Nextflow prints it for the first task that fails and for no later one.
+    marks it to the end, "" when the run reported none. It reports what stops a run: a
+    file the samplesheet names that is not there, a param with no value, a job the
+    scheduler refused. A task that fails stops no run of a rendered pipeline, and
+    Nextflow gives it one line; what it printed is in its own log (`log_end`).
     A report longer than ERROR_TEXT_CAP is cut in the middle, and says so: its start
-    names the process and the command, and the reason is at the end of the output."""
+    names what failed, and the reason is at the end."""
     at = text.find(ERROR_MARK)
     if at < 0:
         return ""
@@ -435,7 +441,17 @@ def _build_pipeline_run_cmd(run_dir: str, job_id: str) -> str:
               # own output, not always text, and awk stops at such a byte under some locales
               f"echo ERROR_BEGIN; LC_ALL=C awk '/^run records: /{{e=\"\"; p=0}} /{ERROR_MARK}/{{p=1}} "
               f"p{{e = e $0 \"\\n\"}} END{{printf \"%s\", e}}' \"$out\" "
-              f"| head -c {_ERROR_BYTES}; echo; echo ERROR_END; exit 0")
+              f"| head -c {_ERROR_BYTES}; echo; echo ERROR_END; "
+              # the end of each failed task's own log, for the first few: what the task printed
+              # and what the scheduler said of it (out of memory, out of time) are there, and
+              # Nextflow's log gives a task it set aside one line. The trace's header names the
+              # two columns, and a log is put on a task only by the work directory it names
+              f"if [ -n \"$stamp\" ]; then awk -F '\\t' 'NR==1{{for(i=1;i<=NF;i++){{if($i==\"status\")s=i; "
+              f"if($i==\"workdir\")w=i}}; next}} s && w && $s==\"{TASK_FAILED}\""
+              f"{{print $w}}' {q(run_dir)}/\"$stamp\"/trace.txt 2>/dev/null | head -n {FAILED_LOGS} "
+              f"| while IFS= read -r wd; do echo \"LOG_BEGIN $wd\"; "
+              f"tail -c {LOG_END_BYTES} \"$wd/.command.log\" 2>/dev/null; echo; echo LOG_END; done; fi; "
+              f"exit 0")
     return _login_shell(script)
 
 
@@ -515,14 +531,35 @@ def _parse_trace(text: str) -> list[dict]:
     return rows
 
 
-def _task_view(row: dict) -> dict:
+def _task_view(row: dict, log_ends: Mapping[str, str]) -> dict:
     """One task as the caller reads it: the work, never the manager. The work
     directory rides along only for a task that did not complete — that is where
-    `.command.log` and `.command.err` are."""
+    `.command.log` and `.command.err` are — and, for a failed task whose log was
+    read, `log_end`: the end of that `.command.log`."""
     view = {k: row.get(k, "") for k in ("name", "native_id", "status", "exit", "realtime", "peak_rss")}
     if row.get("status") not in TASK_DONE:
         view["workdir"] = row.get("workdir", "")
+        if view["workdir"] in log_ends:
+            view["log_end"] = log_ends[view["workdir"]]
     return view
+
+
+def _log_ends(lines: list[str]) -> dict[str, str]:
+    """{work directory: the end of that task's own log}, from the remote script's
+    `LOG_BEGIN <work directory>` … `LOG_END` blocks; a log that holds nothing is left out."""
+    ends: dict[str, str] = {}
+    wd: Optional[str] = None
+    held: list[str] = []
+    for ln in lines:
+        if ln.startswith("LOG_BEGIN "):
+            wd, held = ln[len("LOG_BEGIN "):], []
+        elif ln == "LOG_END" and wd is not None:
+            if "\n".join(held).strip():
+                ends[wd] = "\n".join(held).strip()
+            wd = None
+        elif wd is not None:
+            held.append(ln)
+    return ends
 
 
 def _pipeline_verdict(tasks: list[dict], manager_rows: list[dict]) -> str:
@@ -532,14 +569,18 @@ def _pipeline_verdict(tasks: list[dict], manager_rows: list[dict]) -> str:
     queued manager from one at work. `unobserved`: the manager ended and no task of
     it is on record in the run directory, so nothing says what the run did; or the
     scheduler holds no row for the manager and no task is in flight, so nothing says
-    whether the run is over."""
+    whether the run is over. A run goes on after a task fails (the rendered config sets
+    the task aside and runs every other sample to the end), so a failed task makes the
+    run `failed` once the run is over and `running` until then: `task_summary` counts
+    the failed ones meanwhile."""
     statuses = [t.get("status") for t in tasks]
-    if any(s == TASK_FAILED for s in statuses):
-        return "failed"
+    failed = any(s == TASK_FAILED for s in statuses)
     if not manager_rows:
-        return "running" if any(s not in TASK_DONE for s in statuses) else "unobserved"
+        if any(s not in TASK_DONE and s != TASK_FAILED for s in statuses):
+            return "running"
+        return "failed" if failed else "unobserved"
     manager_over = _over(manager_rows)
-    if manager_over and any(r.get("verdict") == DIED for r in manager_rows):
+    if manager_over and (failed or any(r.get("verdict") == DIED for r in manager_rows)):
         return "failed"
     if tasks and all(s in TASK_DONE for s in statuses) and manager_over:
         return "succeeded"
@@ -597,7 +638,8 @@ def _read_pipeline_run(env: dict, run_dir: str, job_id: str, manager_rows: list[
     in_flight, unread = _in_flight(env, _block(lines, "SUBMITTED"),
                                    {r.get("native_id") for r in trace_rows}, timeout=timeout,
                                    deadline=deadline)
-    tasks = [_task_view(r) for r in trace_rows] + in_flight
+    ends = _log_ends(lines)
+    tasks = [_task_view(r, ends) for r in trace_rows] + in_flight
     summary = dict(Counter(t.get("status", "") for t in tasks))
     said = error_report("\n".join(_block(lines, "ERROR")))
     # the verdict and the summary lead: the task list is as long as the run
