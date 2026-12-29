@@ -388,16 +388,17 @@ def build_pipeline(description: dict[str, Any],
     A reference that must be built first (an index) is built with ``run_command`` and
     passed as a param. A stage ``align`` runs as the Nextflow process ``ALIGN``.
 
-    **The proof.** The files are written, copied under the scratch zone and run there —
-    ``nextflow run main.nf -profile local -params-file params.yaml`` with docker and the
-    stages' own images, over the description's rows. It passes when every task exits 0
-    AND every output listed under ``results`` is there for every row and non-empty; each
-    result's size and sha256 are kept in the record. The run's records move into the
-    pipeline directory as ``runs/<stamp>/``; what the run published stays under the
-    scratch zone (``proof.results_dir``): read it, and report what the numbers are. A
-    proof that fails returns ``broke`` with
-    ``nextflow_error`` (the failed process, its command, exit status and output, as
-    Nextflow reported them) and leaves no pipeline directory: fix the description and
+    **The proof.** The generated files are written into a fresh directory under the
+    scratch zone and run there — ``nextflow run main.nf -profile local -params-file
+    params.yaml`` with docker and the stages' own images, over the description's rows. It
+    passes when every task exits 0 AND every output listed under ``results`` is there for
+    every row and non-empty; each result's size and sha256 are kept in the record. Only
+    then is the pipeline directory written: the files that ran, and the run's records as
+    ``runs/<stamp>/``. What the run published stays under the scratch zone
+    (``proof.results_dir``): read it, and report what the numbers are. A proof that fails
+    returns ``broke`` with ``nextflow_error`` (the failed process, its command, exit
+    status and output, as Nextflow reported them) and writes nothing under the pipelines
+    zone, so an earlier build of the same name stays as it was: fix the description and
     build again. A long proof is one to start with ``background=True``.
 
     **Running it.** ``nextflow run main.nf -profile local -params-file params.yaml
@@ -425,7 +426,7 @@ def build_pipeline(description: dict[str, Any],
     it, the ``proof`` (verdict, tasks, every result with its size and sha256), the
     ``stages``, ``params``, ``samplesheet_columns`` and ``notes``. Open ``page`` first.
     """
-    from agent.skills.pipeline_render import remove_render, render_pipeline_dir, write_record_files
+    from agent.skills.pipeline_render import render_pipeline_files, replaceable, with_proof, write_pipeline_dir
 
     try:
         desc = _desc.parse(description)
@@ -458,39 +459,49 @@ def build_pipeline(description: dict[str, Any],
             desc, written=description, envs=envs, scripts=scripts, inputs=inputs,
             sif_paths=hints["sif_paths"], compute_env=compute_env or None, modules=hints["modules"],
             local_runtime=LocalRuntime(**runtime) if runtime else None)
-        # THE PROOF'S PRECONDITIONS, BEFORE A FILE IS WRITTEN: a pipeline that cannot be
-        # proven here is not built here.
-        docker_refusal = _ms._check_docker_available()
-        if docker_refusal:
-            return docker_refusal
-        for rec in envs.values():
-            _, stop = _image_ready(rec, "pipeline.proof_image_missing")
-            if stop:
-                return {**stop, "pipeline": desc.name}
-        stop = pipeline_proof.check_preconditions(record)
-        if stop:
-            return {**stop, "pipeline": desc.name}
-        written = render_pipeline_dir(record, out_dir, env=env_block, overwrite=overwrite)
+        files = render_pipeline_files(record, env=env_block)
+        replaceable(out_dir, overwrite=overwrite)
     except PipelineRefusal as e:
         return refused(e.code, success=False, error=e.error, remedy=e.remedy,
                        **({"problems": e.problems} if getattr(e, "problems", None) else {}))
 
-    # THE PROOF: the directory as written, run once over the description's rows.
-    proof = pipeline_proof.run_proof(record, out_dir, files=written["files"], timeout_s=proof_timeout_s)
+    # WHAT THE PROOF NEEDS, before it starts: a pipeline that cannot be proven is not built.
+    docker_refusal = _ms._check_docker_available()
+    if docker_refusal:
+        return docker_refusal
+    for rec in envs.values():
+        _, stop = _image_ready(rec, "pipeline.proof_image_missing")
+        if stop:
+            return {**stop, "pipeline": desc.name}
+    stop = pipeline_proof.check_preconditions(record)
+    if stop:
+        return {**stop, "pipeline": desc.name}
+
+    # THE PROOF: the directory as generated, written where it runs and run once over the
+    # description's rows. Nothing is under the pipelines zone yet.
+    stamp, proof_dir = pipeline_proof.new_proof_dir(desc.name)
+    write_pipeline_dir(files, proof_dir, {})
+    proof = pipeline_proof.run_proof(record, proof_dir, stamp, timeout_s=proof_timeout_s)
+    records = Path(proof_dir) / proof.run_record
     if proof.verdict != "passed":
-        # No unproven pipeline directory: the files are taken back, the run stays for diagnosis.
-        remove_render(out_dir, written["files"])
         return broke(
             "pipeline.proof_failed", success=False, pipeline=desc.name,
             error=f"the pipeline did not run clean over the description's rows: {proof.reason}",
-            nextflow_error=pipeline_proof.nextflow_error(proof),
+            nextflow_error=pipeline_proof.nextflow_error(records),
             tasks=[t.model_dump() for t in proof.tasks if t.status != "COMPLETED" or t.exit != "0"],
-            proof_run=f"{proof.run_dir}/{proof.run_record}",
-            remedy=(f"fix the description and build again (nothing was left under {out_dir}); "
+            proof_run=str(records),
+            remedy=(f"fix the description and build again (nothing was written under {out_dir}); "
                     f"run_command tries one stage's command on its own. The run is kept at {proof.run_dir}: "
                     f"{proof.run_record}/nextflow.log, and each task's own directory under work/"))
+
+    # THE DIRECTORY, written once: the files the proof ran, with the record, the page and
+    # the manifest now carrying the proof, and the run's records beside them.
     record.proof = proof
-    write_record_files(record, out_dir)
+    try:
+        written = write_pipeline_dir(with_proof(files, record), out_dir, replaceable(out_dir, overwrite=overwrite))
+    except PipelineRefusal as e:
+        return refused(e.code, success=False, error=e.error, remedy=e.remedy, pipeline=desc.name)
+    pipeline_proof.keep_run_records(proof, proof_dir, out_dir)
 
     return proven(
         "pipeline.built", success=True, pipeline=desc.name,

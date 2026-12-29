@@ -236,8 +236,8 @@ def fake_proof(monkeypatch, verdict: str = "passed"):
     """Stand in for the build's proof run: the preconditions pass and `run_proof` reports
     `verdict` with one task per per-sample stage and row (one per cohort stage) and, on a
     pass, one result per published file, writing the run's record directory where the real
-    proof leaves it (in the pipeline directory on a pass, in the scratch proof directory on
-    a failure). Returns the list of calls made."""
+    proof leaves it (`runs/<stamp>/` in the directory it ran in). Returns the list of calls
+    made, each with the proof directory as it stood when the proof was asked to run."""
     from agent import mcp_server as _ms
     from agent.skills import pipeline_proof as PP
     from agent.skills.pipeline_record import PipelineProof, ProofResult, ProofTask
@@ -245,14 +245,12 @@ def fake_proof(monkeypatch, verdict: str = "passed"):
     monkeypatch.setattr(_ms, "_check_docker_available", lambda: None)
     monkeypatch.setattr(PP, "check_preconditions", lambda record: None)
 
-    def _run(record, pipeline_dir, *, files, timeout_s=PP.PROOF_TIMEOUT_S_DEFAULT):
-        calls.append({"record": record, "pipeline_dir": Path(pipeline_dir), "files": list(files), "timeout_s": timeout_s})
-        stamp = "20261028_120000"
-        from agent.skills import workspace
-        proof_dir = Path(workspace.scratch_dir("pipeline_proofs", record.name, stamp))
-        home = Path(pipeline_dir) if verdict == "passed" else proof_dir
-        (home / "runs" / stamp).mkdir(parents=True, exist_ok=True)
-        (home / "runs" / stamp / "trace.txt").write_text("task_id\tname\tstatus\texit\n")
+    def _run(record, proof_dir, stamp, *, timeout_s=PP.PROOF_TIMEOUT_S_DEFAULT):
+        proof_dir = Path(proof_dir)
+        calls.append({"record": record, "proof_dir": proof_dir, "stamp": stamp, "timeout_s": timeout_s,
+                      "files": sorted(f.relative_to(proof_dir).as_posix() for f in proof_dir.rglob("*") if f.is_file())})
+        (proof_dir / "runs" / stamp).mkdir(parents=True, exist_ok=True)
+        (proof_dir / "runs" / stamp / "trace.txt").write_text("task_id\tname\tstatus\texit\n")
         rows = record.samplesheet.rows
         passed = verdict == "passed"
         tasks = [ProofTask(name=f"{s.name} ({r.get('sample', '')})" if s.scope == "per_sample" else s.name,

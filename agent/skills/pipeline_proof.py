@@ -1,10 +1,12 @@
 """pipeline_proof — a pipeline is proven by running it.
 
 The directory the user plugs in is the artifact that has to work. So a build ends with
-ONE run of it: the files as written, copied under the scratch zone, run with the runtime
-env's Nextflow over the description's rows (`samples.csv` and `params.yaml` as written,
-`-profile local`, docker, the stages' own images), and the run's records (`runs/<stamp>/`:
-trace.txt, report.html, timeline.html, nextflow.log) moved into the pipeline directory.
+ONE run of it: the files as generated, written into a fresh directory under the scratch
+zone and run there with the runtime env's Nextflow over the description's rows
+(`samples.csv` and `params.yaml` as written, `-profile local`, docker, the stages' own
+images). The run leaves its records beside it (`runs/<stamp>/`: trace.txt, report.html,
+timeline.html, nextflow.log); a build that keeps the pipeline moves them into the
+pipeline directory (`keep_run_records`).
 
 The verdict is read off three things: Nextflow's exit status; its trace — every expected
 task completed with exit 0; and the published results — every output the description
@@ -12,10 +14,10 @@ lists under `results` is there for every row and holds something. Each result is
 recorded with its size and sha256 (`PipelineRecord.proof.results`), so the page shows
 what the proof produced and a later run of the same rows can be compared with it.
 
-What stops a proof before anything is written is said as a refusal: no local Nextflow
-runtime, a stage image absent from the daemon, an input the description names missing
-from this machine. A proof that fails leaves no pipeline directory; its run stays under
-scratch for diagnosis, and `nextflow_error` is what Nextflow said about it.
+What stops a proof before it starts is said as a refusal: no local Nextflow runtime, a
+stage image absent from the daemon, an input the description names missing from this
+machine. Nothing is written under the pipelines zone until a proof has passed; a failed
+run stays where it ran, and `nextflow_error` is what Nextflow said about it.
 """
 from __future__ import annotations
 
@@ -48,7 +50,7 @@ def _stamp() -> str:
 
 
 def check_preconditions(record: PipelineRecord) -> Optional[dict]:
-    """What would stop the proof, said before a file is written: the runtime, every
+    """What would stop the proof, said before it starts: the runtime, every
     stage's image in the local daemon, and every input the description names on this
     machine. Returns the refusal (an outcome payload with its code and remedy) or None."""
     from agent.skills import run_production as rp
@@ -162,23 +164,19 @@ def published_results(record: PipelineRecord, results_dir: Path) -> tuple[list[P
     return found, problems
 
 
-def run_proof(record: PipelineRecord, pipeline_dir: Path, *, files: list[str],
-              timeout_s: int = PROOF_TIMEOUT_S_DEFAULT) -> PipelineProof:
-    """Run the written directory once over the description's rows and say what happened.
-
-    `files` are the written files (relative paths) to carry into the proof directory —
-    the manifest's set, so the proof runs exactly what was written. When the proof passes,
-    the run's `runs/<stamp>/` moves into `pipeline_dir`: the template carries its own proof.
-    A failed run's records stay in the proof directory beside its work/ and results/, where
-    the diagnosis is."""
+def new_proof_dir(name: str) -> tuple[str, Path]:
+    """A fresh directory under the scratch zone for one proof of the pipeline `name`, and
+    the stamp that names it and the run in it."""
     stamp = _stamp()
-    proof_dir = workspace.scratch_dir("pipeline_proofs", record.name, stamp)
-    for rel in files:
-        src = pipeline_dir / rel
-        if src.is_file():
-            dst = proof_dir / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
+    return stamp, workspace.scratch_dir("pipeline_proofs", name, stamp)
+
+
+def run_proof(record: PipelineRecord, proof_dir: Path, stamp: str, *,
+              timeout_s: int = PROOF_TIMEOUT_S_DEFAULT) -> PipelineProof:
+    """Run the directory written at `proof_dir` once over the description's rows and say
+    what happened. The run's records stay there, under `runs/<stamp>/` beside its work/
+    and results/, whatever the verdict."""
+    proof_dir = Path(proof_dir)
     rt = record.local_runtime
     activate = rt.activate if rt else ""
     nf = (f'nextflow -log {shlex.quote(f"runs/{stamp}/nextflow.log")} run main.nf -profile local '
@@ -215,25 +213,28 @@ def run_proof(record: PipelineRecord, pipeline_dir: Path, *, files: list[str],
                       f"empty: " + "; ".join(problems[:6]) + (f"; and {len(problems) - 6} more" if len(problems) > 6 else ""))
         else:
             reason += f", and each of the {len(results)} published result(s) is there and holds something"
-    if verdict == "passed":
-        dst_run = pipeline_dir / run_rel
-        dst_run.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(run_dir), str(dst_run))
     return PipelineProof(
         verdict=verdict, reason=reason, stamp=stamp, run_dir=str(proof_dir), run_record=run_rel,
         launch=launch, samples=[r.get("sample", "") for r in record.samplesheet.rows],
         tasks_expected=expected, tasks=tasks, results=results, nextflow_exit=rc, duration_s=round(duration, 1))
 
 
-def nextflow_error(proof: PipelineProof) -> str:
-    """What Nextflow said about a proof that did not pass: its own error report (the
-    failed process, the command, its exit status and its output), or the end of what the
-    run printed when it reported none."""
-    run_dir = Path(proof.run_dir) / proof.run_record
+def keep_run_records(proof: PipelineProof, proof_dir: Path, pipeline_dir: Path) -> None:
+    """Move the proof run's records (`runs/<stamp>/`) from where the proof ran into the
+    pipeline directory: the template carries its own proof."""
+    dst = Path(pipeline_dir) / proof.run_record
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(Path(proof_dir) / proof.run_record), str(dst))
+
+
+def nextflow_error(records_dir: Path) -> str:
+    """What Nextflow said about a proof that did not pass, from the run's records: its own
+    error report (the failed process, the command, its exit status and its output), or
+    the end of what the run printed when it reported none."""
     texts = []
     for name in ("proof.stdout", "proof.stderr"):
         try:
-            texts.append((run_dir / name).read_text())
+            texts.append((Path(records_dir) / name).read_text())
         except OSError:
             texts.append("")
     for text in texts:
@@ -244,5 +245,5 @@ def nextflow_error(proof: PipelineProof) -> str:
     return tail
 
 
-__all__ = ["PROOF_TIMEOUT_S_DEFAULT", "check_preconditions", "read_trace", "published_results", "run_proof",
-           "nextflow_error"]
+__all__ = ["PROOF_TIMEOUT_S_DEFAULT", "check_preconditions", "read_trace", "published_results", "new_proof_dir",
+           "run_proof", "keep_run_records", "nextflow_error"]

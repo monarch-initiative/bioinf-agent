@@ -1,14 +1,17 @@
-"""A build proves its own pipeline: the directory as written is run once over the
-description's rows, the run's records land in the directory, the verdict in the record.
+"""A build proves its own pipeline: the directory as generated is written where it runs
+and run once over the description's rows; the pipeline directory is written only after
+that run passed, with the run's records in it and the verdict in the record.
 
 Pinned: the trace is read into tasks; the verdict is every expected task completed with
 exit 0 (a non-zero Nextflow exit, a failed task, a missing task and a timeout each name
 their reason) AND every published result there and non-empty, each kept with its size and
-sha256; the preconditions refuse before a file is written (no runtime, no nextflow binary,
-an image absent from the daemon, an input missing); the tool writes the proof into the
-record and the page on a pass, and takes the directory back on a failure, keeping the run
-for diagnosis and handing back what Nextflow said; the proof runs the files the build
-wrote, in scratch, with the runtime env's activation and the launcher's own nextflow line.
+sha256; the preconditions refuse before the proof starts (no runtime, no nextflow binary,
+an image absent from the daemon, an input missing); the proof runs the directory it is
+handed, with the runtime env's activation and the launcher's own nextflow line, and leaves
+its records there; the tool writes nothing under the pipelines zone until the proof has
+passed, then writes the files that ran with the proof in the record and the page, and a
+manifest every written file agrees with; a failed proof leaves an earlier build of the
+same name as it was, keeps its run for diagnosis and hands back what Nextflow said.
 """
 from __future__ import annotations
 
@@ -23,7 +26,7 @@ from agent.mcp_tools import pipeline_tools as PT
 from agent.skills import pipeline_proof as PP
 from agent.skills import pipeline_record as pr
 from agent.skills import workspace
-from agent.skills.pipeline_record import PipelineProof, ProofTask
+from agent.skills.pipeline_record import ProofTask
 
 TRACE = ("task_id\tnative_id\tname\tstatus\texit\tsubmit\tstart\tcomplete\trealtime\t%cpu\tpeak_rss\tcontainer\tworkdir\n"
          "1\t100\tHISAT2 (SRR1039508)\tCOMPLETED\t0\ta\tb\tc\t1m 2s\t180.0%\t1.2 GB\tsha256:aa\t/w/ab\n"
@@ -167,78 +170,94 @@ class TestRunProof:
         monkeypatch.setattr(PP.subprocess, "run", run)
         return seen
 
-    def test_the_files_the_build_wrote_run_in_scratch_and_the_records_move_into_the_directory(self, monkeypatch, tmp_path):
+    def test_a_proof_directory_is_fresh_and_under_scratch(self):
+        stamp, d = PP.new_proof_dir("p")
+        assert d == workspace.scratch_dir("pipeline_proofs", "p", stamp) and d.is_dir() and not any(d.iterdir())
+
+    def test_the_directory_it_is_handed_runs_where_it_is_and_the_records_stay_there(self, monkeypatch, tmp_path):
         rec = _record()
-        pdir = tmp_path / "pipe"
-        pdir.mkdir()
-        (pdir / "main.nf").write_text("x")
-        (pdir / "params.yaml").write_text("y")
         seen = self._fake_run(monkeypatch)
-        proof = PP.run_proof(rec, pdir, files=["main.nf", "params.yaml"], timeout_s=10)
+        proof = PP.run_proof(rec, tmp_path, "20261028_120000", timeout_s=10)
         assert proof.verdict == "passed", proof.reason
-        assert seen["cwd"].is_relative_to(workspace.scratch_dir("pipeline_proofs"))
-        assert (seen["cwd"] / "main.nf").read_text() == "x" and (seen["cwd"] / "params.yaml").read_text() == "y"
-        assert seen["env"]["NXF_HOME"] == str(seen["cwd"] / ".nextflow_home")
+        assert seen["cwd"] == tmp_path and proof.run_dir == str(tmp_path)
+        assert seen["env"]["NXF_HOME"] == str(tmp_path / ".nextflow_home")
         launch = seen["cmd"][-1]
         assert launch.startswith(f"source {rec.local_runtime.activate}") and "-profile local -params-file params.yaml" in launch
-        assert f"--run_stamp {proof.stamp}" in launch and f"-log runs/{proof.stamp}/nextflow.log" in launch
-        assert proof.run_record == f"runs/{proof.stamp}" and proof.samples == ["SRR1039508"]
-        assert (pdir / proof.run_record / "trace.txt").is_file() and (pdir / proof.run_record / "nextflow.log").is_file()
-        assert (pdir / proof.run_record / "proof.stdout").read_text() == "out"
-        assert not (seen["cwd"] / proof.run_record).exists(), "the run's records moved, they were not copied"
+        assert "--run_stamp 20261028_120000" in launch and "-log runs/20261028_120000/nextflow.log" in launch
+        assert proof.stamp == "20261028_120000" and proof.run_record == "runs/20261028_120000"
+        assert proof.samples == ["SRR1039508"]
+        records = tmp_path / proof.run_record
+        assert (records / "trace.txt").is_file() and (records / "nextflow.log").is_file()
+        assert (records / "proof.stdout").read_text() == "out"
         assert [t.name for t in proof.tasks] == ["HISAT2 (SRR1039508)", "SAMTOOLS (SRR1039508)", "HTSEQ_COUNT (SRR1039508)"]
         assert proof.tasks_expected == 3
         assert [r.path for r in proof.results] == list(PUBLISHED)
         assert proof.reason.endswith("and each of the 2 published result(s) is there and holds something"), proof.reason
-        assert not (pdir / "results").exists(), "what the proof published stays under scratch"
+
+    def test_a_kept_proofs_records_move_into_the_pipeline_directory(self, monkeypatch, tmp_path):
+        self._fake_run(monkeypatch)
+        ran, pdir = tmp_path / "ran", tmp_path / "pipe"
+        ran.mkdir()
+        proof = PP.run_proof(_record(), ran, "20261028_120000", timeout_s=10)
+        PP.keep_run_records(proof, ran, pdir)
+        assert (pdir / proof.run_record / "trace.txt").is_file() and (pdir / proof.run_record / "proof.stdout").is_file()
+        assert not (ran / proof.run_record).exists(), "the run's records moved, they were not copied"
+        assert (ran / "results").is_dir() and not (pdir / "results").exists(), "what the proof published stays where it ran"
 
     def test_a_clean_run_whose_result_is_missing_fails(self, monkeypatch, tmp_path):
-        rec = _record()
-        pdir = tmp_path / "pipe"
-        pdir.mkdir()
         self._fake_run(monkeypatch, published={"SRR1039508/aligned.bam": b"BAM"})
-        proof = PP.run_proof(rec, pdir, files=[], timeout_s=10)
+        proof = PP.run_proof(_record(), tmp_path, "s", timeout_s=10)
         assert proof.verdict == "failed", proof.reason
         assert proof.reason == ("every task completed with exit 0, but 1 published result(s) are missing or empty: "
                                 "HTSEQ_COUNT.counts: nothing at results/SRR1039508/SRR1039508.counts.tsv")
-        assert [r.path for r in proof.results] == ["SRR1039508/aligned.bam"] and not (pdir / "runs").exists()
+        assert [r.path for r in proof.results] == ["SRR1039508/aligned.bam"]
 
     def test_a_failed_run_names_the_task_and_a_timeout_says_so(self, monkeypatch, tmp_path):
         rec = _record()
-        pdir = tmp_path / "pipe"
-        pdir.mkdir()
         bad = TRACE.replace("HTSEQ_COUNT (SRR1039508)\tCOMPLETED\t0", "HTSEQ_COUNT (SRR1039508)\tFAILED\t1")
         self._fake_run(monkeypatch, rc=1, trace=bad)
-        proof = PP.run_proof(rec, pdir, files=[], timeout_s=10)
+        (tmp_path / "a").mkdir()
+        proof = PP.run_proof(rec, tmp_path / "a", "s", timeout_s=10)
         assert proof.verdict == "failed" and "HTSEQ_COUNT (SRR1039508) (FAILED, exit 1)" in proof.reason
         assert proof.nextflow_exit == 1
         run = Path(proof.run_dir) / proof.run_record
         assert (run / "trace.txt").is_file() and (run / "proof.stderr").read_text() == "err", \
             "a failed run's records stay beside its work/, where the remedy points"
-        assert not (pdir / "runs").exists(), "nothing of a failed proof lands in the pipeline directory"
         self._fake_run(monkeypatch, timeout=True)
-        proof = PP.run_proof(rec, pdir, files=[], timeout_s=10)
+        (tmp_path / "b").mkdir()
+        proof = PP.run_proof(rec, tmp_path / "b", "s", timeout_s=10)
         assert proof.verdict == "timed_out" and proof.nextflow_exit is None
 
 
 class TestNextflowError:
-    def _proof(self, tmp_path, stdout: str, stderr: str) -> PipelineProof:
+    def _records(self, tmp_path, stdout: str, stderr: str) -> Path:
         run = tmp_path / "runs" / "s"
         run.mkdir(parents=True)
         (run / "proof.stdout").write_text(stdout)
         (run / "proof.stderr").write_text(stderr)
-        return PipelineProof(verdict="failed", reason="r", stamp="s", run_dir=str(tmp_path), run_record="runs/s",
-                             launch="l", samples=[], tasks_expected=1, tasks=[], results=[], nextflow_exit=1,
-                             duration_s=0.0)
+        return run
 
     def test_nextflows_own_error_report_is_handed_back_from_where_it_starts(self, tmp_path):
         out = "N E X T F L O W\nexecutor > local\nERROR ~ Error executing process > 'HISAT2 (s1)'\n\nCommand exit status:\n  1\n"
-        assert PP.nextflow_error(self._proof(tmp_path, out, "")) == (
+        assert PP.nextflow_error(self._records(tmp_path, out, "")) == (
             "ERROR ~ Error executing process > 'HISAT2 (s1)'\n\nCommand exit status:\n  1")
 
     def test_without_a_report_the_end_of_stderr_is_handed_back(self, tmp_path):
-        assert PP.nextflow_error(self._proof(tmp_path, "printed\n", "line 1\nJava not found\n")) == "line 1\nJava not found"
-        assert PP.nextflow_error(self._proof(tmp_path / "b", "printed\n", "")) == "printed"
+        assert PP.nextflow_error(self._records(tmp_path, "printed\n", "line 1\nJava not found\n")) == "line 1\nJava not found"
+        assert PP.nextflow_error(self._records(tmp_path / "b", "printed\n", "")) == "printed"
+
+
+#: What the proof ran and the build keeps byte for byte; the other three files gain the proof.
+_RECORD_FILES = {".pipeline/MANIFEST.sha256", ".pipeline/pipeline.yaml", "pipeline.html"}
+CLUSTER = {"name": "cluster", "type": "ssh", "host": "h", "user": "u", "email": "someone@example.org",
+           "apptainer_module": "apptainer/1.4.1", "nextflow_module": "nextflow/25.04.7",
+           "slurm": {"account": "acct_demo", "partition": "cpu_part"},
+           "container_upload_target": {"path": "/cluster/containers", "permissions": ["upload"]}}
+
+
+def _edited(d: Path) -> list[str]:
+    from agent.skills.pipeline_render import MANIFEST_PATH, _edited_since_render, parse_manifest
+    return _edited_since_render(d, parse_manifest((d / MANIFEST_PATH).read_text()))
 
 
 class TestTheTool:
@@ -255,37 +274,92 @@ class TestTheTool:
         assert len(out["proof"]["results"]) == 6 and out["proof"]["results"][0]["path"] == "SRR1039508/aligned.bam"
         assert calls[0]["files"] == out["files"]
         d = Path(out["dir"])
-        assert out["proof"]["run_record"] == f"{d}/runs/20261028_120000"
+        stamp = calls[0]["stamp"]
+        assert out["proof"]["run_record"] == f"{d}/runs/{stamp}"
+        assert out["proof"]["results_dir"] == f"{calls[0]['proof_dir']}/results"
         rec = pr.load_pipeline_record(d / ".pipeline" / "pipeline.yaml")
         assert rec.proof is not None and rec.proof.verdict == "passed" and len(rec.proof.tasks) == 9
         assert len(rec.proof.results) == 6
         page = (d / "pipeline.html").read_text()
         assert "ran over the 3 example rows" in page and "HISAT2 (SRR1039508)" in page
         assert (d / rec.proof.run_record / "trace.txt").is_file()
-        from agent.skills.pipeline_render import parse_manifest
-        manifest = parse_manifest((d / ".pipeline" / "MANIFEST.sha256").read_text())
-        from agent.models.core_data import sha256_text
-        assert manifest[".pipeline/pipeline.yaml"] == sha256_text((d / ".pipeline" / "pipeline.yaml").read_text())
+        assert not (calls[0]["proof_dir"] / rec.proof.run_record).exists(), "the run's records moved into the pipeline"
+        assert _edited(d) == []
 
-    def test_a_failed_proof_takes_the_directory_back_and_names_where_the_run_is(self, description, monkeypatch):
-        fake_proof(monkeypatch, verdict="failed")
+    def test_nothing_is_under_the_pipelines_zone_until_the_proof_has_passed(self, description, monkeypatch):
+        calls = fake_proof(monkeypatch)
+        real = PP.run_proof
+        seen = {}
+
+        def run(record, proof_dir, stamp, **kw):
+            seen["there"] = (workspace.pipelines_dir() / "rnaseq_counts").exists()
+            seen["ran_in"] = Path(proof_dir)
+            return real(record, proof_dir, stamp, **kw)
+        monkeypatch.setattr(PP, "run_proof", run)
+        out = PT.build_pipeline(description=description)
+        assert out["outcome"] == "proven" and seen["there"] is False
+        assert seen["ran_in"].is_relative_to(workspace.scratch_dir("pipeline_proofs", "rnaseq_counts"))
+        assert calls[0]["files"] == out["files"], "the proof directory holds the whole directory, record and page included"
+
+    def test_the_files_kept_are_the_files_the_proof_ran(self, description, monkeypatch):
+        """Byte for byte, for every file but the three that are written again from the record
+        once it carries the proof."""
+        calls = fake_proof(monkeypatch)
+        out = PT.build_pipeline(description=description)
+        ran, kept = calls[0]["proof_dir"], Path(out["dir"])
+        same = [rel for rel in out["files"] if rel not in _RECORD_FILES]
+        assert same == ["launcher.sh", "main.nf", "nextflow.config", "params.yaml", "samples.csv"]
+        for rel in same:
+            assert (kept / rel).read_bytes() == (ran / rel).read_bytes(), rel
+        assert "not proven" in (ran / "pipeline.html").read_text() and "not proven" not in (kept / "pipeline.html").read_text()
+
+    def test_a_pipeline_built_for_a_compute_env_is_not_reported_as_edited(self, description, monkeypatch):
+        """The launcher and the config carry the env's policy and modules; the manifest
+        written with the proof must describe those files, not ones generated without the env."""
+        from agent.skills import compute_access
+        fake_proof(monkeypatch)
+        monkeypatch.setattr(compute_access, "load_access", lambda path=None: {"compute_envs": [CLUSTER]})
+        monkeypatch.setattr(compute_access, "get_compute_env", lambda name, access: CLUSTER)
+        out = PT.build_pipeline(description=description, compute_env="cluster")
+        assert out["outcome"] == "proven", out
+        d = Path(out["dir"])
+        assert "#SBATCH --account=acct_demo" in (d / "launcher.sh").read_text()
+        assert _edited(d) == []
+        again = PT.build_pipeline(description=description, compute_env="cluster")
+        assert again["outcome"] == "proven" and again["replaced_previous_build"] is True, again
+
+    def test_a_failed_proof_writes_nothing_and_names_where_the_run_is(self, description, monkeypatch):
+        calls = fake_proof(monkeypatch, verdict="failed")
         out = PT.build_pipeline(description=description)
         assert out["outcome"] == "broke" and out["code"] == "pipeline.proof_failed", out
         assert out["error"] == "the pipeline did not run clean over the description's rows: faked"
         assert "fix the description and build again" in out["remedy"]
         assert not (workspace.pipelines_dir() / "rnaseq_counts").exists(), "a failed proof leaves no pipeline directory"
         run = Path(out["proof_run"])
-        assert (run / "trace.txt").is_file()
-        assert f"The run is kept at {run.parent.parent}: runs/20261028_120000/nextflow.log" in out["remedy"], out["remedy"]
+        assert run == calls[0]["proof_dir"] / "runs" / calls[0]["stamp"] and (run / "trace.txt").is_file()
+        assert f"The run is kept at {calls[0]['proof_dir']}: runs/{calls[0]['stamp']}/nextflow.log" in out["remedy"], out["remedy"]
         assert len(out["tasks"]) == 9 and {t["status"] for t in out["tasks"]} == {"FAILED"}
         assert "nextflow_error" in out
 
-    def test_a_precondition_refuses_before_a_file_is_written(self, description, monkeypatch):
+    def test_a_failed_proof_leaves_an_earlier_build_of_the_name_as_it_was(self, description, monkeypatch):
+        fake_proof(monkeypatch)
+        first = PT.build_pipeline(description=description)
+        d = Path(first["dir"])
+        before = {f.relative_to(d).as_posix(): f.read_bytes() for f in sorted(d.rglob("*")) if f.is_file()}
+        fake_proof(monkeypatch, verdict="failed")
+        description["params"]["stranded"]["value"] = "no"
+        out = PT.build_pipeline(description=description)
+        assert out["code"] == "pipeline.proof_failed", out
+        assert {f.relative_to(d).as_posix(): f.read_bytes() for f in sorted(d.rglob("*")) if f.is_file()} == before
+        assert pr.load_pipeline_record(d / ".pipeline" / "pipeline.yaml").proof.verdict == "passed"
+
+    def test_a_precondition_refuses_before_the_proof_starts(self, description, monkeypatch):
         from agent import mcp_server as _ms
         monkeypatch.setattr(_ms, "_check_docker_available", lambda: None)
         from agent.skills.outcomes import refused
         monkeypatch.setattr(PP, "check_preconditions",
                             lambda record: refused("pipeline.proof_image_missing", success=False, error="no image", remedy="load it"))
+        monkeypatch.setattr(PP, "run_proof", lambda *a, **kw: pytest.fail("the proof must not start"))
         out = PT.build_pipeline(description=description)
         assert out["outcome"] == "refused" and out["code"] == "pipeline.proof_image_missing"
         assert out["pipeline"] == "rnaseq_counts"

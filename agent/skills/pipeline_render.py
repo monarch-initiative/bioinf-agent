@@ -4,9 +4,12 @@ pipeline_render — the pipeline DIRECTORY: one record, one way to run it, writt
 `render_pipeline_files(record, env=)` is pure: it generates the Nextflow files (`main.nf`,
 `nextflow.config`, `params.yaml`, `samples.csv`, `launcher.sh`), runs the honesty lint
 over them, adds the explain page, the record itself and a manifest, and returns
-`{relative path: text}`. `render_pipeline_dir` writes that under a directory the caller
-names — `workspace.pipelines_dir()/<name>` for the MCP primitive — and refuses to
-replace a directory whose files were edited since they were written.
+`{relative path: text}`. `write_pipeline_dir` writes a file set under a directory the
+caller names, and `replaceable` says whether a build may be written there: never over a
+directory whose files were edited since they were written. A build writes its file set
+twice: into the directory its proof runs in, and — once that run has passed, with the
+record, the page and the manifest carrying the proof (`with_proof`) — into
+`workspace.pipelines_dir()/<name>`, which holds nothing of a build before then.
 
 The honesty lint — `check_rendered_commands`
 -------------------------------------------
@@ -222,50 +225,51 @@ def _edited_since_render(out_dir: Path, manifest: Mapping[str, str]) -> list[str
     return edited
 
 
-def render_pipeline_dir(record: PipelineRecord, out_dir: Path, *,
-                        env: Optional[Mapping] = None,
-                        overwrite: bool = False) -> dict:
-    """Write the directory into `out_dir` and return what was written.
+def replaceable(out_dir: Path, *, overwrite: bool = False) -> dict[str, str]:
+    """The manifest of the build `out_dir` holds — `{}` when it is absent or empty — or
+    a refusal when a build may not be written there.
 
-    An existing, non-empty `out_dir` is replaced only when it is a pipeline this system
-    wrote before (it carries `.pipeline/MANIFEST.sha256`) whose files are unedited;
-    otherwise the call refuses — a hand-edited samples.csv or params.yaml is the
-    user's work — unless `overwrite=True`. Files of the previous build that this
-    one does not produce are removed; anything the manifest never listed
-    (`results/`, `runs/`, `work/`, the user's own files) is left alone. Every `*.sh`
-    is made executable."""
+    An existing, non-empty directory is replaced only when it is a pipeline this system
+    wrote before (it carries `.pipeline/MANIFEST.sha256`) whose files are unedited: a
+    hand-edited samples.csv or params.yaml is the user's work. `overwrite=True` writes
+    into it anyway."""
     out_dir = Path(out_dir)
-    files = render_pipeline_files(record, env=env)
+    if not out_dir.is_dir() or not any(out_dir.iterdir()):
+        return {}
+    manifest_path = out_dir / MANIFEST_PATH
+    if not manifest_path.is_file():
+        if not overwrite:
+            raise PipelineRenderError(
+                "pipeline.dir_not_a_render",
+                f"{out_dir} exists and holds files this system did not write "
+                f"(no {MANIFEST_PATH})",
+                "give the pipeline another name, or pass overwrite=True to write into it anyway")
+        return {}
+    try:
+        previous = parse_manifest(manifest_path.read_text())
+    except ValueError as e:
+        if not overwrite:
+            raise PipelineRenderError(
+                "pipeline.dir_not_a_render",
+                f"{manifest_path} is not a manifest this system wrote: {e}",
+                "give the pipeline another name, or pass overwrite=True") from e
+        return {}
+    edited = _edited_since_render(out_dir, previous)
+    if edited and not overwrite:
+        raise PipelineRenderError(
+            "pipeline.dir_edited",
+            f"{out_dir} was built before and {len(edited)} file(s) were edited "
+            f"since: {edited}",
+            "copy the edits aside and build again, or pass overwrite=True to replace them")
+    return previous
 
-    previous: dict[str, str] = {}
-    existing = [p for p in out_dir.iterdir()] if out_dir.is_dir() else []
-    if existing:
-        manifest_path = out_dir / MANIFEST_PATH
-        if not manifest_path.is_file():
-            if not overwrite:
-                raise PipelineRenderError(
-                    "pipeline.dir_not_a_render",
-                    f"{out_dir} exists and holds files this system did not write "
-                    f"(no {MANIFEST_PATH})",
-                    "give the pipeline another name, or pass overwrite=True to write into it anyway")
-        else:
-            try:
-                previous = parse_manifest(manifest_path.read_text())
-            except ValueError as e:
-                if not overwrite:
-                    raise PipelineRenderError(
-                        "pipeline.dir_not_a_render",
-                        f"{manifest_path} is not a manifest this system wrote: {e}",
-                        "give the pipeline another name, or pass overwrite=True") from e
-                previous = {}
-            edited = _edited_since_render(out_dir, previous)
-            if edited and not overwrite:
-                raise PipelineRenderError(
-                    "pipeline.dir_edited",
-                    f"{out_dir} was built before and {len(edited)} file(s) were edited "
-                    f"since: {edited}",
-                    "copy the edits aside and build again, or pass overwrite=True to replace them")
 
+def write_pipeline_dir(files: Mapping[str, str], out_dir: Path, previous: Mapping[str, str]) -> dict:
+    """Write the file set into `out_dir` and return what was written. Files of the
+    `previous` build that this one does not produce are removed; anything its manifest
+    never listed (`results/`, `runs/`, `work/`, the user's own files) is left alone.
+    Every `*.sh` and every script under `bin/` is made executable."""
+    out_dir = Path(out_dir)
     removed = []
     for rel in sorted(previous):
         if rel not in files and (out_dir / rel).is_file():
@@ -289,40 +293,28 @@ def render_pipeline_dir(record: PipelineRecord, out_dir: Path, *,
     }
 
 
-def write_record_files(record: PipelineRecord, out_dir: Path) -> list[str]:
-    """Rewrite the files that are written from the record alone — `.pipeline/pipeline.yaml`,
-    `pipeline.html` and the manifest — after the record gained its proof. The Nextflow files
-    the proof ran are left exactly as they were; the manifest covers them unchanged."""
-    out_dir = Path(out_dir)
-    files = render_pipeline_files(record)
-    for rel in (RECORD_PATH, PAGE_FILENAME, MANIFEST_PATH):
-        p = out_dir / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(files[rel])
-    return [RECORD_PATH, PAGE_FILENAME, MANIFEST_PATH]
+def render_pipeline_dir(record: PipelineRecord, out_dir: Path, *,
+                        env: Optional[Mapping] = None,
+                        overwrite: bool = False) -> dict:
+    """Generate the directory of `record` and write it into `out_dir`: the file set
+    (`render_pipeline_files`), where it may be written (`replaceable`), the write
+    (`write_pipeline_dir`)."""
+    files = render_pipeline_files(record, env=env)
+    return write_pipeline_dir(files, out_dir, replaceable(out_dir, overwrite=overwrite))
 
 
-def remove_render(out_dir: Path, files: list[str]) -> None:
-    """Take a render back: the files it wrote, the directories only they filled (`bin/`,
-    the record directory), and the directory itself when nothing else is in it. A run's
-    own `runs/`, `results/` and `work/` and the user's files are never touched."""
-    out_dir = Path(out_dir).resolve()
-    for rel in files:
-        p = out_dir / rel
-        if p.is_file():
-            p.unlink()
-        d = p.parent
-        while d != out_dir and d.is_dir() and not any(d.iterdir()):
-            d.rmdir()
-            d = d.parent
-    rec = out_dir / RECORD_DIR
-    if rec.is_dir() and not any(rec.iterdir()):
-        rec.rmdir()
-    if out_dir.is_dir() and not any(out_dir.iterdir()):
-        out_dir.rmdir()
+def with_proof(files: Mapping[str, str], record: PipelineRecord) -> dict[str, str]:
+    """The file set of a directory whose record has gained its proof. The record, the page
+    and the manifest are written again from the record; every other file is the one handed
+    in, byte for byte, so what a build keeps is what its proof ran."""
+    out = dict(files)
+    out[RECORD_PATH] = record_yaml(record)
+    out[PAGE_FILENAME] = render_pipeline_page(record)
+    out[MANIFEST_PATH] = _manifest(out)
+    return out
 
 
 __all__ = ["PipelineRenderError", "PAGE_FILENAME", "SAMPLESHEET_FILENAME", "RECORD_DIR",
            "RECORD_PATH", "MANIFEST_FILENAME", "MANIFEST_PATH", "command_matches_template",
            "check_rendered_commands", "parse_manifest", "render_pipeline_files",
-           "render_pipeline_dir", "write_record_files", "remove_render"]
+           "replaceable", "write_pipeline_dir", "render_pipeline_dir", "with_proof"]
