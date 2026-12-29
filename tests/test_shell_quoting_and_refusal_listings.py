@@ -327,6 +327,36 @@ def test_the_bulk_checks_run_as_written_and_name_only_what_is_missing(tmp_path, 
     assert pre == {"ok": False, "missing": [str(tmp_path / "idx" / "chr21")]}
 
 
+def test_a_long_samplesheets_paths_are_checked_in_hops_that_each_fit_a_command_line(tmp_path, monkeypatch):
+    """The whole remote script is one argument of the login node's command line, and
+    Linux holds one argument to 128 KiB. Cut by count, four hundred paths of 180
+    characters made a script of 150 KiB, and the launch failed on a samplesheet that
+    was right. Pinned with fewer, longer names: the cut goes by what the checks weigh."""
+    here = tmp_path / "d"
+    here.mkdir()
+    (here / "there.fq").write_text("x")
+    gone = [f"{here}/{'long_run_name_' * 200}{n:03d}.fastq.gz" for n in range(60)]
+    assert sum(2 * len(p) for p in gone) > 2 * 128 * 1024, "together, more than two command lines hold"
+    paths = [*gone[:30], str(here / "there.fq"), *gone[30:]]
+
+    scripts: list[str] = []
+    real_run = subprocess.run
+
+    def run_here(argv, **kw):
+        scripts.append(argv[-1])
+        return real_run(["bash", "-c", _remote_argv(argv[-1])[2]], capture_output=True, text=True, timeout=60)
+    monkeypatch.setattr(subprocess, "run", run_here)
+    res = cluster_jobs.remote_paths_exist({"host": "h"}, paths)
+    assert res["missing_paths"] == gone, "every path is checked, in order, whichever hop carried it"
+    assert len(scripts) > 2 and max(map(len, scripts)) < 128 * 1024
+    assert sum(s.count(" || echo MISSING:") for s in scripts) == len(paths), "no path is checked twice or left out"
+
+    scripts.clear()
+    assert cluster_jobs.remote_paths_exist({"host": "h"}, [str(here / "there.fq")] * 3) == {
+        "ok": True, "checked": [str(here / "there.fq")] * 3}
+    assert len(scripts) == 1, "a short list is one hop"
+
+
 def _remote_argv(cmd: str) -> list[str]:
     argv = shlex.split(cmd)
     assert argv[:2] == ["bash", "-lc"] and len(argv) == 3, cmd

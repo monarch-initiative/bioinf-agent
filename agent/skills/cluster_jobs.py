@@ -40,7 +40,7 @@ import time
 from datetime import datetime, timezone
 from collections import Counter
 from pathlib import Path
-from typing import Mapping, Optional
+from typing import Iterator, Mapping, Optional
 
 from agent.skills import compute_access
 from agent.skills.outcomes import refused, broke
@@ -724,9 +724,30 @@ def jobs_in_dir(lines: list[str]) -> tuple[list[str], Optional[str]]:
 _ABS_SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9_./+\-]{1,4096}$")
 
 
+#: The bytes of checks one ssh hop carries. The whole remote script is ONE argument of
+#: a Linux command line, which holds 128 KiB: a samplesheet of a few hundred long
+#: paths does not fit one hop, and a count of paths says nothing of their length.
+_CHECK_HOP_BYTES = 96_000
+
+
+def _check_hops(checks: list[str]) -> Iterator[list[str]]:
+    """`checks`, in order, in runs that each fit one hop joined by `; `."""
+    hop: list[str] = []
+    size = 0
+    for check in checks:
+        if hop and size + len(check) + 2 > _CHECK_HOP_BYTES:
+            yield hop
+            hop, size = [], 0
+        hop.append(check)
+        size += len(check) + 2
+    if hop:
+        yield hop
+
+
 def remote_paths_exist(env: dict, paths: list[str], *,
                        timeout: int = 120) -> dict:
-    """Check that every path in `paths` EXISTS on `env` (one ssh hop).
+    """Check that every path in `paths` EXISTS on `env`, in as few ssh hops as the
+    checks fit (`_CHECK_HOP_BYTES` each); `timeout` is one hop's.
 
     Returns {ok: True, checked: [...]} when all present; {error, missing_paths?}
     otherwise. Paths must be absolute + safe-token (validated before any ssh).
@@ -739,26 +760,24 @@ def remote_paths_exist(env: dict, paths: list[str], *,
         return refused("cluster.unsafe_input_path", error=
             f"input path(s) are not absolute safe paths (refused before ssh): "
             f"{bad[:5]}")
-    checks = _SEEN_FN + "; ".join(
-        f'seen {shlex.quote(p)} || echo MISSING:{shlex.quote(p)}'
-        for p in clean)
-    inner = _login_shell(checks)
-    argv = _ssh_argv(env, inner)
-    try:
-        res = subprocess.run(argv, capture_output=True, text=True,
-                             timeout=timeout)
-    except subprocess.TimeoutExpired as e:
-        return broke("cluster.input_check_timeout", error=
-            f"remote input existence check timed out after {e.timeout}s")
-    if res.returncode != 0:
-        hint = _ssh_failure_hint(res.stderr or "", env.get("host", "?"))
-        return broke("cluster.input_check_ssh_failed", error=
-            f"remote input check ssh failed (rc={res.returncode}): "
-            f"{(res.stderr or '').strip()[:300]}",
-            **({"hint": hint} if hint else {}))
-    missing = [ln.split("MISSING:", 1)[1]
-               for ln in (res.stdout or "").splitlines()
-               if ln.startswith("MISSING:")]
+    missing: list[str] = []
+    for hop in _check_hops([f'seen {shlex.quote(p)} || echo MISSING:{shlex.quote(p)}' for p in clean]):
+        argv = _ssh_argv(env, _login_shell(_SEEN_FN + "; ".join(hop)))
+        try:
+            res = subprocess.run(argv, capture_output=True, text=True,
+                                 timeout=timeout)
+        except subprocess.TimeoutExpired as e:
+            return broke("cluster.input_check_timeout", error=
+                f"remote input existence check timed out after {e.timeout}s")
+        if res.returncode != 0:
+            hint = _ssh_failure_hint(res.stderr or "", env.get("host", "?"))
+            return broke("cluster.input_check_ssh_failed", error=
+                f"remote input check ssh failed (rc={res.returncode}): "
+                f"{(res.stderr or '').strip()[:300]}",
+                **({"hint": hint} if hint else {}))
+        missing += [ln.split("MISSING:", 1)[1]
+                    for ln in (res.stdout or "").splitlines()
+                    if ln.startswith("MISSING:")]
     if missing:
         return refused("cluster.inputs_missing", error=
             f"{len(missing)} declared input(s) do not exist on the cluster: "

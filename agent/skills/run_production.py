@@ -82,7 +82,6 @@ _LAUNCH_MAKES = ("work", "runs", ".nextflow", ".nextflow_home", OUTDIR_PARAM[1])
 #: Where a first launch into a directory that already exists lands on the cluster before
 #: its files are moved into place by name.
 _INCOMING = ".incoming"
-_REMOTE_CHECK_CHUNK = 400
 
 
 class _Refusal(Exception):
@@ -504,15 +503,11 @@ def _remote_prefixes_exist(env: dict, prefixes: list[str], *, timeout: int) -> d
 
 
 def _check_paths_cluster(env: dict, paths: list[str], prefixes: list[str], *, timeout: int) -> None:
-    missing: list[str] = []
-    for i in range(0, len(paths), _REMOTE_CHECK_CHUNK):
-        res = cluster_jobs.remote_paths_exist(env, paths[i:i + _REMOTE_CHECK_CHUNK], timeout=timeout)
-        if res.get("missing_paths"):
-            missing += list(res["missing_paths"])
-        elif "error" in res:
-            raise _Refusal({**res, "code": "run_production.input_check_ssh_failed"} if res.get("outcome") == "broke"
-                           else res)
-    missing += _remote_prefixes_exist(env, prefixes, timeout=timeout)["missing"]
+    res = cluster_jobs.remote_paths_exist(env, paths, timeout=timeout)
+    if "error" in res and not res.get("missing_paths"):
+        raise _Refusal({**res, "code": "run_production.input_check_ssh_failed"} if res.get("outcome") == "broke"
+                       else res)
+    missing = [*res.get("missing_paths", []), *_remote_prefixes_exist(env, prefixes, timeout=timeout)["missing"]]
     if missing:
         raise _refuse("run_production.inputs_missing",
                       f"{len(missing)} bound path(s) do not exist on the cluster: {missing[:5]}"
