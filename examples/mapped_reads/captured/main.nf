@@ -19,6 +19,13 @@ params.outdir = 'results'
 // How outputs are published: copy, or link (a hard link, so no second copy on disk; results/ and work/ must share a filesystem).
 params.publish_dir_mode = 'copy'
 
+// checksum_of(files): one checksum of what the named files hold. A stage that reads the samplesheet or
+// calls a script takes it as an input, so -resume runs that stage again after an edit to one of them,
+// also an edit that leaves the file's size as it was.
+def checksum_of(List files) {
+    files.collect { f -> file(f, checkIfExists: true).bytes.sha256() }.join(' ')
+}
+
 // stage 1 of 4 · bwa · image sha256:c5d0c7ca366aa58f479e01f50cc99c35b6707c7e6d87fb919e7cd03a21ff4e89
 process ALIGN {
     tag { meta.sample }
@@ -80,6 +87,7 @@ process TABLE {
     path 'count_mapped/*'       // every row's <sample>.mapped.txt, from COUNT, in one directory
     path samplesheet            // the samplesheet itself, as this run read it
     path combine_script
+    val content_checksum        // what samplesheet and combine_script hold: -resume runs this stage again after an edit
 
     output:
     path('mapped_reads.tsv'), emit: mapped_reads_tsv
@@ -109,5 +117,5 @@ workflow {
     ALIGN(rows, files("${params.index}*"))
     SORT(ALIGN.out.sam)
     COUNT(SORT.out.bam.join(SORT.out.bam_bai))   // .join() on meta: (meta, {SAMPLE}.bam) + (meta, {SAMPLE}.bam.bai) -> (meta, {SAMPLE}.bam, {SAMPLE}.bam.bai)
-    TABLE(COUNT.out.mapped_txt.map { meta, f -> f }.collect(), file(params.samplesheet, checkIfExists: true), file(params.combine_script))   // runs once, after every row's <sample>.mapped.txt from COUNT
+    TABLE(COUNT.out.mapped_txt.map { meta, f -> f }.collect(), file(params.samplesheet, checkIfExists: true), file(params.combine_script), checksum_of([params.samplesheet, params.combine_script]))   // runs once, after every row's <sample>.mapped.txt from COUNT
 }

@@ -525,8 +525,12 @@ def _stage_inputs(stage: PipelineStage, ctx: _Context) -> dict[str, list]:
     shared_paths = [p for p in params if p.kind == "shared" and p.value_kind == "path"]
     prefixes = [p for p in params if p.kind == "shared" and p.value_kind == "prefix"]
     path_cols = [c for c in ctx.path_cols if c.placeholder in names]
+    # the files a person edits in place, by the params that name them: the samplesheet a
+    # stage reads as a file, and each script it calls
+    edited = [SAMPLESHEET_PARAM[0] for _ in sheets[:1]] + [p.name.lower() for p in shared_paths
+                                                           if p.name in ctx.script_of]
     return {"artifacts": arts, "collects": collects, "sheets": sheets, "shared_paths": shared_paths,
-            "prefixes": prefixes, "path_cols": path_cols}
+            "prefixes": prefixes, "path_cols": path_cols, "edited": edited}
 
 
 def _producer_slug(stage: PipelineStage, inp, ctx: _Context) -> str:
@@ -587,6 +591,8 @@ def _stage_call(stage: PipelineStage, ctx: _Context) -> tuple[str, Optional[str]
         if p.index_files:
             args.append(_index_list(f"params.{p.name.lower()}", p.index_files))
     args += ['files("${params.' + p.name.lower() + '}*")' for p in io["prefixes"]]
+    if io["edited"]:
+        args.append(f"{_CHECKSUM_FN}([" + ", ".join(f"params.{n}" for n in io["edited"]) + "])")
     return f"{stage.name}({', '.join(args)})", comment
 
 
@@ -631,7 +637,8 @@ def _render_process(record: PipelineRecord, stage: PipelineStage, ctx: _Context)
     named = [staged(i) for i in io["artifacts"]] + [c.name for c in io["path_cols"]] \
         + [i.name.lower() for i in (*io["collects"], *io["sheets"])] \
         + [n for p in io["shared_paths"] for n in (p.name.lower(), *([f"{p.name.lower()}_index"] if p.index_files else []))] \
-        + [f"{p.name.lower()}_files" for p in io["prefixes"]]
+        + [f"{p.name.lower()}_files" for p in io["prefixes"]] \
+        + [_CHECKSUM_INPUT for _ in io["edited"][:1]]
     clash = sorted({n for n in named if named.count(n) > 1})
     if clash:
         raise ValueError(f"stage {stage.name}: two inputs would be staged as {clash}; rename one "
@@ -657,6 +664,14 @@ def _render_process(record: PipelineRecord, stage: PipelineStage, ctx: _Context)
             ins.append(f"path {p.name.lower()}_index" + " " * max(1, 22 - len(p.name))
                        + f"// its index file(s), staged beside it for the tool to find")
     ins += [f"path {p.name.lower()}_files" for p in io["prefixes"]]
+    if io["edited"]:
+        # Nextflow keys a file input by path, size and (off the cluster) date, never by what
+        # the file holds; this input is what the files a person edits in place hold.
+        files = io["edited"]
+        what = (f"{files[0]} holds" if len(files) == 1 else
+                f"{', '.join(files[:-1])} and {files[-1]} hold")
+        ins.append(f"val {_CHECKSUM_INPUT}" + " " * max(1, 28 - len(_CHECKSUM_INPUT) - 4)
+                   + f"// what {what}: -resume runs this stage again after an edit")
 
     # outputs
     outs: list[str] = []
@@ -735,6 +750,23 @@ _DECLARED_DEF = "\n".join([
     "}"])
 
 
+#: The input a stage that reads the samplesheet or calls a script takes beside it, and the
+#: helper main.nf defines to fill it. Nextflow reuses a task on -resume when its command, its
+#: image and its inputs are the same, and it knows a file input by path and size (and by
+#: date, which the slurm profile leaves out): an edit that keeps a file's size would leave
+#: the stage's old result standing. samples.csv and the scripts in bin/ are the files a
+#: person edits in place, so those are compared by what they hold.
+_CHECKSUM_FN = "checksum_of"
+_CHECKSUM_INPUT = "content_checksum"
+_CHECKSUM_DEF = "\n".join([
+    f"// {_CHECKSUM_FN}(files): one checksum of what the named files hold. A stage that reads the samplesheet or",
+    "// calls a script takes it as an input, so -resume runs that stage again after an edit to one of them,",
+    "// also an edit that leaves the file's size as it was.",
+    f"def {_CHECKSUM_FN}(List files) {{",
+    f"{_INDENT}files.collect {{ f -> file(f, checkIfExists: true).bytes.sha256() }}.join(' ')",
+    "}"])
+
+
 def _render_main(record: PipelineRecord, ctx: _Context) -> str:
     n_cohort = sum(1 for s in record.stages if s.scope == "cohort")
     how = ("each stage run once per samples.csv row" if not n_cohort else
@@ -752,6 +784,8 @@ def _render_main(record: PipelineRecord, ctx: _Context) -> str:
     ]
     if any(0 < sum(o.published for o in s.outputs) < len(s.outputs) for s in record.stages):
         parts += [_DECLARED_DEF, ""]
+    if any(_stage_inputs(s, ctx)["edited"] for s in record.stages):
+        parts += [_CHECKSUM_DEF, ""]
     for s in record.stages:
         parts += [_render_process(record, s, ctx), ""]
     parts.append(_render_workflow_block(record, ctx))
@@ -895,6 +929,11 @@ def _render_config(record: PipelineRecord, ctx: _Context) -> str:
           f"{_INDENT * 2}process {{", f"{_INDENT * 3}executor = 'slurm'"]
     if len(ctx.images) == 1:
         L += [f"{_INDENT * 3}{c}" for c in _sif_lines(ctx.images[0], ctx)]
+    L += [f"{_INDENT * 3}// -resume knows an input file by its path and size, not by its date: a shared filesystem",
+          f"{_INDENT * 3}// does not keep one date for a file on every node. So a data file replaced in place by one",
+          f"{_INDENT * 3}// of the same size is not noticed: take -resume out of launcher.sh for that one run."]
+    if any(_stage_inputs(s, ctx)["edited"] for s in record.stages):
+        L.append(f"{_INDENT * 3}// The samplesheet and the scripts are known by what they hold (main.nf, {_CHECKSUM_FN}).")
     L.append(f"{_INDENT * 3}cache = 'lenient'")
     if ctx.apptainer_module:
         L.append(f"{_INDENT * 3}beforeScript = 'module load {ctx.apptainer_module}'")

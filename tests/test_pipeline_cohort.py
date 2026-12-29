@@ -184,7 +184,9 @@ class TestNextflow:
         assert '    publishDir { "${params.outdir}" }, mode: params.publish_dir_mode, overwrite: true\n' in block
         assert ("    path 'htseq_count_counts/*' // every row's <sample>.counts.tsv, from HTSEQ_COUNT, "
                 "in one directory\n") in block
-        assert "    path merge_script\n" in block
+        assert ("    path merge_script\n"
+                "    val content_checksum        // what merge_script holds: -resume runs this stage again after an edit\n"
+                "\n    output:\n") in block
         assert "    path('counts_matrix.tsv'), emit: counts_matrix_tsv\n" in block
         assert "    Rscript ${merge_script} htseq_count_counts counts_matrix.tsv\n" in block
         assert "val(meta)" not in block
@@ -194,19 +196,39 @@ class TestNextflow:
         i = main.index("process DESEQ2 {")
         block = main[i: main.index("}\n", i) + 2]
         assert ("    input:\n    path 'counts_matrix.tsv'\n    path samplesheet"
-                "            // the samplesheet itself, as this run read it\n    path deseq2_script\n") in block
+                "            // the samplesheet itself, as this run read it\n    path deseq2_script\n"
+                "    val content_checksum        // what samplesheet and deseq2_script hold: -resume runs this stage "
+                "again after an edit\n\n    output:\n") in block
         assert "    Rscript ${deseq2_script} counts_matrix.tsv ${samplesheet} --design ${params.design} .\n" in block
         assert "    path('pca.png'), emit: pca_png\n" in block
 
     def test_the_workflow_block_wires_collect_the_sheet_and_the_scripts(self):
         main = render_nextflow(de_record())["main.nf"]
-        assert ("    MERGE_COUNTS(HTSEQ_COUNT.out.counts_tsv.map { meta, f -> f }.collect(), file(params.merge_script))"
+        assert ("    MERGE_COUNTS(HTSEQ_COUNT.out.counts_tsv.map { meta, f -> f }.collect(), file(params.merge_script), "
+                "checksum_of([params.merge_script]))"
                 "   // runs once, after every row's <sample>.counts.tsv from HTSEQ_COUNT\n") in main
         assert ("    DESEQ2(MERGE_COUNTS.out.counts_matrix_tsv, file(params.samplesheet, checkIfExists: true), "
-                "file(params.deseq2_script))\n") in main
+                "file(params.deseq2_script), checksum_of([params.samplesheet, params.deseq2_script]))\n") in main
         # donor and condition reach DESeq2 through the sheet file; no command binds them
         assert ".map { r -> tuple([sample: r.sample], " in main and "r.condition" not in main
         assert "3 per-sample stage(s) run once per samples.csv row and 2 cohort stage(s) run once over every row" in main
+
+    def test_a_stage_takes_a_checksum_of_the_sheet_and_scripts_it_reads_and_no_other_stage_does(self):
+        """Nextflow knows a file input by path and size (the slurm profile leaves the date
+        out): the files a person edits in place reach the stages that read them by what
+        they hold too. A stage that reads neither takes no such input; a data file is
+        never read to be compared."""
+        files = render_nextflow(de_record())
+        main = files["main.nf"]
+        assert main.count("def checksum_of(List files) {\n"
+                          "    files.collect { f -> file(f, checkIfExists: true).bytes.sha256() }.join(' ')\n}\n") == 1
+        assert main.index("def checksum_of(") < main.index("process HISAT2 {")
+        takes = [name for name in ("HISAT2", "SAMTOOLS", "HTSEQ_COUNT", "MERGE_COUNTS", "DESEQ2")
+                 if "val content_checksum" in main[main.index(f"process {name} {{"):].split("\n}\n", 1)[0]]
+        assert takes == ["MERGE_COUNTS", "DESEQ2"]
+        assert main.count("checksum_of([") == 2 and "params.gtf]" not in main and "params.hisat2_index]" not in main
+        assert ("            // The samplesheet and the scripts are known by what they hold (main.nf, checksum_of).\n"
+                "            cache = 'lenient'\n") in files["nextflow.config"]
 
     def test_params_yaml_and_main_nf_carry_the_cohort_params_and_point_at_bin(self):
         files = render_nextflow(de_record())

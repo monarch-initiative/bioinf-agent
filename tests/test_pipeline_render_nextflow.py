@@ -72,6 +72,11 @@ COUNT_LINE = ("htseq-count -s ${params.stranded} -f bam aligned.bam ${gtf} "
 #: container as a string; several read it as a map that holds ONLY the processes whose
 #: container is set, so every stage is looked up by name.
 GUARD_ONE = "    if (workflow.profile.tokenize(',').contains('slurm') && !workflow.container)\n"
+#: The slurm profile's cache line, with what it means for a file replaced in place.
+CACHE = ("            // -resume knows an input file by its path and size, not by its date: a shared filesystem\n"
+         "            // does not keep one date for a file on every node. So a data file replaced in place by one\n"
+         "            // of the same size is not noticed: take -resume out of launcher.sh for that one run.\n"
+         "            cache = 'lenient'\n")
 GUARD_MANY = ("    if (workflow.profile.tokenize(',').contains('slurm') && "
               "!(workflow.container instanceof Map ? ['HISAT2', 'SAMTOOLS', 'HTSEQ_COUNT'].every "
               "{ workflow.container[it] } : workflow.container))\n")
@@ -619,8 +624,7 @@ class TestConfig:
         assert (pr.NEXTFLOW_QUEUE_SIZE, pr.NEXTFLOW_SUBMIT_RATE) == (500, "100/1min")   # the comment spells these
         assert "workDir =" not in _profile(cfg, "local") and cfg.count("workDir") == 1   # a hint, not a setting
         assert ("            executor = 'slurm'\n"
-                + _set_me(DIGEST, 12) +
-                "            cache = 'lenient'\n"
+                + _set_me(DIGEST, 12) + CACHE +
                 "            beforeScript = 'module load apptainer/1.5.0'\n"
                 "            queue = 'cpu'\n"
                 "            clusterOptions = '--account=acct'\n") in cfg
@@ -658,8 +662,7 @@ class TestConfig:
         files = render_nextflow(rec, env=ENV)
         cfg = files["nextflow.config"]
         assert ("            executor = 'slurm'\n"
-                + _sif_set(DIGEST, SIF, 12, " on cluster") +
-                "            cache = 'lenient'\n") in _profile(cfg, "slurm")
+                + _sif_set(DIGEST, SIF, 12, " on cluster") + CACHE) in _profile(cfg, "slurm")
         assert "SET ME" not in cfg and "container = ''" not in cfg
         # the local profile still runs the image by its id; the .sif reaches no other file
         local = _profile(cfg, "local")
@@ -782,7 +785,7 @@ class TestConfig:
                 "        }\n") in local
         assert "\n            container =" not in local
         assert ("            executor = 'slurm'\n"
-                "            cache = 'lenient'\n"
+                + CACHE +
                 "            // DEFAULT request — not sized for your data\n"
                 "            cpus = 1\n"
                 "            memory = '8 GB'\n"
@@ -1263,6 +1266,60 @@ class TestRealNextflow:
                          if p.is_file())
             assert got == sorted([f"{sample}.counts.tsv", "aligned.bam", "kg/nodes.tsv", "r_fastqc.html"]), sample
         assert (d / "results" / "S1" / "aligned.bam").stat().st_nlink == 2
+
+    def test_an_edit_that_keeps_a_files_size_runs_the_stage_that_reads_it_again_on_resume(self, tmp_path):
+        """The helper main.nf defines, run by the real binary under the slurm profile's
+        cache setting. A stage that takes the checksum of the samplesheet and the script it
+        reads is reused while nothing changed and runs again after an edit to either that
+        keeps the file's size. The same stage without that input shows what the setting
+        does alone: it is reused, and its published result is the one from before the edit."""
+        from agent.skills.pipeline_render_nextflow import _CHECKSUM_DEF
+
+        def process(name: str, keyed: bool) -> list[str]:
+            return [f"process {name} {{",
+                    "    publishDir 'results', mode: 'copy', overwrite: true",
+                    "    input:", "    path samplesheet", "    path script",
+                    *(["    val content_checksum"] if keyed else []),
+                    "    output:", f"    path('{name}.txt')",
+                    "    script:",
+                    '    """',
+                    f"    bash ${{script}} ${{samplesheet}} > {name}.txt",
+                    '    """',
+                    "}"]
+        d = _write({
+            "main.nf": "\n".join([
+                _CHECKSUM_DEF, "", *process("KEYED", True), *process("PLAIN", False),
+                "workflow {",
+                "    KEYED(file(params.samplesheet), file(params.script), checksum_of([params.samplesheet, params.script]))",
+                "    PLAIN(file(params.samplesheet), file(params.script))",
+                "}", ""]),
+            "nextflow.config": "process.cache = 'lenient'\nparams.samplesheet = 'samples.csv'\n"
+                               "params.script = 'show.sh'\n"
+                               "trace { enabled = true; file = 'trace.txt'; overwrite = true; fields = 'name,status' }\n",
+            "samples.csv": "sample,assay\nA,wgs\n",
+            "show.sh": "tail -n 1 $1 | tr a-z A-Z\n"}, tmp_path / "pipe")
+
+        def run() -> tuple[dict, str, str]:
+            done = _nextflow(d, "run", "main.nf", "-resume")
+            assert done.returncode == 0, done.stdout + done.stderr
+            status = dict(ln.split("\t") for ln in (d / "trace.txt").read_text().splitlines()[1:])
+            return status, (d / "results" / "KEYED.txt").read_text(), (d / "results" / "PLAIN.txt").read_text()
+
+        assert run() == ({"KEYED": "COMPLETED", "PLAIN": "COMPLETED"}, "A,WGS\n", "A,WGS\n")
+        assert run() == ({"KEYED": "CACHED", "PLAIN": "CACHED"}, "A,WGS\n", "A,WGS\n")
+        (d / "samples.csv").write_text("sample,assay\nA,wes\n")                # one letter, the size kept
+        assert run() == ({"KEYED": "COMPLETED", "PLAIN": "CACHED"}, "A,WES\n", "A,WGS\n")
+        (d / "show.sh").write_text("tail -n 1 $1 | tr A-Z a-z\n")             # the same, for the script
+        assert run() == ({"KEYED": "COMPLETED", "PLAIN": "CACHED"}, "a,wes\n", "A,WGS\n")
+        assert run() == ({"KEYED": "CACHED", "PLAIN": "CACHED"}, "a,wes\n", "A,WGS\n")
+
+    def test_a_checksum_of_a_file_that_is_not_there_stops_the_run_naming_it(self, tmp_path):
+        from agent.skills.pipeline_render_nextflow import _CHECKSUM_DEF
+        d = _write({"main.nf": "\n".join([_CHECKSUM_DEF, "", "workflow { println checksum_of(['bin/gone.sh']) }", ""])},
+                   tmp_path / "pipe")
+        run = _nextflow(d, "run", "main.nf")
+        assert run.returncode != 0
+        assert "bin/gone.sh" in run.stdout + run.stderr
 
     def test_several_images_stop_the_run_while_any_stage_still_lacks_its_sif(self, tmp_path):
         """The guard exists so a cluster run with an unfilled container fails once, up
