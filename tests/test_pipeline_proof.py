@@ -246,6 +246,57 @@ class TestNextflowError:
         assert PP.nextflow_error(self._records(tmp_path, "printed\n", "line 1\nJava not found\n")) == "line 1\nJava not found"
         assert PP.nextflow_error(self._records(tmp_path / "b", "printed\n", "")) == "printed"
 
+    def test_where_tasks_failed_only_a_report_is_nextflows_error(self, tmp_path):
+        """Nextflow gives a task it set aside one line; the end of what the run printed is
+        then a banner or an update notice, and is not handed back as an error."""
+        notice = "Nextflow 26.10.9 is available - Please consider updating your version to it\n"
+        aside = "[42/3648ed] NOTE: Process `ALIGN (MIXED01)` terminated with an error exit status (1) -- Error is ignored\n"
+        assert PP.nextflow_error(self._records(tmp_path, aside, notice), report_only=True) == ""
+        report = "ERROR ~ No such file or directory: /data/s3_R1.fastq.gz\n"
+        assert PP.nextflow_error(self._records(tmp_path / "b", aside + report, notice), report_only=True) == report.strip()
+
+
+class TestFailedTaskLogs:
+    """Why a task failed is what it printed, in `.command.log` in its own work directory."""
+
+    def _run(self, tmp_path, tasks) -> Path:
+        records = tmp_path / "runs" / "s"
+        records.mkdir(parents=True)
+        lines = ["task_id\tname\tstatus\texit\tworkdir"]
+        for n, (name, status, log) in enumerate(tasks, 1):
+            wd = tmp_path / "work" / f"{n:02d}"
+            wd.mkdir(parents=True)
+            if log is not None:
+                (wd / ".command.log").write_bytes(log)
+            lines.append(f"{n}\t{name}\t{status}\t{'0' if status == 'COMPLETED' else '1'}\t{wd}")
+        (records / "trace.txt").write_text("\n".join(lines) + "\n")
+        return records
+
+    def test_each_failed_task_has_the_end_of_its_own_log_and_no_other_task_does(self, tmp_path):
+        from agent.skills.cluster_jobs import LOG_END_BYTES
+        long = b"".join(b"[M::process] read %d0000 sequences\n" % n for n in range(400)) + b"Killed\n"
+        records = self._run(tmp_path, [("ALIGN (a)", "COMPLETED", b"aligned\n"), ("ALIGN (b)", "FAILED", long),
+                                       ("ALIGN (c)", "FAILED", None), ("ALIGN (d)", "FAILED", b" \n"),
+                                       ("ALIGN (e)", "FAILED", b"BAM\x01\xff\nno space left on device\n")])
+        ends = PP.failed_task_logs(records)
+        assert set(ends) == {"ALIGN (b)", "ALIGN (e)"}
+        assert ends["ALIGN (b)"].endswith("Killed") and len(ends["ALIGN (b)"]) <= LOG_END_BYTES < len(long)
+        assert long.decode().strip().endswith(ends["ALIGN (b)"])
+        assert ends["ALIGN (e)"] == "BAM\x01\ufffd\nno space left on device"
+
+    def test_the_first_few_failed_tasks_are_read_and_a_run_elsewhere_has_none(self, tmp_path, monkeypatch):
+        from agent.skills.cluster_jobs import FAILED_LOGS
+        many = self._run(tmp_path, [(f"ALIGN (s{n})", "FAILED", b"stopped\n") for n in range(FAILED_LOGS + 2)])
+        assert list(PP.failed_task_logs(many)) == [f"ALIGN (s{n})" for n in range(FAILED_LOGS)]
+        # a trace pulled back from a cluster names work directories that are not on this machine
+        (many / "trace.txt").write_text("task_id\tname\tstatus\texit\tworkdir\n"
+                                        "1\tALIGN (a)\tFAILED\t1\t/scratch/not/here/ab/cdef\n"
+                                        "2\tALIGN (b)\tFAILED\t1\t\n")
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".command.log").write_text("a log in the directory this process runs in\n")
+        assert PP.failed_task_logs(many) == {}, "a row that names no work directory reads no file"
+        assert PP.failed_task_logs(tmp_path / "no_such_run") == {}
+
 
 #: What the proof ran and the build keeps byte for byte; the other three files gain the proof.
 _RECORD_FILES = {".pipeline/MANIFEST.sha256", ".pipeline/pipeline.yaml", "pipeline.html"}
@@ -340,7 +391,38 @@ class TestTheTool:
         assert run == calls[0]["proof_dir"] / "runs" / calls[0]["stamp"] and (run / "trace.txt").is_file()
         assert f"The run is kept at {calls[0]['proof_dir']}: runs/{calls[0]['stamp']}/nextflow.log" in out["remedy"], out["remedy"]
         assert len(out["tasks"]) == 9 and {t["status"] for t in out["tasks"]} == {"FAILED"}
-        assert "nextflow_error" in out
+        assert "nextflow_error" not in out, "the tasks failed and Nextflow reported no error of its own"
+
+    def test_a_failed_proofs_answer_says_what_each_failed_task_printed(self, description, monkeypatch):
+        """A task that fails stops only its own sample, so the answer names every task that
+        failed, each with the end of its own log, and Nextflow's error only when it reported one."""
+        calls = fake_proof(monkeypatch, verdict="failed")
+        faked = PP.run_proof
+
+        def run(record, proof_dir, stamp, **kw):
+            proof = faked(record, proof_dir, stamp, **kw)
+            records, lines = Path(proof_dir) / "runs" / stamp, ["task_id\tname\tstatus\texit\tworkdir"]
+            for n, t in enumerate(proof.tasks[:2], 1):
+                wd = Path(proof_dir) / "work" / f"{n:02d}"
+                wd.mkdir(parents=True, exist_ok=True)      # two builds in one second share a stamp
+                (wd / ".command.log").write_text(f"{t.name}: paired reads have different names\n")
+                lines.append(f"{n}\t{t.name}\tFAILED\t1\t{wd}")
+            (records / "trace.txt").write_text("\n".join(lines) + "\n")
+            (records / "proof.stdout").write_text(self.printed)
+            return proof
+        monkeypatch.setattr(PP, "run_proof", run)
+
+        self.printed = "N E X T F L O W\n[ab/cdef01] NOTE: Process `X (s1)` terminated with an error exit status (1) -- Error is ignored\n"
+        out = PT.build_pipeline(description=description)
+        first, second, third = out["tasks"][:3]
+        assert first["log_end"] == f"{first['name']}: paired reads have different names"
+        assert second["log_end"] == f"{second['name']}: paired reads have different names" and "log_end" not in third
+        assert "nextflow_error" not in out and "carries the end of its own log above (`log_end`)" in out["remedy"]
+
+        self.printed += "ERROR ~ No such file or directory: /data/s3_R1.fastq.gz\n"
+        out = PT.build_pipeline(description=description)
+        assert out["nextflow_error"] == "ERROR ~ No such file or directory: /data/s3_R1.fastq.gz"
+        assert len(calls) == 2
 
     def test_the_directory_a_failed_proof_leaves_cannot_be_launched(self, description, tmp_path, monkeypatch):
         """The answer of a failed build names the directory its proof ran in, and every

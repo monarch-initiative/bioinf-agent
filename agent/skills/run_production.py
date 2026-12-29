@@ -1170,7 +1170,8 @@ def run_production_pipeline(project_name: str,
             follow_up = {"poll": f"check_job(job_id={job_id!r}, wait_s=300)",
                          "results": f"{results}/",
                          "run_records": f"{normed_dir}/runs/<stamp>/ (params.json, samples.csv, trace.txt, "
-                                        f"report.html, timeline.html)"}
+                                        f"report.html, timeline.html); a task that failed is in trace.txt "
+                                        f"with its work directory, and .command.log there is what it printed"}
             code = "run_production.local_launched"
 
         manifest_record = {

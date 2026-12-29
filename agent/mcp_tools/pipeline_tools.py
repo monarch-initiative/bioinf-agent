@@ -446,15 +446,18 @@ def _cluster_inputs(desc: "_desc.PipelineDescription", env: dict,
     return inputs, problems, None
 
 
-def _proof_failure(proof: PipelineProof, records: Path, out_dir: Path, compute_env: Optional[str]) -> str:
+def _proof_failure(proof: PipelineProof, records: Path, out_dir: Path, compute_env: Optional[str],
+                   project_name: Optional[str]) -> str:
     """What to do about a proof that did not pass, naming where its run and its records are."""
     start = f"fix the description and build again (nothing was written under {out_dir}); run_command tries one stage's command on its own. "
     if proof.locus == "cluster":
-        return (start + f"The run is kept on {compute_env} at {proof.run_dir}: each task's own directory is under "
-                        f"work/ there (.command.log, .command.err), and snapshot_project(path=…) lists it. Its "
-                        f"records, as far as they could be pulled back, are at {records}")
-    return (start + f"The run is kept at {proof.run_dir}: {proof.run_record}/nextflow.log, and each task's own "
-                    f"directory under work/")
+        return (start + f"The run is kept on {compute_env} at {proof.run_dir}: cluster_job_status({project_name!r}, "
+                        f"{compute_env!r}, {proof.job_id!r}, run_dir={proof.run_dir!r}) gives each task that failed "
+                        f"with the end of its own log (`log_end`); each task's own directory is under work/ there "
+                        f"(.command.log, .command.err), and snapshot_project(path=…) lists it. Its records, as far "
+                        f"as they could be pulled back, are at {records}")
+    return (start + f"A task that failed carries the end of its own log above (`log_end`). The run is kept at "
+                    f"{proof.run_dir}: {proof.run_record}/nextflow.log, and each task's own directory under work/")
 
 
 @mcp.tool()
@@ -524,10 +527,12 @@ def build_pipeline(description: dict[str, Any],
     then is the pipeline directory written: the files that ran, and the run's records as
     ``runs/<stamp>/``. What the run published stays where it ran
     (``proof.results_dir``): read it, and report what the numbers are. A proof that fails
-    returns ``broke`` with ``nextflow_error`` (the failed process, its command, exit
-    status and output, as Nextflow reported them) and writes nothing under the pipelines
-    zone, so an earlier build of the same name stays as it was: fix the description and
-    build again. A long proof is one to start with ``background=True``.
+    returns ``broke`` with ``tasks``, every task that failed with its exit status and the
+    end of its own log (``log_end``: a failed task stops only its own sample, so one run
+    shows them all), and ``nextflow_error``, what Nextflow said when the failure is the
+    workflow's. It writes nothing under the pipelines zone, so an earlier build of the
+    same name stays as it was: fix the description and build again. A long proof is one
+    to start with ``background=True``.
 
     **The proof on the cluster.** ``prove_on_cluster=True`` with ``compute_env=`` and
     ``project_name=`` runs that one proof THERE instead: for a pipeline that cannot run on
@@ -676,14 +681,17 @@ def build_pipeline(description: dict[str, Any],
         proof = pipeline_proof.run_proof(record, proof_dir, stamp, timeout_s=proof_timeout_s)
     records = Path(proof_dir) / proof.run_record
     if proof.verdict != "passed":
+        ends = pipeline_proof.failed_task_logs(records)
+        unclean = [{**t.model_dump(), **({"log_end": ends[t.name]} if t.name in ends else {})}
+                   for t in proof.tasks if t.status != "COMPLETED" or t.exit != "0"]
+        said = pipeline_proof.nextflow_error(records, report_only=bool(unclean))
         return broke(
             "pipeline.proof_failed", success=False, pipeline=desc.name,
             error=f"the pipeline did not run clean over the description's rows: {proof.reason}",
-            nextflow_error=pipeline_proof.nextflow_error(records),
-            tasks=[t.model_dump() for t in proof.tasks if t.status != "COMPLETED" or t.exit != "0"],
+            tasks=unclean, **({"nextflow_error": said} if said else {}),
             proof_run=str(records), proof_on=compute_env if proof.locus == "cluster" else "this machine",
             **({"job_id": proof.job_id, "run_dir": proof.run_dir} if proof.locus == "cluster" else {}),
-            remedy=_proof_failure(proof, records, out_dir, compute_env))
+            remedy=_proof_failure(proof, records, out_dir, compute_env, project_name))
 
     # THE DIRECTORY, written once: the files the proof ran, with the record, the page and
     # the manifest now carrying the proof, and the run's records beside them.

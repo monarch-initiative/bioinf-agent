@@ -31,8 +31,10 @@ What stops a proof before it starts is said as a refusal. Here: no local Nextflo
 runtime, a stage image absent from the daemon, an input the description names missing
 from this machine. On the cluster: whatever the launch refuses, in the launch's own
 words (an image not staged, a path that is not there). Nothing is written under the
-pipelines zone until a proof has passed; a failed run stays where it ran, and
-`nextflow_error` is what Nextflow said about it.
+pipelines zone until a proof has passed; a failed run stays where it ran. A task that
+fails stops only its own sample, so one run names every task that failed: what each
+printed is in its own log (`failed_task_logs`), and `nextflow_error` is what Nextflow
+said when the failure is the workflow's.
 """
 from __future__ import annotations
 
@@ -594,10 +596,37 @@ def keep_run_records(proof: PipelineProof, proof_dir: Path, pipeline_dir: Path) 
     shutil.move(str(Path(proof_dir) / proof.run_record), str(dst))
 
 
-def nextflow_error(records_dir: Path) -> str:
+def failed_task_logs(records_dir: Path) -> dict[str, str]:
+    """{task name: the end of its own log} for the tasks of a run that failed, the first
+    few: `.command.log` in the work directory the trace names, which holds what the task
+    printed. Read where this machine can read it: a run on the cluster has its work
+    directories there, and `cluster_job_status` with its `run_dir` reads the same thing."""
+    from agent.skills.cluster_jobs import FAILED_LOGS, LOG_END_BYTES, TASK_FAILED
+    ends: dict[str, str] = {}
+    trace = Path(records_dir) / "trace.txt"
+    if not trace.is_file():
+        return ends
+    with trace.open(newline="") as fh:
+        for row in csv.DictReader(fh, delimiter="\t"):
+            workdir = str(row.get("workdir") or "")
+            if row.get("status") != TASK_FAILED or not workdir.startswith("/") or len(ends) == FAILED_LOGS:
+                continue
+            try:
+                said = (Path(workdir) / ".command.log").read_bytes()[-LOG_END_BYTES:]
+            except OSError:
+                continue
+            if said.strip():
+                ends[str(row.get("name") or "")] = said.decode(errors="replace").strip()
+    return ends
+
+
+def nextflow_error(records_dir: Path, *, report_only: bool = False) -> str:
     """What Nextflow said about a proof that did not pass, from the run's records: its own
-    error report (the failed process, the command, its exit status and its output), or
-    the end of what the run printed when it reported none. What the run printed is
+    report of an error that stopped the run (a file that is not there, a param with no
+    value), or the end of what the run printed when it reported none. `report_only` is
+    for a run whose tasks failed: Nextflow gives each of those one line, what they
+    printed is `failed_task_logs`, and the end of what the run printed says nothing
+    more, so the answer is "" when there is no report. What the run printed is
     `proof.stdout` and `proof.stderr` of a run on this machine, and the manager job's
     `.out` and `.err` of one on the cluster."""
     from agent.skills.cluster_jobs import error_report
@@ -615,9 +644,9 @@ def nextflow_error(records_dir: Path) -> str:
         if said:
             return said
     said = [t.strip() for t in reversed(texts) if t.strip()]
-    return said[0][-1500:] if said else ""
+    return said[0][-1500:] if said and not report_only else ""
 
 
 __all__ = ["PROOF_TIMEOUT_S_DEFAULT", "check_preconditions", "read_trace", "results_in", "published_results",
            "new_proof_dir", "run_proof", "cluster_proof_dir", "authorized", "run_cluster_proof",
-           "refresh_cluster_copy", "keep_run_records", "nextflow_error"]
+           "refresh_cluster_copy", "keep_run_records", "failed_task_logs", "nextflow_error"]
