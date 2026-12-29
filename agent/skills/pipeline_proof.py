@@ -326,6 +326,19 @@ def _progress_line(status: Mapping) -> str:
     return f"manager job {state}; tasks: {tasks}"
 
 
+def _run_records(status: Mapping) -> str:
+    """The run's record directory as a status names it (`runs/<the launcher's stamp>`),
+    or "" when that look found none."""
+    rel = str((status.get("pipeline") or {}).get("stamp") or "")
+    return rel if _RUN_REL_RE.match(rel) else ""
+
+
+def _no_records(status: Mapping) -> str:
+    """Why a look at a run found no records, in the status's own words."""
+    pipe = status.get("pipeline") or {}
+    return str(pipe.get("error") or pipe.get("note") or "the manager's log names no run directory")[:300]
+
+
 def _wait_for_manager(project_name: str, compute_env: str, job_id: str, remote_dir: str, *, deadline: float,
                       say: Callable[[str], None]) -> tuple[dict, bool, str]:
     """Watch the manager job until the scheduler says it is over or `deadline` (a
@@ -333,10 +346,13 @@ def _wait_for_manager(project_name: str, compute_env: str, job_id: str, remote_d
     time ran out, "" or the refusal that ended the wait). A status that cannot be read
     (the ssh session down) is said once and asked for again until the deadline; one the
     status call REFUSES (the project no longer lists the compute env, the access file no
-    longer loads) is not asked for again."""
+    longer loads) is not asked for again. A job that is over while its run's records
+    could not be read in that look (a hop that failed, a log the login node does not
+    show yet) is looked at again, `_READ_TRIES` times in all."""
     from agent.skills import cluster_jobs
     last: dict = {}
     told = ""
+    looks_at_the_end = 0
     while True:
         left = deadline - time.monotonic()
         status = cluster_jobs.cluster_job_status(
@@ -355,7 +371,12 @@ def _wait_for_manager(project_name: str, compute_env: str, job_id: str, remote_d
             say(line)
             told = line
         if not unread and cluster_jobs._settled(status):
-            return status, False, ""
+            looks_at_the_end += 1
+            if _run_records(status) or looks_at_the_end == _READ_TRIES:
+                return status, False, ""
+            say(f"the job is over, but its run's records could not be read ({_no_records(status)}); looking again")
+            time.sleep(_READ_PAUSE_S)
+            continue
         left = deadline - time.monotonic()
         if left <= 0:
             return last, True, ""
@@ -389,9 +410,9 @@ def _pull_records(project_name: str, compute_env: str, remote_dir: str, status: 
     far as starting Nextflow; otherwise the manager job's own .out and .err, from beside
     the launcher, under `runs/<stamp>/`."""
     pipe = status.get("pipeline") or {}
-    rel = str(pipe.get("stamp") or "")
+    rel = _run_records(status)
     (proof_dir / "runs").mkdir(parents=True, exist_ok=True)
-    if _RUN_REL_RE.match(rel):
+    if rel:
         why = _download(project_name, compute_env, f"{remote_dir}/{rel}", proof_dir / rel,
                         tries=_READ_TRIES, say=say)
         if not why:
@@ -516,6 +537,10 @@ def run_cluster_proof(record: PipelineRecord, proof_dir: Path, stamp: str, *, pr
                   + (f"; failed task(s): {names}" if names else
                      "; no task failed, so the failure is in the workflow itself or in the manager job "
                      "(read nextflow.log and the job's .out)"))
+    elif not _run_records(status):
+        verdict = "failed"
+        reason = (f"the manager job {job_id} ended clean, but its run's records were not found under {remote_dir}, "
+                  f"so nothing says what ran: {_no_records(status)}")
     else:
         verdict, reason = _verdict(0, tasks, expected, False)
     if verdict == "passed":

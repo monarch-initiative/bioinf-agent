@@ -13,6 +13,8 @@ Pinned:
     manager job's state, the trace that came back and the listing (sizes kept, nothing
     hashed); a manager that died, a failed task, a missing or empty result, records that
     do not come back and a listing that cannot be read each fail it with their reason;
+    a job that is over is looked at again until its run's records are read, and a clean
+    manager whose records are never found fails saying so;
     the time limit cancels the job it submitted, unless the project may no longer use
     the cluster; a status that cannot be read is said once and asked for again; a status or a
     download that is REFUSED is not asked for again, and the job is left, named; a
@@ -377,6 +379,47 @@ class TestTheProofOnTheCluster:
         assert ("cancelling it failed (PermissionDenied: project 'demo' has no compute_env_access entry for "
                 "compute_env 'hpc'") in proof.reason
         assert f"`scancel {JOB}` on the cluster stops it" in proof.reason
+
+    def test_a_job_that_is_over_is_looked_at_again_until_its_run_records_are_read(self, monkeypatch, clock):
+        """One look at a finished job can miss its records (a hop that failed, a log the
+        login node does not show yet); a run that passed must not fail on that."""
+        record = _record()
+        stamp, proof_dir, remote = _written(record)
+        c = _ran_clean(monkeypatch, record, remote)
+        unread = _status()
+        unread["pipeline"] = {"outcome": "broke", "code": "cluster.run_records_ssh_failed", "run_dir": remote,
+                              "error": "could not read the run records (rc=255): Connection reset"}
+        c.looks = [unread, _status()]
+        proof, _, said = _prove(record, proof_dir, stamp)
+        assert proof.verdict == "passed" and len(c.asked) == 2
+        assert said[2] == ("the job is over, but its run's records could not be read (could not read the run records "
+                           "(rc=255): Connection reset); looking again")
+        assert clock.now >= 1020, "the next look waits"
+
+    def test_a_clean_manager_whose_records_are_never_found_fails_the_proof_saying_so(self, monkeypatch, clock):
+        record = _record()
+        stamp, proof_dir, remote = _written(record)
+        c = _ran_clean(monkeypatch, record, remote)
+        nothing = _status(stamp="")
+        nothing["pipeline"]["note"] = "no manager log (<pipeline>-4242.out) under the run directory"
+        c.looks = [nothing]
+        proof, _, _ = _prove(record, proof_dir, stamp)
+        assert proof.verdict == "failed" and len(c.asked) == 3 and c.listed == [] and c.downloads == []
+        assert proof.reason == (f"the manager job {JOB} ended clean, but its run's records were not found under "
+                                f"{remote}, so nothing says what ran: no manager log (<pipeline>-4242.out) under the "
+                                f"run directory")
+
+    @pytest.mark.parametrize("named", ["runs/../../elsewhere", "/somewhere/else", "runs/2026 1228", "results"])
+    def test_only_a_runs_own_record_directory_is_asked_for_back(self, monkeypatch, clock, named):
+        """The directory to pull is named by text read off the cluster; one that is not
+        `runs/<a stamp>` is no run's records, and is neither fetched nor written here."""
+        record = _record()
+        stamp, proof_dir, remote = _written(record)
+        c = _ran_clean(monkeypatch, record, remote)
+        c.looks = [_status(stamp=named)]
+        proof, _, _ = _prove(record, proof_dir, stamp)
+        assert proof.verdict == "failed" and c.downloads == [] and proof.run_record == f"runs/{stamp}"
+        assert proof.reason.endswith("so nothing says what ran: the manager's log names no run directory")
 
     def test_a_manager_that_died_before_nextflow_started_brings_its_own_log_back(self, monkeypatch, clock):
         record = _record()
