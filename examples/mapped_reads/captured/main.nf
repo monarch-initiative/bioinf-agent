@@ -34,6 +34,16 @@ def every_row(files) {
     files.map { meta, f -> f }.collect(flat: false).filter { it.size() == n_rows }.map { it.flatten() }
 }
 
+// keep_inputs(inputs, outputs): a task's input files are linked into the directory it runs in, under
+// their own names, and the stage writes its outputs there by name. An input named like an output would be
+// written over, where it lives, through the link: such a run stops here, before the command runs.
+def keep_inputs(List inputs, List outputs) {
+    def named = inputs.flatten().collect { it.name }
+    def hit = outputs.collect { it.toString() }.find { it in named }
+    if (hit) error "an input file is named ${hit}, and ${hit} is a file this stage writes: its command would " +
+        "write over the input where it lives. Rename the input file, or give the output another name in the description."
+}
+
 // stage 1 of 4 · bwa · image sha256:c5d0c7ca366aa58f479e01f50cc99c35b6707c7e6d87fb919e7cd03a21ff4e89
 process ALIGN {
     tag { meta.sample }
@@ -46,6 +56,7 @@ process ALIGN {
     tuple val(meta), path("${meta.sample}.sam"), emit: sam
 
     script:
+    keep_inputs([r1, r2, index_files], ["${meta.sample}.sam"])
     """
     bwa mem -t ${task.cpus} ${file(params.index).name} ${r1} ${r2} > ${meta.sample}.sam
     """
@@ -101,6 +112,7 @@ process TABLE {
     path('mapped_reads.tsv'), emit: mapped_reads_tsv
 
     script:
+    keep_inputs([samplesheet, combine_script], ['mapped_reads.tsv'])
     """
     bash ${combine_script} count_mapped ${samplesheet} > mapped_reads.tsv
     """

@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from pipeline_fixtures import (DIGEST, ENV_NAME, GTF, INDEX, REQUEST_KEY, probe_description, record_of,
+from pipeline_fixtures import (DIGEST, ENV_NAME, GTF, INDEX, REQUEST_KEY, de_record, probe_description, record_of,
                                rnaseq_description, rnaseq_record)
 
 from agent.skills import pipeline_record as pr
@@ -168,7 +168,7 @@ def _process_block(main_nf: str, name: str) -> str:
 def _script_lines(main_nf: str, name: str) -> list[str]:
     """The lines inside a process's script block, their indent stripped: what the
     compute node runs."""
-    m = re.search(r'    script:\n    """\n(.*?)    """', _process_block(main_nf, name), re.S)
+    m = re.search(r'    script:\n(?:    keep_inputs\(.*\)\n)?    """\n(.*?)    """', _process_block(main_nf, name), re.S)
     assert m, f"no script block in process {name}"
     return [ln[4:] for ln in m.group(1).splitlines()]
 
@@ -335,7 +335,9 @@ class TestMainNf:
         assert f"    {COUNT_LINE}\n" in _process_block(main, "HTSEQ_COUNT")
         for name in ("HISAT2", "SAMTOOLS", "HTSEQ_COUNT"):
             block = _process_block(main, name)
-            assert '    script:\n    """\n' in block and block.rstrip().endswith('"""')
+            assert len(_script_lines(main, name)) == 1 and block.rstrip().endswith('"""')
+            # between `script:` and the command: nothing, or the one call that keeps the inputs
+            assert re.search(r'    script:\n(    keep_inputs\(\[[a-z0-9_, ]+\], \[.+\]\)\n)?    """\n', block)
 
     def test_processes_carry_no_container_line_the_config_owns_containers(self):
         main = render_nextflow(_record(), env=ENV)["main.nf"]
@@ -1405,6 +1407,82 @@ class TestRealNextflowValueOnlyRow:
                         "--run_stamp", "preview_local")
         assert run.returncode == 0, run.stdout + run.stderr
         assert "must define at least two elements" not in run.stdout + run.stderr
+
+
+def _reads_named(data: Path, file_name: str):
+    """A one-stage record: its one row reads `data/<file_name>` and the stage writes `<sample>.txt`."""
+    data.mkdir(parents=True, exist_ok=True)
+    (data / file_name).write_text("the reads of one\n")
+    return record_of(probe_description(
+        {"upper": {"run": "tr a-z A-Z < {reads} > {sample}.txt", "out": {"txt": "{sample}.txt"}}},
+        columns={"reads": "file"}, rows=[{"sample": "one", "reads": str(data / file_name)}], name="upper"))
+
+
+class TestKeepInputs:
+    """Nextflow links a task's inputs into the directory it runs in, under their own names,
+    and a stage writes its outputs there by name: an input named like an output would be
+    written over through the link, where the file lives. A stage that reads a file with a
+    name of its own calls `keep_inputs` before its command."""
+
+    def test_a_stage_checks_the_files_it_reads_by_their_own_names_against_what_it_writes(self, tmp_path):
+        main = render_nextflow(_reads_named(tmp_path, "reads.txt"))["main.nf"]
+        assert ('    script:\n    keep_inputs([reads], ["${meta.sample}.txt"])\n    """\n'
+                '    tr a-z A-Z < ${reads} > ${meta.sample}.txt\n    """\n') in _process_block(main, "UPPER")
+        assert ("def keep_inputs(List inputs, List outputs) {\n"
+                "    def named = inputs.flatten().collect { it.name }\n"
+                "    def hit = outputs.collect { it.toString() }.find { it in named }\n"
+                "    if (hit) error ") in main
+        assert main.index("def keep_inputs(") < main.index("\nprocess ")
+
+    def test_a_params_file_a_family_of_files_a_script_and_the_samplesheet_are_checked(self):
+        main = render_nextflow(de_record())["main.nf"]
+        assert "    keep_inputs([reads, hisat2_index_files], ['aligned.bam'])\n" in _process_block(main, "HISAT2")
+        assert '    keep_inputs([gtf], ["${meta.sample}.counts.tsv"])\n' in _process_block(main, "HTSEQ_COUNT")
+        assert "    keep_inputs([merge_script], ['counts_matrix.tsv'])\n" in _process_block(main, "MERGE_COUNTS")
+        assert "    keep_inputs([samplesheet, deseq2_script], ['deseq2_results.tsv', " in _process_block(main, "DESEQ2")
+
+    def test_a_stage_that_reads_only_an_earlier_stages_files_has_nothing_to_check(self):
+        """A description gives every output its own name, so a file an earlier stage wrote
+        is never named like one this stage writes."""
+        main = render_nextflow(de_record())["main.nf"]
+        assert "keep_inputs" not in _process_block(main, "SAMTOOLS")
+
+    def test_an_output_given_as_a_pattern_is_not_checked_and_no_helper_is_defined(self, tmp_path):
+        """A pattern names what the tool chooses to write, which nothing here can know."""
+        (tmp_path / "reads.txt").write_text("x")
+        rec = record_of(probe_description(
+            {"split": {"run": "split -l 1 {reads} part_", "out": {"parts": "part_*"}}},
+            columns={"reads": "file"}, rows=[{"sample": "one", "reads": str(tmp_path / "reads.txt")}]))
+        assert "keep_inputs" not in render_nextflow(rec)["main.nf"]
+
+    def test_a_description_cannot_name_a_column_keep_inputs(self):
+        """The helper is called inside every process that reads such a file: an input of
+        its name would stand in front of it."""
+        with pytest.raises(pr.PipelineRefusal) as e:
+            record_of(probe_description({"one": {"run": "tool {keep_inputs} > o.txt", "out": {"o": "o.txt"}}},
+                                        columns={"keep_inputs": "value"},
+                                        rows=[{"sample": "s1", "keep_inputs": "3"}]))
+        assert "column 'keep_inputs': that name is taken" in str(e.value)
+
+
+@needs_nextflow
+class TestRealNextflowKeepInputs:
+    """Run for real, with no profile: this machine's bash and no container."""
+
+    def test_an_input_named_like_an_output_stops_the_run_and_is_left_as_it_was(self, tmp_path):
+        d = _write(render_nextflow(_reads_named(tmp_path / "data", "one.txt")), tmp_path / "pipe")
+        run = _nextflow(d, "run", "main.nf", "-params-file", "params.yaml")
+        said = run.stdout + run.stderr
+        assert run.returncode != 0, said
+        assert "an input file is named one.txt, and one.txt is a file this stage writes" in said, said
+        assert (tmp_path / "data" / "one.txt").read_text() == "the reads of one\n"
+
+    def test_an_input_with_a_name_of_its_own_runs_and_is_left_as_it_was(self, tmp_path):
+        d = _write(render_nextflow(_reads_named(tmp_path / "data", "reads.txt")), tmp_path / "pipe")
+        run = _nextflow(d, "run", "main.nf", "-params-file", "params.yaml")
+        assert run.returncode == 0, run.stdout + run.stderr
+        assert (d / "results" / "one" / "one.txt").read_text() == "THE READS OF ONE\n"
+        assert (tmp_path / "data" / "reads.txt").read_text() == "the reads of one\n"
 
 
 class TestDeclaredParamKind:

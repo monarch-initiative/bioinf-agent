@@ -99,8 +99,8 @@ from agent.skills.workflow_render import (_GPU_PLACEMENT_HEADER_NOTE, _MEM_RE, _
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 #: Names that match _IDENT_RE and still cannot be a staged-input or params name: Groovy's
 #: keywords (`path package` does not compile), and the names every rendered process already
-#: binds or reads (`meta`, `task`, `params`, `workflow`, `nextflow`), which an input of the
-#: same name would shadow.
+#: binds or reads (`meta`, `task`, `params`, `workflow`, `nextflow`, and `keep_inputs`, the
+#: helper a process calls before its command), which an input of the same name would shadow.
 RESERVED_NAMES = frozenset({
     "abstract", "as", "assert", "boolean", "break", "byte", "case", "catch", "char", "class",
     "const", "continue", "def", "default", "do", "double", "else", "enum", "extends", "false",
@@ -109,7 +109,7 @@ RESERVED_NAMES = frozenset({
     "private", "protected", "public", "record", "return", "sealed", "short", "static",
     "strictfp", "super", "switch", "synchronized", "this", "threadsafe", "throw", "throws",
     "trait", "transient", "true", "try", "var", "void", "volatile", "while", "yield",
-    "meta", "task", "params", "workflow", "nextflow",
+    "meta", "task", "params", "workflow", "nextflow", "keep_inputs",
 })
 #: An artifact as the record names it: a bare filename, a glob, or a templated name.
 ARTIFACT_RE = re.compile(r"^[A-Za-z0-9_.\-*?{}]+$")
@@ -683,6 +683,7 @@ def _render_process(record: PipelineRecord, stage: PipelineStage, ctx: _Context)
         outs.append(f"path({expr}), emit: {slug}" if cohort else f"tuple val(meta), path({expr}), emit: {slug}")
 
     script = [ctx.bind(stage, c) for c in stage.commands]
+    guard = _keep_inputs_call(stage, ctx)
 
     lines = head + [f"process {stage.name} {{"]
     lines += [_INDENT + b for b in body]
@@ -692,9 +693,43 @@ def _render_process(record: PipelineRecord, stage: PipelineStage, ctx: _Context)
         lines += [_INDENT + "input:"] + [_INDENT + i for i in ins] + [""]
     if outs:
         lines += [_INDENT + "output:"] + [_INDENT + o for o in outs] + [""]
-    lines += [_INDENT + "script:", _INDENT + '"""'] + [_INDENT + s for s in script] \
-             + [_INDENT + '"""', "}"]
+    lines += [_INDENT + "script:"] + ([_INDENT + guard] if guard else []) + [_INDENT + '"""'] \
+             + [_INDENT + s for s in script] + [_INDENT + '"""', "}"]
     return "\n".join(lines)
+
+
+#: The helper a stage calls before its command when it reads files that keep their own
+#: names (a samplesheet column's file, a param's file or family of files, a script, the
+#: samplesheet), and how main.nf defines it. Nextflow links a task's inputs into the
+#: directory the task runs in and a stage writes its outputs there by name, so an input
+#: named like an output is written over through the link, where the file lives. A file
+#: an earlier stage wrote cannot be: a description gives every output its own name.
+_KEEP_INPUTS_FN = "keep_inputs"
+_KEEP_INPUTS_DEF = "\n".join([
+    f"// {_KEEP_INPUTS_FN}(inputs, outputs): a task's input files are linked into the directory it runs in, under",
+    "// their own names, and the stage writes its outputs there by name. An input named like an output would be",
+    "// written over, where it lives, through the link: such a run stops here, before the command runs.",
+    f"def {_KEEP_INPUTS_FN}(List inputs, List outputs) {{",
+    f"{_INDENT}def named = inputs.flatten().collect {{ it.name }}",
+    f"{_INDENT}def hit = outputs.collect {{ it.toString() }}.find {{ it in named }}",
+    f"{_INDENT}if (hit) error \"an input file is named ${{hit}}, and ${{hit}} is a file this stage writes: its command would \" +",
+    f"{_INDENT * 2}\"write over the input where it lives. Rename the input file, or give the output another name in the description.\"",
+    "}"])
+
+
+def _keep_inputs_call(stage: PipelineStage, ctx: _Context) -> Optional[str]:
+    """`keep_inputs([<the inputs that keep their own names>], [<the files the stage writes>])`,
+    or None when the stage reads no such input or names no output outright (a pattern
+    names what the tool chooses to write, which nothing here can know)."""
+    io = _stage_inputs(stage, ctx)
+    kept = [c.name for c in io["path_cols"]] + [i.name.lower() for i in io["sheets"]] \
+        + [n for p in io["shared_paths"] for n in (p.name.lower(), *([f"{p.name.lower()}_index"] if p.index_files else []))] \
+        + [f"{p.name.lower()}_files" for p in io["prefixes"]]
+    written = [ctx.artifact_expr(stage, o.artifact) for o in stage.outputs
+               if not any(c in o.artifact for c in "*?")]
+    if not kept or not written:
+        return None
+    return f"{_KEEP_INPUTS_FN}([{', '.join(kept)}], [{', '.join(written)}])"
 
 
 def _render_workflow_block(record: PipelineRecord, ctx: _Context) -> str:
@@ -806,6 +841,8 @@ def _render_main(record: PipelineRecord, ctx: _Context) -> str:
         parts += [_CHECKSUM_DEF, ""]
     if any(s.scope == "cohort" and _stage_inputs(s, ctx)["collects"] for s in record.stages):
         parts += [_EVERY_ROW_DEF, ""]
+    if any(_keep_inputs_call(s, ctx) for s in record.stages):
+        parts += [_KEEP_INPUTS_DEF, ""]
     for s in record.stages:
         parts += [_render_process(record, s, ctx), ""]
     parts.append(_render_workflow_block(record, ctx))
