@@ -23,6 +23,7 @@ The records still get written (a test can assert on them) — they just land in 
 from __future__ import annotations
 
 import os
+import shutil
 import socket
 import tempfile
 from pathlib import Path
@@ -31,6 +32,23 @@ import pytest
 
 _RECORD_DIRS = ("transfer_history", "job_submissions")
 _REPO = Path(__file__).resolve().parent.parent
+
+
+# --- a conda has to be on PATH BEFORE the first import of the server ----------
+#
+# Importing the server constructs EnvManager, which looks `conda` (or `mamba`) up on
+# PATH once and raises when neither is there. The server's launcher puts the checkout's
+# own conda on PATH first (scripts/start_mcp_server.sh); a bare `pytest` has no launcher,
+# so where PATH carries no conda every test that imports the server failed at collection:
+# in a fresh shell on a set-up checkout, and on the CI runner, which holds a
+# `pip install -e .` and nothing else. So the suite does what the launcher does: the
+# checkout's private conda when setup has built one, else a stand-in that runs nothing
+# and says so. The hermetic tier never runs conda; the tiers that do are run on a set-up
+# checkout, which takes the first branch.
+if not (shutil.which("conda") or shutil.which("mamba")):
+    _private = _REPO / ".miniforge" / "condabin"
+    _conda_dir = _private if (_private / "conda").is_file() else _REPO / "tests" / "stand_in_bin"
+    os.environ["PATH"] = os.pathsep.join([str(_conda_dir), os.environ.get("PATH", "")])
 
 
 # --- the workspace redirect has to happen BEFORE the first agent import -------

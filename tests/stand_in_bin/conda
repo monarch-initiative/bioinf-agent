@@ -1,0 +1,7 @@
+#!/bin/sh
+# Stands in for conda on a machine that has none. tests/conftest.py puts this directory
+# on PATH there, so the server, which looks conda up once as it is imported, can be
+# imported. The hermetic tier never runs conda: a test that reaches this line needs a
+# real one, and belongs to a tier that is run on a set-up checkout.
+echo "tests/stand_in_bin/conda: a stand-in for conda, which this machine does not have; nothing was run" >&2
+exit 127
