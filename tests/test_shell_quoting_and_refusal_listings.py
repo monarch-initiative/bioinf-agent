@@ -385,12 +385,13 @@ def test_cluster_probe_body_is_one_quoted_argument(monkeypatch):
     monkeypatch.setattr(acquire_data.subprocess, "run", fake_run)
     path = "/data/ref dir/it's.fa"
     r = acquire_data._probe_cluster_path({"host": "hpc.example.invalid"}, path)
-    assert r == {"exists": True, "size_bytes": 12, "sha256": None}
+    assert r == {"exists": True, "is_dir": False, "size_bytes": 12, "sha256": None}
     from agent.skills.snapshot import _SEEN_FN
     body = _remote_argv(seen[0])[2]
     q, q_side = shlex.quote(path), shlex.quote(path + ".source.sha256")
     assert body == "echo; " + _SEEN_FN + (f"if seen {q}; then echo EXISTS=1; else echo EXISTS=0; fi; "
-                    f"if [ -e {q} ]; then du -sb {q} 2>/dev/null | cut -f1 | sed \"s/^/SIZE=/\"; fi; "
+                    f"if [ -d {q} ]; then echo DIR=1; elif [ -e {q} ]; then du -sb {q} 2>/dev/null | cut -f1 | "
+                    f"sed \"s/^/SIZE=/\"; fi; "
                     f"if seen {q_side}; then head -n1 {q_side} | sed \"s/^/SHA=/\"; fi")
 
 

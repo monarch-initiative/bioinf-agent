@@ -146,7 +146,7 @@ def _pipeline(name: str = "p", verdict: str | None = "passed", reason: str = "ev
     from agent.skills.pipeline_record import PipelineProof, record_yaml
     rec = rnaseq_record(["SRR1039508"], name=name)
     if verdict is not None:
-        rec.proof = PipelineProof(verdict=verdict, reason=reason, stamp="s", run_dir="/scratch/p/s", run_record="runs/s",
+        rec.proof = PipelineProof(verdict=verdict, reason=reason, stamp="s", locus="local", job_id=None, run_dir="/scratch/p/s", run_record="runs/s",
                                   launch="nextflow run main.nf -profile local", samples=["SRR1039508"],
                                   tasks_expected=3, tasks=[], results=[], nextflow_exit=0, duration_s=1.0)
     d = workspace.pipelines_dir() / name / ".pipeline"

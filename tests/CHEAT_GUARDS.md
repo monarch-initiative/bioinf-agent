@@ -75,15 +75,16 @@ that decouple what is kept from what ran.
 |---|---|
 | L5.a — a stage runs somewhere other than the image that ships | every stage names a frozen environment; the build refuses one that is not frozen, is ambiguous, breaks its Layer-1 contract or has no image, and the generated config runs the image by the digest the record pins — `tests/test_pipeline_tools.py::TestEnvironmentRefusals`, `tests/test_pipeline_tools.py::TestImageReady` |
 | L5.b — watch_dir on /tmp picks up foreign files (harness transcripts etc.) as step outputs of a host run | N7: snapshot diff filters to `project_root` when watch is shared — `tests/integration/honesty/L5_run_honesty/test_watchdir_snapshot_filter.py` |
-| L5.c — a pipeline is kept although its run failed, or a result is missing or empty | the proof passes only when Nextflow exits 0, every expected task completed, and every result listed is there for every row and holds something; a failed proof takes the directory back — `tests/test_pipeline_proof.py::TestPublishedResults`, `tests/test_pipeline_proof.py::TestRunProof`, `tests/test_pipeline_proof.py::TestTheTool` |
+| L5.c — a pipeline is kept although its run failed, or a result is missing or empty | the proof passes only when Nextflow ended clean (exit 0 on this machine; on a cluster the manager job's state as the scheduler gives it, never its exit code), every expected task completed, and every result listed is there for every row and holds something; nothing is written under the pipelines zone until it has passed, so a failed proof leaves an earlier build as it was — `tests/test_pipeline_proof.py::TestPublishedResults`, `tests/test_pipeline_proof.py::TestRunProof`, `tests/test_pipeline_proof.py::TestTheTool`, `tests/test_pipeline_cluster_proof.py::TestTheProofOnTheCluster`, `tests/test_pipeline_cluster_proof.py::TestTheTool` |
 | L5.d — the generated workflow runs a command other than the one written | the directory writer refuses any generated command that is not its stage's command with only the placeholders bound, and any samplesheet that is not the record's own — `tests/test_pipeline_render.py::TestLint`, `tests/test_pipeline_tools.py::TestBuildRefusals` |
 | L5.e — a pipeline directory edited by hand passes for the proven one | every generated file is listed with its sha256 in `.pipeline/MANIFEST.sha256`; a rebuild refuses a directory holding edits, and a production launch names every file edited since the build (`edited_since_render`; it reports, it does not refuse) — `tests/test_pipeline_render.py::TestManifest`, `tests/test_pipeline_render.py::TestDirectory`, `tests/integration/honesty/L14_compute_env_safety/test_run_production_surface.py` |
 | L5.f — a command installs into, or writes into, the image before running the tool | refused when the description is checked, with a path on this machine written into a command — `tests/test_pipeline_record.py` (`TestCommands`) |
 
 Not carried from the recorded-run design this replaced: a result is checked for
 existence and size, not for its type (the validators in `agent/validators/` are no
-longer run on a pipeline's outputs), and nothing runs on a cluster before the
-production launch.
+longer run on a pipeline's outputs), and one stage cannot be run on a cluster by
+itself: a proof there (`prove_on_cluster=True`) runs the whole pipeline in a fresh
+directory, and hashes no result.
 
 ## L6 — Provenance / authored artifacts
 
@@ -190,6 +191,7 @@ remote `find -maxdepth 1` flag.
 | L14.g — ssh prompts for a password and hangs an agent with no stdin | ssh argv includes `-o BatchMode=yes` so missing ssh-agent fails fast — `::test_ssh_argv_includes_batch_mode_no_password_prompt` |
 | L14.h — MCP wrapper leaks a raw exception (would crash the transport) | wrapper catches `PermissionDenied`/`ConfigError`/`FileNotFoundError`/`KeyError` and returns `{error: ...}` — `::test_mcp_wrapper_translates_permission_denied_to_error_dict` |
 | L14.k — one declaration grants subtree visibility (recursion bypasses surface minimization) | `_local_walk` uses `root.iterdir()` (no rglob); ssh `find -maxdepth 1`. Explicit pin: subdir contents not in the snapshot when only the parent is declared — `::test_snapshot_does_not_recurse_into_subdirs`, `::test_ssh_remote_cmd_carries_maxdepth_1`. End-to-end against this repo's envs/: `tests/integration/correctness/test_snapshot_local_envs_e2e.py::test_envs_root_snapshot_does_NOT_reveal_bin_contents` |
+| L14.l — a proof on the cluster lists or cancels beyond what the project may touch | the two hops a proof adds ask the access gate first, as the file stands at that moment and before any subprocess: the results listing is authorized as a download from the run's directory (the project's own part of the scratch zone) and the `scancel` at the time limit as a run in it; the job id must be the digits sbatch returned; both shell lines are pinned literally — `tests/integration/honesty/L14_compute_env_safety/test_cluster_proof_surface.py`, `tests/integration/honesty/L14_compute_env_safety/test_submit_workflow_command_surface.py::TestScancel`, `tests/test_pipeline_cluster_proof.py::TestTheProofOnTheCluster` |
 
 ### Open backlog (L14)
 

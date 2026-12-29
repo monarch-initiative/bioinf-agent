@@ -266,9 +266,115 @@ def fake_proof(monkeypatch, verdict: str = "passed"):
                         path = f"{r['sample']}/{fname}" if r else fname
                         results.append(ProofResult(path=path, stage=s.name, output=o.name, size_bytes=10,
                                                    sha256=hashlib.sha256(path.encode()).hexdigest()))
-        return PipelineProof(verdict=verdict, reason="faked", stamp=stamp, run_dir=str(proof_dir),
-                             run_record=f"runs/{stamp}", launch="nextflow run main.nf -profile local",
+        return PipelineProof(verdict=verdict, reason="faked", stamp=stamp, locus="local", job_id=None,
+                             run_dir=str(proof_dir), run_record=f"runs/{stamp}",
+                             launch="nextflow run main.nf -profile local",
                              samples=[r.get("sample", "") for r in rows], tasks_expected=len(tasks), tasks=tasks,
                              results=results, nextflow_exit=0 if passed else 1, duration_s=1.0)
     monkeypatch.setattr(PP, "run_proof", _run)
     return calls
+
+
+# ── the cluster, stood in for ────────────────────────────────────────────────
+
+#: A cluster as projects_access.yaml declares one: reached over ssh, with the agent's
+#: scratch (every permission) and a container zone.
+CLUSTER = {"name": "hpc", "type": "ssh", "host": "h.example.edu", "user": "u",
+           "apptainer_module": "apptainer/1.5.0", "nextflow_module": "nextflow/25.04.7",
+           "slurm": {"account": "acct_demo"},
+           "agent_scratch_target": {"path": "/scratch/agent",
+                                    "permissions": ["file_name_only", "upload", "download", "exec"]},
+           "container_upload_target": {"path": "/work/containers", "permissions": ["upload"]}}
+
+
+def write_cluster_access(*, demo_may_use: tuple = ("hpc", "laptop"), scratch_grants: Optional[list] = None) -> None:
+    """Write the (sandboxed) access file: `CLUSTER`, a local env, a project `demo` that
+    may use both (`demo_may_use` to withdraw one) and a project `elsewhere` that may use
+    only the local one. `scratch_grants` replaces what the cluster's scratch zone grants:
+    the schema requires upload, download and exec there, so dropping one makes a file
+    that no longer loads."""
+    import yaml
+
+    from agent.skills import workspace
+    cluster = copy.deepcopy(CLUSTER)
+    if scratch_grants is not None:
+        cluster["agent_scratch_target"]["permissions"] = list(scratch_grants)
+    path = workspace.projects_access_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump({
+        "compute_envs": [cluster, {"name": "laptop", "type": "local", "container_upload_target": None}],
+        "projects": [{"name": "demo", "compute_envs": list(demo_may_use), "directories": []},
+                     {"name": "elsewhere", "compute_envs": ["laptop"], "directories": []}]}))
+
+
+class FakeCluster:
+    """Stands in for the cluster a launch talks to: which paths exist, which sifs are
+    staged, what the run directory holds, and what sbatch was asked. `observed` gives a
+    shared path what a look at it finds there (`{exists, sha256, is_dir, size_bytes}`);
+    a path it does not name is there, with no hash beside it."""
+    def __init__(self, *, existing=(), sifs=(), run_state=None):
+        self.existing = set(existing)
+        self.sifs = set(sifs)
+        # `missing: None` stands for "every carried file": nothing of the render is there.
+        self.run_state = run_state or {"exists": False, "missing": None, "samplesheet": False, "texts": {}}
+        self.writes = {}    # files a re-launch rewrote in place: {remote path: text}
+        self.uploads = []
+        self.sent = {}      # what the uploads carried: {remote path: bytes}
+        self.upload_error = ""
+        self.upload_outcome = "loop"
+        self.moved = None       # (run_dir, names) a first launch into an existing directory moved into place
+        self.move_error = ""
+        self.sbatch = None
+        self.observed = {}
+
+    def install(self, monkeypatch):
+        from agent.skills import cluster_jobs, run_production, stage_apptainer, submit_workflow, transfer
+
+        def paths_exist(env, paths, *, timeout=120):
+            missing = [p for p in paths if p not in self.existing]
+            return ({"ok": True, "checked": list(paths)} if not missing
+                    else {"outcome": "refused", "code": "cluster.inputs_missing", "error": "x", "missing_paths": missing})
+        monkeypatch.setattr(cluster_jobs, "remote_paths_exist", paths_exist)
+        monkeypatch.setattr(run_production, "_remote_prefixes_exist",
+                            lambda env, prefixes, *, timeout: {"ok": True, "missing": []})
+        monkeypatch.setattr(stage_apptainer, "_remote_sif_exists", lambda env, sif, *, timeout=120: sif in self.sifs)
+        def run_dir_state(env, run_dir, rels, *, timeout):
+            missing = self.run_state["missing"]
+            texts = {rel: self.run_state["texts"].get(rel, "") for rel in run_production._RUN_TEXTS}
+            return {**self.run_state, "missing": list(rels) if missing is None else list(missing),
+                    "texts": texts, "live": self.run_state.get("live", []),
+                    "sums": self.run_state.get("sums", {})}
+        monkeypatch.setattr(run_production, "_remote_run_dir_state", run_dir_state)
+        monkeypatch.setattr(run_production, "_write_remote",
+                            lambda env, run_dir, texts, *, timeout, modes=None: self.writes.update(
+                                {f"{run_dir}/{rel}": text for rel, text in texts.items()}))
+        monkeypatch.setattr(run_production, "_observe_cluster",
+                            lambda env, paths, *, timeout: {p: self.observed.get(p, {"exists": True, "sha256": ""})
+                                                            for p in paths})
+
+        def upload(project_name, compute_env_name, local_path, remote_abs_path, access_path=None, timeout=600):
+            self.uploads.append((local_path, remote_abs_path))
+            if self.upload_error:
+                return {"outcome": self.upload_outcome, "error": self.upload_error,
+                        "task_id": "33333333-3333-3333-3333-333333333333"}
+            src = Path(local_path)
+            files = sorted(f for f in src.rglob("*") if f.is_file()) if src.is_dir() else [src]
+            for f in files:
+                rel = f.relative_to(src).as_posix() if src.is_dir() else ""
+                self.sent[f"{remote_abs_path}/{rel}".rstrip("/")] = f.read_bytes()
+            return {"remote_abs_path": remote_abs_path}
+        monkeypatch.setattr(transfer, "upload", upload)
+
+        def move(env, run_dir, names, *, timeout):
+            if self.move_error:
+                raise run_production._Refusal(run_production.broke(
+                    "run_production.place_failed", error=self.move_error, moved=[], remedy="x"))
+            self.moved = (run_dir, list(names))
+        monkeypatch.setattr(run_production, "_move_incoming_remote", move)
+
+        def sbatch(env, workflow_dir, *, timeout=300, sbatch_args=(), launcher_args=()):
+            self.sbatch = {"dir": workflow_dir, "sbatch_args": list(sbatch_args), "launcher_args": list(launcher_args)}
+            return {"job_id": "4242", "launcher": f"{workflow_dir}/launcher.sh",
+                    "sbatch_command": " ".join(["sbatch", "--parsable", *sbatch_args, "launcher.sh", *launcher_args])}
+        monkeypatch.setattr(submit_workflow, "sbatch_via_ssh", sbatch)
+        return self

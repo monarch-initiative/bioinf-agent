@@ -525,8 +525,9 @@ def _value_check(record: PipelineRecord, effective: Mapping[str, str], rows: lis
 
 
 def _observe_cluster(env: dict, paths: list[str], *, timeout: int) -> dict:
-    """{path: {exists, sha256}} observed on the cluster: the sidecar hash where the
-    download job left one, never a hash computed on the head node."""
+    """{path: {exists, sha256, is_dir, size_bytes}} observed on the cluster: the sidecar
+    hash where the download job left one, never a hash computed on the head node; a
+    file's size, and whether the path is a directory."""
     from agent.skills.acquire_data import _probe_cluster_path
     observed: dict[str, dict] = {}
     for path in paths:
@@ -534,7 +535,8 @@ def _observe_cluster(env: dict, paths: list[str], *, timeout: int) -> dict:
         if "error" in probe:
             observed[path] = {"exists": None, "sha256": "", "probe_error": probe["error"]}
         else:
-            observed[path] = {"exists": bool(probe.get("exists")), "sha256": probe.get("sha256") or ""}
+            observed[path] = {"exists": bool(probe.get("exists")), "sha256": probe.get("sha256") or "",
+                              "is_dir": bool(probe.get("is_dir")), "size_bytes": probe.get("size_bytes")}
     return observed
 
 

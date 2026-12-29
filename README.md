@@ -236,7 +236,7 @@ otherwise. (The last six rows need an external compute env defined in the config
 | *"Install STAR and check that it actually works."* | The latest version will be installed and test read data run through it, inside the image that ships: a matching test dataset is picked from the bundled corpus. "Works" means the command exited cleanly and wrote its files; what is in them is for the agent to read and report, the system checks that they exist and are not empty. |
 | *"Download the human reference genome onto the cluster."* | The agent keeps the download off the login node: it runs as a job submitted to the scheduler (SLURM), so a compute node pulls the data straight onto the cluster and records its checksum. |
 | *"Upload these fastq files to the cluster."* | Copied up, then checksum-verified on the far side before the transfer is called done. Plain scp by default; if you configured Globus, every transfer uses it instead — and a really big one hands back a task id to check on later rather than blocking for hours. This is a generic request, but the more context here the better so the agent knows exactly what you need. |
-| *"Make sure this pipeline works on the cluster."* | A pipeline is proven on your machine; there is no separate trial on the cluster. It is run there the way a real run is, over a few samples: images staged, every input path checked on the cluster, then the job submitted, and the outputs pulled back checksum-verified on request. |
+| *"Make sure this pipeline works on the cluster."* | The pipeline's own test run happens on the cluster: the images are staged, the generated directory is launched there over a few example samples exactly as a real run is (`sbatch launcher.sh`), the job is waited for, and the pipeline is kept only if every stage finished and every result is there. Its page then says where it was tested, with each task's time and peak memory as measured on the cluster. Your own run is the same directory with your `samples.csv`. |
 | *"Run the pipeline over the data in my project directory."* | The built pipeline (a readable workflow plus a SLURM launcher) is copied into the run directory with your samplesheet, the images and every input path are checked on the cluster, the job is submitted, a record of the submission is saved, and it gets out of the way. Ask later *"how's the job doing?"* for status, and *"grab the results"* to fetch the outputs back, verified. |
 | *"Submit the job."* — with no account, partition, or memory given | The cluster's declared defaults fill in what you left out; anything still unknown is written on the record as unspecified rather than guessed. It can also read the available partitions and QoS off the live cluster for you. |
 | *"Write the outputs to my colleague's directory."* — one you never granted | Refused, before anything touches the cluster. And there is no delete permission to grant at all, while uploads only ever write *new* files — the transfer surface cannot overwrite anything, anywhere. |
@@ -406,10 +406,18 @@ NA12878	wgs	916
 each stage's image is converted to a `.sif` on your machine and uploaded, the pipeline is
 built once more with the cluster's settings (`launcher.sh` carries your SLURM account and
 modules, `nextflow.config` the `.sif` paths), your samplesheet's paths are checked on the
-cluster, and one job is submitted that starts one SLURM job per task. Nothing runs on the
-cluster before that launch: the proof is the run on your machine, and the cluster run is
+cluster, and one job is submitted that starts one SLURM job per task. The cluster run is
 the same directory with the same images, by digest. Ask later *"how's the run doing?"*
 for scheduler-backed status and *"grab the results"* to fetch the outputs back, verified.
+
+**Or test it on the cluster first.** Ask for the tools to be installed, the data fetched
+and the pipeline tested on your cluster, and the proof itself runs there, in the same
+session: the images are staged, the data is downloaded or built on the cluster, and the
+generated directory is launched over its example rows the way a real run is, waited for,
+and kept only if every stage finished and every result is there. This is also the way for
+a pipeline too big for a laptop. What comes back is the same directory, its page saying
+the proof ran on the cluster, with each task's time and peak memory as measured there;
+your own run is that directory with your `samples.csv`.
 Every path it touches must fall inside a directory your step-2 config granted, with the
 right permission; anything else is refused before a single ssh happens.
 

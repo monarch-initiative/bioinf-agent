@@ -681,9 +681,10 @@ def acquire_via_recipe(*, name: str, recipe_local_path: str = "", compute_env: s
 # ---------------------------------------------------------------------------
 
 def _probe_cluster_path(env: dict, path: str, *, timeout: int = _PROBE_TIMEOUT) -> dict:
-    """ONE ssh hop that reports {exists, size_bytes, sha256} for a cluster path (file
-    OR directory). size via `du -sb`; sha256 read from a `<path>.source.sha256` sidecar
-    if present (the reproducibility anchor written by the download job).
+    """ONE ssh hop that reports {exists, is_dir, size_bytes, sha256} for a cluster path.
+    A file's size via `du -sb`; a directory states `is_dir` and no size (its tree is not
+    walked on the login node). sha256 read from a `<path>.source.sha256` sidecar if
+    present (the reproducibility anchor written by the download job).
     Returns {"error": ...} if the ssh itself fails (session down / unreachable)."""
     from agent.skills.snapshot import _SEEN_FN, _login_shell, _ssh_argv, _ssh_failure_hint
     q = shlex.quote(path)
@@ -691,7 +692,7 @@ def _probe_cluster_path(env: dict, path: str, *, timeout: int = _PROBE_TIMEOUT) 
     # Emit tagged lines so a MOTD banner can't confuse the parse.
     body = (
         _SEEN_FN + f"if seen {q}; then echo EXISTS=1; else echo EXISTS=0; fi; "
-        f"if [ -e {q} ]; then du -sb {q} 2>/dev/null | cut -f1 | "
+        f"if [ -d {q} ]; then echo DIR=1; elif [ -e {q} ]; then du -sb {q} 2>/dev/null | cut -f1 | "
         f"sed \"s/^/SIZE=/\"; fi; "
         f"if seen {q_side}; then head -n1 {q_side} | sed \"s/^/SHA=/\"; fi"
     )
@@ -713,6 +714,7 @@ def _probe_cluster_path(env: dict, path: str, *, timeout: int = _PROBE_TIMEOUT) 
     size_bytes: Optional[int] = None
     sha256: Optional[str] = None
     lines = [ln.strip() for ln in (res.stdout or "").splitlines()]
+    is_dir = "DIR=1" in lines
     for line in lines:
         if line.startswith("EXISTS="):
             exists = line.endswith("1")
@@ -725,4 +727,4 @@ def _probe_cluster_path(env: dict, path: str, *, timeout: int = _PROBE_TIMEOUT) 
             tok = line[len("SHA="):].strip()
             if len(tok) == 64 and all(c in "0123456789abcdef" for c in tok.lower()):
                 sha256 = tok.lower()
-    return {"exists": exists, "size_bytes": size_bytes, "sha256": sha256}
+    return {"exists": exists, "is_dir": is_dir, "size_bytes": size_bytes, "sha256": sha256}

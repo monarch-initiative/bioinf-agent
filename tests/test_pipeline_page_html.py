@@ -279,6 +279,7 @@ def _proven(rec: pr.PipelineRecord, verdict: str = "passed") -> pr.PipelineRecor
                                               sha256=hashlib.sha256(path.encode()).hexdigest()))
     return rec.model_copy(update={"proof": pr.PipelineProof(
         verdict=verdict, reason="every task completed" if passed else "a task failed", stamp="20261028_120000",
+        locus="local", job_id=None,
         run_dir="/ws/scratch/pipeline_proofs/rnaseq_counts/20261028_120000", run_record="runs/20261028_120000",
         launch="nextflow run main.nf -profile local -params-file params.yaml", samples=[r["sample"] for r in rows],
         tasks_expected=len(tasks), tasks=tasks, results=results, nextflow_exit=0 if passed else 1, duration_s=93.4)})
@@ -1165,8 +1166,9 @@ class TestTheProofAndTheDescription:
         assert '<span class="pill bad">✗ failed</span>' in failed and "0 of 9 task(s) completed" in failed
         assert "published result" not in failed and "What the run published" not in failed
         assert _section(_page(), "proof") == (
-            '<section class="bx" id="proof"><h2>Proven</h2><div class="bx-body"><span class="pill na">not proven'
-            "</span> this directory was written without the proof run</div></section>")
+            '<section class="bx" id="proof"><h2>Proven</h2><div class="bx-body"><span class="pill na">no proof on '
+            "this page</span> it was written before the pipeline's proof run and does not say how that run ended; the "
+            "directory a build keeps carries the run here</div></section>")
 
     def test_the_description_section_shows_the_description_as_written_after_the_stages(self):
         rec = _record()

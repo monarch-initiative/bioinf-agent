@@ -180,7 +180,9 @@ class BoundInput(BaseModel):
     """A shared file the description names, as it was when the pipeline was built: what a
     later run's reference is compared with. One anchor rule (`core_data.anchor_for_path`):
     a file up to the hash cap by sha256, a larger one by size, a directory or a prefix's
-    family by existence."""
+    family by existence. A pipeline proven on a cluster names cluster paths, which are
+    never hashed from here: `sha256` is then the hash the path's download left beside it
+    (`<path>.source.sha256`) when there is one, and a file states its size."""
     model_config = ConfigDict(extra="forbid")
     param: str                                 # the params.yaml key
     path: str
@@ -210,7 +212,8 @@ class ProofTask(BaseModel):
 
 class ProofResult(BaseModel):
     """One published file of the proof run: where it landed under results/, and what it
-    held. A file above the hash cap states its size alone."""
+    held. A file above the hash cap states its size alone, and so does every result of a
+    proof that ran on a cluster: nothing is hashed on its login node."""
     model_config = ConfigDict(extra="forbid")
     path: str                                  # relative to results/
     stage: str
@@ -221,22 +224,31 @@ class ProofResult(BaseModel):
 
 class PipelineProof(BaseModel):
     """The pipeline's own run: the directory, as written, run once with Nextflow over the
-    description's rows (`-profile local`), so what the user plugs in is what ran. Written
-    into the record and shown on the page; the run's records (trace.txt, report.html,
+    description's rows, so what the user plugs in is what ran — on the machine that built
+    it (`-profile local`, docker), or on the compute env the pipeline was built for
+    (`sbatch launcher.sh`: `-profile slurm`, each stage in its staged .sif). Written into
+    the record and shown on the page; the run's records (trace.txt, report.html,
     nextflow.log) sit under `run_record` inside the pipeline directory."""
     model_config = ConfigDict(extra="forbid")
     verdict: Literal["passed", "failed", "timed_out"]
     reason: str
     stamp: str
-    run_dir: str                               # where the proof ran (the scratch zone)
+    locus: Literal["local", "cluster"]         # local: the machine that built it · cluster: the record's compute_env
+    job_id: Optional[str]                      # the manager's SLURM job of a cluster proof, else None
+    run_dir: str                               # where the proof ran: the scratch zone here, or the agent's scratch on the cluster
     run_record: str                            # runs/<stamp>, inside the pipeline directory
     launch: str                                # the command line the proof ran
     samples: list[str]
     tasks_expected: int
     tasks: list[ProofTask]
     results: list[ProofResult]                 # every published file the run left, each present and non-empty when the verdict is passed
-    nextflow_exit: Optional[int]
-    duration_s: float
+    nextflow_exit: Optional[int]               # Nextflow's exit status; of a cluster proof, the manager job's, None when a signal ended it
+    duration_s: float                          # the run here; on a cluster, from the job's submission to its end, queue time included
+
+    def tasks_of(self, stage_name: str) -> list[ProofTask]:
+        """A stage's tasks among the run's: the trace names a per-sample stage's task
+        `STAGE (sample)` and a cohort stage's `STAGE`."""
+        return [t for t in self.tasks if t.name == stage_name or t.name.startswith(f"{stage_name} (")]
 
 
 class PipelineRecord(BaseModel):

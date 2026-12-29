@@ -7,6 +7,8 @@ finds the job by.
 Used by `run_production_pipeline` (a rendered pipeline's launcher.sh) and the
 reference-data download job (`acquire_data`). Neither polls: a cluster job may outlive the agent, so
 `cluster_job_status` reads the state later and `transfer.download` fetches the outputs.
+The one caller that waits is a pipeline's proof on the cluster (`pipeline_proof`), and
+`scancel_via_ssh` is how it stops the job it submitted when its time limit passes.
 
 Submission manifest
 -------------------
@@ -31,7 +33,7 @@ from pathlib import Path
 from typing import Mapping, Optional
 
 from agent.skills import compute_access, transfer, workflow_render
-from agent.skills.outcomes import broke
+from agent.skills.outcomes import broke, refused
 from agent.skills.snapshot import _SEEN_FN, _login_shell, _ssh_argv, _ssh_failure_hint
 
 
@@ -236,6 +238,35 @@ def sbatch_via_ssh(env: dict, workflow_dir: str, *,
 
     return {"job_id": job_id, "launcher": launcher,
             "sbatch_command": sbatch_cmd}
+
+
+def scancel_via_ssh(env: dict, job_id: str, *, timeout: int = 60) -> dict:
+    """ssh into `env` and `scancel <job_id>`: the one cancellation this system makes, of
+    a job it submitted itself and has stopped waiting for (a pipeline's proof on the
+    cluster, at its time limit). The id must be the digits `sbatch --parsable` printed;
+    anything else is refused before any ssh.
+
+    Auth-agnostic, as `sbatch_via_ssh` is: the caller MUST have authorized the project
+    to run in the job's directory on `env` (`pipeline_proof.authorized`) just before.
+
+    Returns {"cancelled": "<id>"} when scancel exited 0, an outcome with `error`
+    otherwise. scancel answers for the job named: the tasks a Nextflow manager had
+    submitted are the manager's to cancel as it stops, and `squeue -u $USER` says what
+    is left."""
+    if not isinstance(job_id, str) or not _JOB_ID_RE.match(job_id):
+        return refused("submit.scancel_bad_job_id",
+                       error=f"job id {job_id!r} is not the digits sbatch returns (refused before any ssh)")
+    argv = _ssh_argv(env, _login_shell(f"scancel {shlex.quote(job_id)}"))
+    try:
+        res = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        return broke("submit.scancel_timeout", error=f"scancel {job_id} timed out after {e.timeout}s")
+    if res.returncode != 0:
+        hint = _ssh_failure_hint(res.stderr or "", env.get("host", "?"))
+        return broke("submit.scancel_failed",
+                     error=f"scancel {job_id} failed (rc={res.returncode}): {(res.stderr or '').strip()[:300]}",
+                     **({"hint": hint} if hint else {}))
+    return {"cancelled": job_id}
 
 
 def _write_submission_manifest(*, project_name: str, workflow_name: str,

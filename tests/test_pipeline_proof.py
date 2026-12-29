@@ -311,7 +311,8 @@ class TestTheTool:
         assert same == ["launcher.sh", "main.nf", "nextflow.config", "params.yaml", "samples.csv"]
         for rel in same:
             assert (kept / rel).read_bytes() == (ran / rel).read_bytes(), rel
-        assert "not proven" in (ran / "pipeline.html").read_text() and "not proven" not in (kept / "pipeline.html").read_text()
+        before = "no proof on this page"
+        assert before in (ran / "pipeline.html").read_text() and before not in (kept / "pipeline.html").read_text()
 
     def test_a_pipeline_built_for_a_compute_env_is_not_reported_as_edited(self, description, monkeypatch):
         """The launcher and the config carry the env's policy and modules; the manifest

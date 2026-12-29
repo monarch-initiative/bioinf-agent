@@ -32,8 +32,9 @@ from pathlib import Path
 import pytest
 import yaml
 
-from agent.skills import cluster_jobs, run_production, stage_apptainer, submit_workflow, transfer, workspace
+from agent.skills import run_production, workspace
 from agent.skills.pipeline_render import MANIFEST_PATH, RECORD_PATH, parse_manifest, render_pipeline_dir
+from pipeline_fixtures import FakeCluster as _Remote
 from pipeline_fixtures import rnaseq_record
 
 
@@ -704,73 +705,6 @@ class TestLocalLaunch:
 # ===========================================================================
 # The cluster: fakes for every remote probe; the sbatch tokens
 # ===========================================================================
-
-class _Remote:
-    """Stands in for the cluster: which paths exist, which sifs are staged, what the run
-    directory holds, and what sbatch was asked."""
-    def __init__(self, *, existing=(), sifs=(), run_state=None):
-        self.existing = set(existing)
-        self.sifs = set(sifs)
-        # `missing: None` stands for "every carried file": nothing of the render is there.
-        self.run_state = run_state or {"exists": False, "missing": None, "samplesheet": False, "texts": {}}
-        self.writes = {}    # files a re-launch rewrote in place: {remote path: text}
-        self.uploads = []
-        self.sent = {}      # what the uploads carried: {remote path: bytes}
-        self.upload_error = ""
-        self.upload_outcome = "loop"
-        self.moved = None       # (run_dir, names) a first launch into an existing directory moved into place
-        self.move_error = ""
-        self.sbatch = None
-
-    def install(self, monkeypatch):
-        def paths_exist(env, paths, *, timeout=120):
-            missing = [p for p in paths if p not in self.existing]
-            return ({"ok": True, "checked": list(paths)} if not missing
-                    else {"outcome": "refused", "code": "cluster.inputs_missing", "error": "x", "missing_paths": missing})
-        monkeypatch.setattr(cluster_jobs, "remote_paths_exist", paths_exist)
-        monkeypatch.setattr(run_production, "_remote_prefixes_exist",
-                            lambda env, prefixes, *, timeout: {"ok": True, "missing": []})
-        monkeypatch.setattr(stage_apptainer, "_remote_sif_exists", lambda env, sif, *, timeout=120: sif in self.sifs)
-        def run_dir_state(env, run_dir, rels, *, timeout):
-            missing = self.run_state["missing"]
-            texts = {rel: self.run_state["texts"].get(rel, "") for rel in run_production._RUN_TEXTS}
-            return {**self.run_state, "missing": list(rels) if missing is None else list(missing),
-                    "texts": texts, "live": self.run_state.get("live", []),
-                    "sums": self.run_state.get("sums", {})}
-        monkeypatch.setattr(run_production, "_remote_run_dir_state", run_dir_state)
-        monkeypatch.setattr(run_production, "_write_remote",
-                            lambda env, run_dir, texts, *, timeout, modes=None: self.writes.update(
-                                {f"{run_dir}/{rel}": text for rel, text in texts.items()}))
-        monkeypatch.setattr(run_production, "_observe_cluster",
-                            lambda env, paths, *, timeout: {p: {"exists": True, "sha256": ""} for p in paths})
-
-        def upload(project_name, compute_env_name, local_path, remote_abs_path, access_path=None, timeout=600):
-            self.uploads.append((local_path, remote_abs_path))
-            if self.upload_error:
-                return {"outcome": self.upload_outcome, "error": self.upload_error,
-                        "task_id": "33333333-3333-3333-3333-333333333333"}
-            src = Path(local_path)
-            files = sorted(f for f in src.rglob("*") if f.is_file()) if src.is_dir() else [src]
-            for f in files:
-                rel = f.relative_to(src).as_posix() if src.is_dir() else ""
-                self.sent[f"{remote_abs_path}/{rel}".rstrip("/")] = f.read_bytes()
-            return {"remote_abs_path": remote_abs_path}
-        monkeypatch.setattr(transfer, "upload", upload)
-
-        def move(env, run_dir, names, *, timeout):
-            if self.move_error:
-                raise run_production._Refusal(run_production.broke(
-                    "run_production.place_failed", error=self.move_error, moved=[], remedy="x"))
-            self.moved = (run_dir, list(names))
-        monkeypatch.setattr(run_production, "_move_incoming_remote", move)
-
-        def sbatch(env, workflow_dir, *, timeout=300, sbatch_args=(), launcher_args=()):
-            self.sbatch = {"dir": workflow_dir, "sbatch_args": list(sbatch_args), "launcher_args": list(launcher_args)}
-            return {"job_id": "4242", "launcher": f"{workflow_dir}/launcher.sh",
-                    "sbatch_command": " ".join(["sbatch", "--parsable", *sbatch_args, "launcher.sh", *launcher_args])}
-        monkeypatch.setattr(submit_workflow, "sbatch_via_ssh", sbatch)
-        return self
-
 
 _SIF = {"fr_rnaseq_cli_0001": "/work/containers/rnaseq_counts_abc.sif"}     # the fixture's request key
 _REFS = {"/data/annotation/chr22.gtf"}     # the rendered params.yaml's shared path on the cluster

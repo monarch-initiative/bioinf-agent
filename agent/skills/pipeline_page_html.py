@@ -46,8 +46,8 @@ from agent.skills.env_report_html import _close_page, _created_line, _e, _empty,
 from agent.models.core_data import SLOT_RE, short_digest
 from agent.skills.pipeline_record import (DEFAULT_STAGE_REQUEST, SCRIPT_DIR, PipelineParam, PipelineRecord,
                                           PipelineStage, StageResources)
-from agent.skills.pipeline_render_nextflow import (OUTDIR_PARAM, RUN_RECORDS, SAMPLESHEET_PARAM, bound_commands,
-                                                   run_lines)
+from agent.skills.pipeline_render_nextflow import (OUTDIR_PARAM, RUN_HPC, RUN_RECORDS, SAMPLESHEET_PARAM,
+                                                   bound_commands, run_lines)
 
 #: The standing footer, verbatim — the claim the page makes and the one it does not.
 FOOTER = ("This page shows a pipeline generated from a written description and run once over its example "
@@ -778,28 +778,48 @@ def _proof_section(record: PipelineRecord) -> str:
     pf = record.proof
     if pf is None:
         return _section("proof", "Proven", "",
-                        '<span class="pill na">not proven</span> this directory was written without the proof run')
+                        '<span class="pill na">no proof on this page</span> it was written before the '
+                        "pipeline's proof run and does not say how that run ended; the directory a build keeps "
+                        "carries the run here")
     n = len(pf.samples)
     done = sum(1 for t in pf.tasks if t.status == "COMPLETED" and t.exit == "0")
     pill = (f'<span class="pill ok">✓ ran over the {n} example row{"s" if n != 1 else ""}</span>' if pf.verdict == "passed"
             else f'<span class="pill bad">✗ {_e(pf.verdict)}</span>')
+    on_cluster = pf.locus == "cluster"
+    if on_cluster:
+        ran = (f"{pf.duration_s:.0f} s from its submission to the end of the manager job (queue time included), "
+               f"with the files in this directory as written, on <b>{_e(record.compute_env)}</b> as SLURM job "
+               f"<code>{_e(pf.job_id)}</code> (<code>{_e(RUN_HPC)}</code>: Nextflow, <code>-profile slurm</code>, "
+               f"each stage in its staged <code>.sif</code>)")
+    else:
+        ran = (f"in {pf.duration_s:.0f} s, with the files in this directory as written (Nextflow, "
+               f"<code>-profile local</code>, docker)")
     lead = (f"{pill} on {_e(_created_line(record.created_at))}: {done} of {pf.tasks_expected} task(s) completed, "
-            f"in {pf.duration_s:.0f} s, with the files in this directory as written (Nextflow, <code>-profile local</code>, "
-            f"docker). {_e(pf.reason)}")
+            f"{ran}. {_e(pf.reason)}")
     rows = [[f"<code>{_e(t.name)}</code>", _e(t.status), _e(t.exit), _e(t.realtime), _e(t.peak_rss),
              _code(t.container)] for t in pf.tasks]
     table = _table(["task", "status", "exit", "time", "peak rss", "container"], rows) if rows else _empty("no task ran")
     published = [[f"<code>{_e(OUTDIR_PARAM[1])}/{_e(r.path)}</code>", f"<code>{_e(r.stage)}</code> · {_e(r.output)}",
                   _e(_size_words(r.size_bytes)),
                   (f'<span title="{_e(r.sha256)}">{_e(r.sha256[:16])}…</span>' if r.sha256
-                   else _muted("a directory, or above the hash cap"))] for r in pf.results]
-    results = ('<p class="note">What the run published, as it was then. Run the same rows again and '
-               '<code>sha256sum</code> says whether a result is byte-for-byte the same; many tools write a date or '
-               'an unordered table, so a difference is a question, not a verdict.</p>'
+                   else _muted("not hashed on the cluster" if on_cluster else "a directory, or above the hash cap"))]
+                 for r in pf.results]
+    compare = ('Nothing is hashed on the cluster\'s login node, so each result is recorded as present, with its '
+               'size.' if on_cluster else
+               'Run the same rows again and <code>sha256sum</code> says whether a result is byte-for-byte the same; '
+               'many tools write a date or an unordered table, so a difference is a question, not a verdict.')
+    results = (f'<p class="note">What the run published, as it was then. {compare}</p>'
                + _table(["published result", "from", "size", "sha256"], published)) if published else ""
-    records = (f'<p class="note">The run\'s records are under <code>{_e(pf.run_record)}/</code> in this directory '
-               f'(trace.txt, report.html, timeline.html, nextflow.log); it ran in <code>{_e(pf.run_dir)}</code>.</p>'
-               f'<pre>{_e(pf.launch)}</pre>')
+    if on_cluster:
+        records = (f'<p class="note">The run\'s records, pulled back from the cluster, are under '
+                   f'<code>{_e(pf.run_record)}/</code> in this directory (trace.txt, report.html, timeline.html, '
+                   f'nextflow.log, the manager job\'s .out and .err); it ran in <code>{_e(pf.run_dir)}</code> on '
+                   f'<b>{_e(record.compute_env)}</b>, where its <code>work/</code> and <code>results/</code> are.</p>'
+                   f'<pre>{_e(pf.launch)}</pre>')
+    else:
+        records = (f'<p class="note">The run\'s records are under <code>{_e(pf.run_record)}/</code> in this directory '
+                   f'(trace.txt, report.html, timeline.html, nextflow.log); it ran in <code>{_e(pf.run_dir)}</code>.</p>'
+                   f'<pre>{_e(pf.launch)}</pre>')
     return _section("proof", "Proven", "this pipeline, run once over its example rows",
                     f"<p>{lead}</p>{table}{results}{records}")
 
@@ -906,6 +926,7 @@ def _run_local_section(record: PipelineRecord) -> str:
 def _run_hpc_section(record: PipelineRecord) -> str:
     env = record.compute_env
     imgs = _images(record)
+    proven_there = record.proof is not None and record.proof.locus == "cluster" and record.proof.verdict == "passed"
     notes: list[str] = []
     for st in imgs:
         label = short_digest(st.image_digest) or st.image or ""
@@ -918,8 +939,12 @@ def _run_hpc_section(record: PipelineRecord) -> str:
             # the one thing to do about it
             notes.append(f'<p class="note">The <code>slurm</code> profile in <code>nextflow.config</code> runs '
                          f'the <code>.sif</code>{which} at <code>{_e(st.sif_path)}</code>.</p>')
-            notes.append(f'<p class="warn-note">Whether it is staged there is not recorded here; if it is '
-                         f'not on the cluster yet, {ask}</p>')
+            if proven_there:
+                notes.append(f'<p class="note">It was there on {_e(_created_line(record.created_at))}: the proof '
+                             f'ran its stages in it.</p>')
+            else:
+                notes.append(f'<p class="warn-note">Whether it is staged there is not recorded here; if it is '
+                             f'not on the cluster yet, {ask}</p>')
         else:
             notes.append(f'<p class="warn-note">The <code>slurm</code> profile\'s <code>container</code> in '
                          f'<code>nextflow.config</code> is empty{which}; the workflow refuses to start until it '
@@ -964,8 +989,7 @@ def _request_html(r: StageResources) -> str:
 
 def _proof_run_html(record: PipelineRecord, st: PipelineStage) -> str:
     """What the stage's tasks took in the proof run, as Nextflow's trace states it."""
-    tasks = [t for t in (record.proof.tasks if record.proof else [])
-             if t.name == st.name or t.name.startswith(f"{st.name} (")]
+    tasks = record.proof.tasks_of(st.name) if record.proof else []
     if not tasks:
         return _muted("no task on record")
     shown = [f"{t.realtime or 'time unrecorded'} · {t.peak_rss or 'memory unrecorded'}" for t in tasks[:4]]
@@ -1008,9 +1032,15 @@ def _stages_section(record: PipelineRecord) -> str:
     body += _table(headers, rows)
     body += ('<p class="note">The request is the cluster\'s (the <code>slurm</code> profile). A local run '
              'asks each stage for its cpus only, at most this machine\'s, with no memory or time limit.</p>')
-    body += ('<p class="note">The last column is each task\'s time and peak memory in the proof run: this '
-             'machine, the example rows, and under emulation when the image is built for another '
-             'architecture. It is not a basis for sizing a cluster request on real data.</p>')
+    if record.proof is not None and record.proof.locus == "cluster":
+        body += (f'<p class="note">The last column is each task\'s time and peak memory in the proof run: on '
+                 f'<b>{_e(record.compute_env)}</b>, in the staged <code>.sif</code>, over the example rows. It is '
+                 f'what those rows took there; size a request for real data from a run on real data, whose '
+                 f'<code>runs/&lt;stamp&gt;/trace.txt</code> records the same columns.</p>')
+    else:
+        body += ('<p class="note">The last column is each task\'s time and peak memory in the proof run: this '
+                 'machine, the example rows, and under emulation when the image is built for another '
+                 'architecture. It is not a basis for sizing a cluster request on real data.</p>')
     return _section("stages", "Stages", "one row per stage, in execution order", body)
 
 

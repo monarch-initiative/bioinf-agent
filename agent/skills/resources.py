@@ -242,7 +242,8 @@ def built_pipelines(detail: bool = False) -> list[dict]:
     """One row per pipeline directory in the pipelines zone, read from its record.
 
     The compact row says what a caller needs to pick one up: the name, the directory,
-    each stage with the environment it runs in, and the verdict of the build's own run.
+    each stage with the environment it runs in, and the verdict of the build's own run
+    with where that run was (this machine, or the compute env it was built for).
     A directory whose record this version cannot read is listed with the reason."""
     rows: list[dict] = []
     root = workspace.pipelines_dir()
@@ -260,6 +261,8 @@ def built_pipelines(detail: bool = False) -> list[dict]:
             "stages": [{"stage": st.name, "env": st.env_name, "per": st.scope} for st in record.stages],
             "proof":  proof.verdict if proof else "not_run",
         }
+        if proof:
+            row["proof_on"] = record.compute_env if proof.locus == "cluster" else "this machine"
         if proof and proof.verdict != "passed":
             row["proof_reason"] = proof.reason
         if detail:

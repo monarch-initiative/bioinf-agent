@@ -7,9 +7,9 @@ pipeline as its author WRITES it (`pipeline_description`: the samples' columns a
 rows to prove it on, the shared parameters, the stages in order with one command line
 each, the outputs to publish), generates the Nextflow directory from it
 (`pipeline_render`), and PROVES it: the directory as written is run once over the
-description's rows (`pipeline_proof`), the run's records land under `runs/<stamp>/`,
-every published result is checked and its checksum kept, and a failed proof leaves no
-directory behind.
+description's rows (`pipeline_proof`) — on this machine, or on the cluster it was built
+for — the run's records land under `runs/<stamp>/`, every published result is checked,
+and a failed proof leaves no directory behind.
 
 Nothing about a pipeline is inferred. The description states which inputs differ per
 sample, which stage reads which file and what is a result; the generator binds its
@@ -23,10 +23,11 @@ from __future__ import annotations
 import glob
 import json
 import os
+import subprocess
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 from agent import mcp_server as _ms
 from agent.mcp_server import mcp
@@ -35,9 +36,9 @@ from agent.skills import compute_access
 from agent.skills import pipeline_description as _desc
 from agent.skills import pipeline_proof
 from agent.skills import workspace as _workspace
-from agent.skills.backgroundable import backgroundable
+from agent.skills.backgroundable import backgroundable, detached
 from agent.skills.outcomes import broke, last_informative_line, proven, refused
-from agent.skills.pipeline_record import BoundInput, LocalRuntime, PipelineRefusal
+from agent.skills.pipeline_record import BoundInput, LocalRuntime, PipelineProof, PipelineRefusal
 from agent.skills.pipeline_render_nextflow import RUN_HPC, RUN_LOCAL, bound_commands
 
 #: The record `run_command` leaves beside the files a command wrote: one JSON line per run.
@@ -51,12 +52,63 @@ _FILES_LISTED = 200
 #: How many links of a chain are followed when a path is made visible in an image: the
 #: kernel's own limit.
 _LINK_HOPS = 40
+#: How long one look at a path on the cluster may take.
+_CLUSTER_LOOK_S = 120
 
 
 def _docker_preflight() -> Optional[dict]:
     """The machine-level check both tools make in their body, hoisted so it also runs
     BEFORE a detached spawn: a dead daemon is refused at once, not minutes later inside
     a job's log."""
+    return _ms._check_docker_available()
+
+
+def _cluster_proof_target(compute_env: Optional[str], project_name: str) -> Optional[dict]:
+    """What a proof on the cluster needs the call to name, read from projects_access.yaml
+    with no ssh: a compute env reached over ssh that declares the agent's scratch (where
+    the proof runs) and a container zone (where each stage's .sif is staged), and a
+    project that may use it. (A declared scratch zone grants upload, download and exec:
+    the access file does not load otherwise.) The refusal, or None."""
+    call = ("build_pipeline(description, compute_env=<a compute_envs[].name>, project_name=<a projects[].name>, "
+            "prove_on_cluster=True, background=True)")
+    if not compute_env or not project_name:
+        return refused("pipeline.proof_cluster_args", success=False,
+                       error="prove_on_cluster=True needs compute_env= (the cluster to prove the pipeline on) and "
+                             "project_name= (the project whose part of the agent's scratch there the proof runs in)",
+                       remedy=call)
+    try:
+        access = compute_access.load_access(None)
+        env = compute_access.get_compute_env(compute_env, access)
+        project = compute_access.get_project(project_name, access)
+    except Exception as e:
+        return refused("pipeline.proof_cluster_args", success=False,
+                       error=f"compute env {compute_env!r} or project {project_name!r} could not be read from "
+                             f"projects_access.yaml: {type(e).__name__}: {str(e)[:300]}",
+                       remedy=call)
+    lacks = [what for what, there in (
+        ("type: ssh", env.get("type") == "ssh"),
+        ("agent_scratch_target", bool((compute_access.get_agent_scratch_target(env) or {}).get("path"))),
+        ("container_upload_target", bool((compute_access.get_container_upload_target(env) or {}).get("path"))),
+    ) if not there]
+    if lacks:
+        return refused("pipeline.proof_cluster_args", success=False,
+                       error=f"compute env {compute_env!r} lacks {lacks}: a proof on a cluster is submitted over ssh, "
+                             f"runs in the agent's scratch there, each stage in a .sif staged in the container zone",
+                       remedy="declare them on the compute env in projects_access.yaml, or prove the pipeline on "
+                              "this machine (omit prove_on_cluster)")
+    if not any(isinstance(b, dict) and b.get("compute_env") == compute_env
+               for b in project.get("compute_env_access") or []):
+        return refused("pipeline.proof_cluster_args", success=False,
+                       error=f"project {project_name!r} does not list compute env {compute_env!r}",
+                       remedy="name a project whose compute_envs include it, or add it in projects_access.yaml")
+    return None
+
+
+def _build_preflight(args: Mapping[str, Any]) -> Optional[dict]:
+    """`build_pipeline`'s checks hoisted before a detached spawn: Docker for a proof on
+    this machine; for a proof on the cluster, what the call must name."""
+    if args.get("prove_on_cluster"):
+        return _cluster_proof_target(args.get("compute_env"), str(args.get("project_name") or ""))
     return _ms._check_docker_available()
 
 
@@ -133,6 +185,14 @@ def _cluster_hints(env_block: dict, envs: dict[str, dict]) -> dict:
         if target and target.get("path") and (rec.get("image_digest") or rec.get("content_digest")):
             sif_paths[key] = sif_remote_path(env_block, rec, key)
     return {"modules": modules, "sif_paths": sif_paths}
+
+
+def _env_unknown(compute_env: str, e: Exception) -> dict:
+    """The refusal of a `compute_env` whose block, modules or container zone cannot be read."""
+    return refused("pipeline.env_unknown", success=False,
+                   error=f"compute env '{compute_env}' could not be loaded from projects_access.yaml: "
+                         f"{type(e).__name__}: {str(e)[:300]}",
+                   remedy="pass compute_env= a compute_envs[].name from projects_access.yaml, or omit it")
 
 
 def _image_ready(rec: dict, code: str) -> tuple[str, Optional[dict]]:
@@ -298,12 +358,10 @@ def run_command(env: str,
     return proven("command.ran", **payload) if rc == 0 else broke("command.failed", **payload)
 
 
-def _read_inputs(desc: "_desc.PipelineDescription") -> tuple[dict[str, str], list[BoundInput], list[str]]:
-    """What a description names on this machine, read once: the text of every script
-    given by path, the anchor of every shared file, and a line for each that cannot be
-    read. A prefix names a family of files and is anchored by existence alone."""
+def _read_scripts(desc: "_desc.PipelineDescription") -> tuple[dict[str, str], list[str]]:
+    """The text of every script a description gives by path, read from this machine, and
+    a line for each that cannot be read."""
     scripts: dict[str, str] = {}
-    inputs: list[BoundInput] = []
     problems: list[str] = []
     for name, path in _desc.script_files(desc).items():
         p = Path(path)
@@ -315,6 +373,15 @@ def _read_inputs(desc: "_desc.PipelineDescription") -> tuple[dict[str, str], lis
             scripts[name] = p.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as e:
             problems.append(f"param {name}: script {path} cannot be read as text ({type(e).__name__})")
+    return scripts, problems
+
+
+def _local_inputs(desc: "_desc.PipelineDescription") -> tuple[list[BoundInput], list[str]]:
+    """The anchor of every shared file a description names, as it is on this machine, and
+    a line for each that is not there. A prefix names a family of files and is anchored
+    by existence alone."""
+    inputs: list[BoundInput] = []
+    problems: list[str] = []
     for name, (kind, path) in _desc.shared_files(desc).items():
         if kind == "prefix":
             if not glob.glob(path + "*"):
@@ -328,15 +395,76 @@ def _read_inputs(desc: "_desc.PipelineDescription") -> tuple[dict[str, str], lis
             continue
         inputs.append(BoundInput(param=name, path=path, kind=anchor.kind, sha256=anchor.sha256,
                                  size_bytes=anchor.size_bytes))
-    return scripts, inputs, problems
+    return inputs, problems
+
+
+def _cluster_inputs(desc: "_desc.PipelineDescription", env: dict,
+                    env_name: str) -> tuple[list[BoundInput], list[str], Optional[dict]]:
+    """The anchor of every shared file a description names, as it is ON THE CLUSTER, for a
+    pipeline proven there: (the anchors, a line for each path that is not there, a stop
+    when the cluster could not be asked). A file is anchored by its size and by the
+    sha256 its download left beside it (`<path>.source.sha256`) when there is one, a
+    directory by that hash or by existence, a prefix by existence: nothing is hashed on
+    the login node."""
+    from agent.skills import run_production as rp
+    shared = _desc.shared_files(desc)
+    families = sorted(path for kind, path in shared.values() if kind == "prefix")
+    plain = sorted(path for kind, path in shared.values() if kind != "prefix")
+    try:
+        absent = set(rp._remote_prefixes_exist(env, families, timeout=_CLUSTER_LOOK_S)["missing"])
+        seen = rp._observe_cluster(env, plain, timeout=_CLUSTER_LOOK_S) if plain else {}
+    except rp._Refusal as r:
+        return [], [], dict(r.result)
+    except subprocess.TimeoutExpired as e:
+        return [], [], broke("pipeline.cluster_unread", success=False,
+                             error=f"looking at the description's shared files on {env_name!r} timed out after {e.timeout}s",
+                             remedy="check the ssh session to the cluster, then build again")
+    unread = {path: o["probe_error"] for path, o in seen.items() if o.get("probe_error")}
+    if unread:
+        path, why = sorted(unread.items())[0]
+        return [], [], broke("pipeline.cluster_unread", success=False,
+                             error=f"{len(unread)} shared file(s) of the description could not be looked at on "
+                                   f"{env_name!r}; {path}: {why}",
+                             remedy="check the ssh session to the cluster (`ssh <host>` in a terminal, left open), "
+                                    "then build again")
+    inputs: list[BoundInput] = []
+    problems: list[str] = []
+    for name, (kind, path) in shared.items():
+        if kind == "prefix":
+            if path in absent:
+                problems.append(f"param {name}: no file starts with the prefix {path} on {env_name}")
+            else:
+                inputs.append(BoundInput(param=name, path=path, kind="prefix", sha256=None, size_bytes=None))
+            continue
+        o = seen[path]
+        if not o.get("exists"):
+            problems.append(f"param {name}: {path} is not a file or a directory on {env_name}")
+            continue
+        is_dir = bool(o.get("is_dir"))
+        inputs.append(BoundInput(param=name, path=path, kind="directory" if is_dir else "file",
+                                 sha256=o.get("sha256") or None, size_bytes=None if is_dir else o.get("size_bytes")))
+    return inputs, problems, None
+
+
+def _proof_failure(proof: PipelineProof, records: Path, out_dir: Path, compute_env: Optional[str]) -> str:
+    """What to do about a proof that did not pass, naming where its run and its records are."""
+    start = f"fix the description and build again (nothing was written under {out_dir}); run_command tries one stage's command on its own. "
+    if proof.locus == "cluster":
+        return (start + f"The run is kept on {compute_env} at {proof.run_dir}: each task's own directory is under "
+                        f"work/ there (.command.log, .command.err), and snapshot_project(path=…) lists it. Its "
+                        f"records, as far as they could be pulled back, are at {records}")
+    return (start + f"The run is kept at {proof.run_dir}: {proof.run_record}/nextflow.log, and each task's own "
+                    f"directory under work/")
 
 
 @mcp.tool()
-@backgroundable("description.name", preflight=_docker_preflight)
+@backgroundable("description.name", preflight=_build_preflight)
 def build_pipeline(description: dict[str, Any],
                    compute_env: Optional[str] = None,
                    overwrite: bool = False,
-                   proof_timeout_s: int = pipeline_proof.PROOF_TIMEOUT_S_DEFAULT) -> dict:
+                   proof_timeout_s: int = pipeline_proof.PROOF_TIMEOUT_S_DEFAULT,
+                   prove_on_cluster: bool = False,
+                   project_name: str = "") -> dict:
     """**The PIPELINE layer.** Build a pipeline from its written ``description`` as a
     directory under ``<workspace>/pipelines/<name>/`` and PROVE it by running it. The
     directory is then a template a person runs without the agent: copy it next to the
@@ -394,12 +522,35 @@ def build_pipeline(description: dict[str, Any],
     passes when every task exits 0 AND every output listed under ``results`` is there for
     every row and non-empty; each result's size and sha256 are kept in the record. Only
     then is the pipeline directory written: the files that ran, and the run's records as
-    ``runs/<stamp>/``. What the run published stays under the scratch zone
+    ``runs/<stamp>/``. What the run published stays where it ran
     (``proof.results_dir``): read it, and report what the numbers are. A proof that fails
     returns ``broke`` with ``nextflow_error`` (the failed process, its command, exit
     status and output, as Nextflow reported them) and writes nothing under the pipelines
     zone, so an earlier build of the same name stays as it was: fix the description and
     build again. A long proof is one to start with ``background=True``.
+
+    **The proof on the cluster.** ``prove_on_cluster=True`` with ``compute_env=`` and
+    ``project_name=`` runs that one proof THERE instead: for a pipeline that cannot run on
+    this machine (a GPU stage, data that lives on the cluster, more memory than a laptop
+    has), or to test it where it will run. The rows and params of the description then
+    name paths ON THE CLUSTER (scripts are still read here). Before it: every stage's
+    environment staged (``stage_apptainer_image``) and the data there (``upload``,
+    ``download_reference_database(compute_env=…)``). The directory is copied into the
+    project's part of the agent's scratch on the cluster and launched as a production run
+    is (``sbatch launcher.sh``: ``-profile slurm``, each stage in its ``.sif``, one SLURM job
+    per task); what that launch refuses — an image not staged
+    (``run_production.sif_not_staged``, with the calls to make), a path not there
+    (``run_production.inputs_missing``) — is this tool's answer, and nothing is built. The
+    call then waits for the manager job (``proof_timeout_s`` from submission, queue time
+    included; the job is cancelled at the limit), pulls the run's records back and checks
+    the published results by one listing: present and non-empty, sizes kept, nothing
+    hashed on the login node. It needs ``background=True``; while it waits,
+    ``check_job``'s log tail shows the job id and each change of state.
+    ``proof.results_dir`` is then a cluster path: ``snapshot_project(path=…)`` lists it,
+    ``download`` fetches it. The directory that ran there is given the kept pipeline's
+    record and page, so a copy taken on the cluster is the proven pipeline too
+    (``proof.cluster_copy`` says so, or why not). The task table of either proof (``stages[].measured``, and
+    the page) gives each task's time and peak memory as Nextflow's trace recorded them.
 
     **Running it.** ``nextflow run main.nf -profile local -params-file params.yaml
     -resume`` on a laptop (docker); ``sbatch launcher.sh`` on a cluster (apptainer and
@@ -420,38 +571,69 @@ def build_pipeline(description: dict[str, Any],
     either), ``pipeline.form_refused`` (the description cannot be written as Nextflow; the
     message says what to change), ``pipeline.render_drift`` (a generator defect to report)
     and what the proof needs: ``pipeline.proof_no_runtime`` ·
-    ``pipeline.proof_image_missing`` · ``pipeline.proof_inputs_missing``.
+    ``pipeline.proof_image_missing`` · ``pipeline.proof_inputs_missing`` on this machine;
+    ``pipeline.proof_cluster_args`` (the env or the project is not named, not known, or
+    the env declares no scratch or container zone) · ``pipeline.proof_needs_background`` ·
+    ``pipeline.cluster_unread`` (the ssh session is down) on the cluster.
 
     Returns ``proven("pipeline.built")`` with ``dir``, ``page``, ``files``, how to ``run``
-    it, the ``proof`` (verdict, tasks, every result with its size and sha256), the
-    ``stages``, ``params``, ``samplesheet_columns`` and ``notes``. Open ``page`` first.
+    it, the ``proof`` (verdict, where it ran, tasks, every result with its size and — for
+    a proof on this machine — sha256), the ``stages`` (each with the time and peak memory
+    its tasks ``measured``), ``params``, ``samplesheet_columns`` and ``notes``. Open
+    ``page`` first.
     """
-    from agent.skills.pipeline_render import render_pipeline_files, replaceable, with_proof, write_pipeline_dir
+    from agent.skills.pipeline_render import (MANIFEST_PATH, PAGE_FILENAME, RECORD_PATH, render_pipeline_files,
+                                              replaceable, with_proof, write_pipeline_dir)
 
+    if prove_on_cluster:
+        stop = _cluster_proof_target(compute_env, project_name)
+        if stop:
+            return stop
+        if not detached():
+            # The wait for a cluster job outlasts any one call: a call made in the foreground
+            # would be cut off with the job still running and nothing recorded of it.
+            return refused("pipeline.proof_needs_background", success=False,
+                           error="a proof on the cluster waits for a SLURM job, which outlasts a call made in "
+                                 "the foreground",
+                           remedy="call it again with background=True, then check_job(job_id, wait_s=300) "
+                                  "until it has exited")
     try:
         desc = _desc.parse(description)
         problems = _desc.check(desc)
-        scripts, inputs, unread = _read_inputs(desc) if not problems else ({}, [], [])
-        if problems or unread:
-            raise _desc.invalid(problems + unread)
+        if problems:
+            raise _desc.invalid(problems)
+
+        env_block: Optional[dict] = None
+        if compute_env:
+            try:
+                env_block = compute_access.get_compute_env(compute_env, compute_access.load_access(None))
+            except Exception as e:
+                return _env_unknown(compute_env, e)
+
+        # What the description names is read where the proof runs: scripts always here (they
+        # are carried into bin/), the shared files here or on the cluster.
+        scripts, unread = _read_scripts(desc)
+        if prove_on_cluster:
+            inputs, missing, stop = _cluster_inputs(desc, env_block, compute_env)
+            if stop:
+                return {**stop, "pipeline": desc.name}
+        else:
+            inputs, missing = _local_inputs(desc)
+        if unread or missing:
+            raise _desc.invalid(unread + missing)
+
         envs: dict[str, dict] = {}
         for env_name in _desc.env_names(desc):
             rec, stop = _frozen_env(env_name)
             if stop:
                 return {**stop, "pipeline": desc.name}
             envs[env_name] = rec
-
-        env_block: Optional[dict] = None
         hints: dict = {"modules": [], "sif_paths": {}}
-        if compute_env:
+        if env_block is not None:
             try:
-                env_block = compute_access.get_compute_env(compute_env, compute_access.load_access(None))
                 hints = _cluster_hints(env_block, envs)
             except Exception as e:
-                return refused("pipeline.env_unknown", success=False,
-                               error=f"compute env '{compute_env}' could not be loaded from projects_access.yaml: "
-                                     f"{type(e).__name__}: {str(e)[:300]}",
-                               remedy="pass compute_env= a compute_envs[].name from projects_access.yaml, or omit it")
+                return _env_unknown(compute_env, e)
 
         out_dir = _workspace.pipelines_dir() / desc.name
         runtime = _local_runtime()
@@ -465,23 +647,33 @@ def build_pipeline(description: dict[str, Any],
         return refused(e.code, success=False, error=e.error, remedy=e.remedy,
                        **({"problems": e.problems} if getattr(e, "problems", None) else {}))
 
-    # WHAT THE PROOF NEEDS, before it starts: a pipeline that cannot be proven is not built.
-    docker_refusal = _ms._check_docker_available()
-    if docker_refusal:
-        return docker_refusal
-    for rec in envs.values():
-        _, stop = _image_ready(rec, "pipeline.proof_image_missing")
+    # THE PROOF: the directory as generated, written where the build has it and run once
+    # over the description's rows. Nothing is under the pipelines zone yet. A pipeline
+    # that cannot be proven is not built, so what the proof needs is checked first: on
+    # this machine here, on the cluster by the launch itself.
+    if prove_on_cluster:
+        stamp, proof_dir = pipeline_proof.new_proof_dir(desc.name)
+        write_pipeline_dir(files, proof_dir, {})
+        proof, stop = pipeline_proof.run_cluster_proof(record, proof_dir, stamp, project_name=project_name,
+                                                       compute_env=compute_env, timeout_s=proof_timeout_s)
+        if stop:
+            return {**stop, "pipeline": desc.name,
+                    "not_built": f"the proof could not be started on {compute_env}, so nothing was built: this is "
+                                 f"its launch's own answer. Do what it says, then call build_pipeline again"}
+    else:
+        docker_refusal = _ms._check_docker_available()
+        if docker_refusal:
+            return docker_refusal
+        for rec in envs.values():
+            _, stop = _image_ready(rec, "pipeline.proof_image_missing")
+            if stop:
+                return {**stop, "pipeline": desc.name}
+        stop = pipeline_proof.check_preconditions(record)
         if stop:
             return {**stop, "pipeline": desc.name}
-    stop = pipeline_proof.check_preconditions(record)
-    if stop:
-        return {**stop, "pipeline": desc.name}
-
-    # THE PROOF: the directory as generated, written where it runs and run once over the
-    # description's rows. Nothing is under the pipelines zone yet.
-    stamp, proof_dir = pipeline_proof.new_proof_dir(desc.name)
-    write_pipeline_dir(files, proof_dir, {})
-    proof = pipeline_proof.run_proof(record, proof_dir, stamp, timeout_s=proof_timeout_s)
+        stamp, proof_dir = pipeline_proof.new_proof_dir(desc.name)
+        write_pipeline_dir(files, proof_dir, {})
+        proof = pipeline_proof.run_proof(record, proof_dir, stamp, timeout_s=proof_timeout_s)
     records = Path(proof_dir) / proof.run_record
     if proof.verdict != "passed":
         return broke(
@@ -489,19 +681,30 @@ def build_pipeline(description: dict[str, Any],
             error=f"the pipeline did not run clean over the description's rows: {proof.reason}",
             nextflow_error=pipeline_proof.nextflow_error(records),
             tasks=[t.model_dump() for t in proof.tasks if t.status != "COMPLETED" or t.exit != "0"],
-            proof_run=str(records),
-            remedy=(f"fix the description and build again (nothing was written under {out_dir}); "
-                    f"run_command tries one stage's command on its own. The run is kept at {proof.run_dir}: "
-                    f"{proof.run_record}/nextflow.log, and each task's own directory under work/"))
+            proof_run=str(records), proof_on=compute_env if proof.locus == "cluster" else "this machine",
+            **({"job_id": proof.job_id, "run_dir": proof.run_dir} if proof.locus == "cluster" else {}),
+            remedy=_proof_failure(proof, records, out_dir, compute_env))
 
     # THE DIRECTORY, written once: the files the proof ran, with the record, the page and
     # the manifest now carrying the proof, and the run's records beside them.
     record.proof = proof
+    kept = with_proof(files, record)
     try:
-        written = write_pipeline_dir(with_proof(files, record), out_dir, replaceable(out_dir, overwrite=overwrite))
+        written = write_pipeline_dir(kept, out_dir, replaceable(out_dir, overwrite=overwrite))
     except PipelineRefusal as e:
         return refused(e.code, success=False, error=e.error, remedy=e.remedy, pipeline=desc.name)
     pipeline_proof.keep_run_records(proof, proof_dir, out_dir)
+    there = {}
+    if proof.locus == "cluster":
+        # the directory that ran on the cluster says what it proved, like the one kept here
+        stale = pipeline_proof.refresh_cluster_copy(
+            project_name, compute_env, proof.run_dir,
+            {rel: kept[rel] for rel in (RECORD_PATH, PAGE_FILENAME, MANIFEST_PATH)})
+        there = {"job_id": proof.job_id,
+                 "cluster_copy": (f"{proof.run_dir} holds the same files, its record and page now carrying the proof"
+                                  if not stale else
+                                  f"{proof.run_dir} holds the same files, but its record and page are the ones "
+                                  f"written before the proof ran ({stale}); the proven directory is {written['dir']}")}
 
     return proven(
         "pipeline.built", success=True, pipeline=desc.name,
@@ -511,12 +714,15 @@ def build_pipeline(description: dict[str, Any],
              "cluster": f"cd <a copy of it on the cluster> && {RUN_HPC}",
              "with_the_agent": "run_production_pipeline(project, env, pipeline, run_dir, samplesheet=<your csv>)"},
         proof={"verdict": proof.verdict, "reason": proof.reason,
+               "on": compute_env if proof.locus == "cluster" else "this machine", **there,
                "run_record": f"{written['dir']}/{proof.run_record}", "samples": proof.samples,
                "tasks": len(proof.tasks), "duration_s": proof.duration_s,
                "results_dir": f"{proof.run_dir}/results",
                "results": [r.model_dump() for r in proof.results]},
         stages=[{"name": s.name, "scope": s.scope, "command": bound_commands(record, s)[0], "env": s.env_name,
-                 "image_digest": s.image_digest, "sized": s.resources.requested_by == "caller"}
+                 "image_digest": s.image_digest, "sized": s.resources.requested_by == "caller",
+                 "measured": [{"task": t.name, "time": t.realtime, "peak_rss": t.peak_rss}
+                              for t in proof.tasks_of(s.name)]}
                 for s in record.stages],
         params=[{"name": p.name.lower(), "kind": p.value_kind, "default": p.default}
                 for p in record.params if p.kind == "shared"],

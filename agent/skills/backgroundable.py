@@ -78,7 +78,7 @@ _DOC = """
 
 
 def backgroundable(*name_from: str,
-                   preflight: Callable[[], Any] | None = None) -> Callable:
+                   preflight: Callable[..., Any] | None = None) -> Callable:
     """Give a tool a `background: bool = False` flag.
 
     `name_from` names the parameters tried, in order, to build a human-readable
@@ -87,13 +87,15 @@ def backgroundable(*name_from: str,
     They are checked against the real signature AT IMPORT, so a typo is a
     startup error rather than a silently ugly job_id at 3 a.m.
 
-    `preflight` is a zero-arg callable run BEFORE the spawn (background path
-    only); a truthy return is handed straight back to the caller as the tool's
-    result and nothing is detached. Use it for the cheap machine-level checks a
-    tool already makes in its body — docker up, disk free — because a detached
-    run turns an instant, correctly-named refusal into a job that fails minutes
-    later inside a log the agent has to go read. It runs again in the child, as
-    part of the body; these checks are pure reads, so twice is free.
+    `preflight` is a callable run BEFORE the spawn (background path only); a
+    truthy return is handed straight back to the caller as the tool's result and
+    nothing is detached. Use it for the cheap machine-level checks a tool already
+    makes in its body — docker up, disk free — because a detached run turns an
+    instant, correctly-named refusal into a job that fails minutes later inside a
+    log the agent has to go read. It runs again in the child, as part of the
+    body; these checks are pure reads, so twice is free. It takes no argument, or
+    ONE: the call's arguments by name (those the caller passed), for a check that
+    depends on what was asked.
     """
     def deco(fn: Callable) -> Callable:
         sig = inspect.signature(fn)
@@ -112,6 +114,8 @@ def backgroundable(*name_from: str,
                     f"@backgroundable({want!r}) on {fn.__name__}: no such parameter. "
                     f"Choose from {sorted(sig.parameters)}")
 
+        with_args = preflight is not None and bool(inspect.signature(preflight).parameters)
+
         widened = sig.replace(parameters=[
             *sig.parameters.values(),
             inspect.Parameter("background", inspect.Parameter.KEYWORD_ONLY,
@@ -122,13 +126,13 @@ def backgroundable(*name_from: str,
         def wrapper(*a, background: bool = False, **kw):
             if not background:
                 return fn(*a, **kw)
-            if preflight is not None:
-                stop = preflight()
-                if stop:
-                    return stop
             # bind against the ORIGINAL signature: `background` is consumed here
             # and must never reach the args file, or the child would re-detach.
             bound = sig.bind(*a, **kw)
+            if preflight is not None:
+                stop = preflight(dict(bound.arguments)) if with_args else preflight()
+                if stop:
+                    return stop
             return spawn_detached(fn.__name__, dict(bound.arguments), name_from)
 
         # FastMCP builds the published input schema from __signature__ (proven
