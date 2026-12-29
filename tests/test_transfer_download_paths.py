@@ -23,7 +23,7 @@ def test_upload_validator_absolutizes_relative_path(tmp_path, monkeypatch):
     (tmp_path / "sub").mkdir()
     f = tmp_path / "sub" / "art.txt"
     f.write_text("x")
-    p = transfer._validate_local_path_for_upload("sub/art.txt")
+    p = transfer._validate_local_path_for_upload("sub/art.txt", "globus")
     assert p.is_absolute(), f"upload src not absolutized: {p}"
     assert p == f.resolve()
 
@@ -38,7 +38,7 @@ def test_upload_validator_still_rejects_symlink_after_absolutize(tmp_path, monke
     link = tmp_path / "link.txt"
     link.symlink_to(real)
     try:
-        _validate_local_path_for_upload("link.txt")
+        _validate_local_path_for_upload("link.txt", "globus")
         assert False, "symlink should have been rejected"
     except TransferError as e:
         assert "symlink" in str(e)

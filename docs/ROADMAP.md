@@ -107,11 +107,18 @@ consciously waived — scope calls are the user's.
   resolver states the fact and the ride decides, which is the designed behaviour. A
   dedicated refusal state would add a second, name-shaped answer to a question already
   answered by disclosure.
-- **One upload is at most 5 GiB**, a file or a directory's total, on every wire
-  (`transfer._MAX_TRANSFER_BYTES`). The refusal's remedy, a compute node pulling it,
-  works for data with a URL: a larger file that exists only on this machine has no route
-  to a cluster through the agent, and a `.sif` over the limit is refused the same way
-  (`stage_apptainer_image` sends it through `upload`).
+- **Over scp, one upload is at most 5 GiB**, a file or a directory's total
+  (`transfer._MAX_TRANSFER_BYTES`): nothing heavier goes through a head node, a `.sif`
+  included (`stage_apptainer_image` sends it through `upload`). Over Globus size is no
+  limit, and a heavier upload is a background call's. A cluster with no Globus endpoint
+  therefore has one route for larger data, a compute node pulling it from a URL; a larger
+  file that exists only on this machine has none there.
+- **Globus moves data between this machine's endpoint and the cluster's, nothing else.**
+  Data that sits on a third endpoint (a sequencing core's collection, a collaborator's)
+  cannot be pulled onto the cluster through the agent: it is moved there by hand, or
+  fetched by URL where the collection offers one.
+- **A download is not weighed on any wire**: its size is not known before it starts, so
+  results pulled back over scp go through the head node whatever they weigh.
 - The accelerator probe's reach: loader-reachable `libcud*.so` layouts (or a
   *bundled-runtime* state for `accelerator`) — the docker-gated half of
   `tests/test_accelerator_probe_reach.py` fails loudly the moment the probe is widened.

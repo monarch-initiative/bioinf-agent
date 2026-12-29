@@ -111,11 +111,14 @@ def upload(project_name: str,
     Path safety: `remote_abs_path` must be absolute, ≤4096 chars, no
     '..' traversal, no shell metacharacters, no whitespace.
 
-    `local_path`: must exist, be a regular file or a directory of them
-    (symlinks refused anywhere in it), and be under the 5 GiB cap, which
-    applies on every wire. Larger data is pulled by a compute node instead
+    `local_path`: must exist and be a regular file or a directory of them
+    (symlinks refused anywhere in it). Over 5 GiB (a directory's total) it is
+    never sent through a head node: on the `scp_head_node` wire it is refused,
+    and such data goes over Globus or is pulled by a compute node
     (`download_reference_database` with `compute_env`, or
-    `acquire_reference_via_recipe`). A directory moves as one transfer, every
+    `acquire_reference_via_recipe`). On the `globus` wire it is sent whatever
+    its size, by a call started with `background=True`; a call that waits
+    refuses it and says so. A directory moves as one transfer, every
     file checked, and the result adds `files` and `checksums` (a
     `sha256sum -c` list beside the receipt).
 
@@ -525,9 +528,10 @@ def stage_apptainer_image(project_name: str,
 
     Budget for it accordingly: the .sif is built and transferred by US, so a
     multi-GB env costs local disk, local CPU and a real transfer — this is not
-    a cheap one-hop cluster-side pull: start it with `background=True`.
-    Idempotent: re-stages are a no-op when the .sif already exists, so the
-    cost is paid once per (env, digest).
+    a cheap one-hop cluster-side pull: start it with `background=True`. A .sif
+    over 5 GiB is sent by a background call only, and never through a head node
+    (`upload` has the rule). Idempotent: re-stages are a no-op when the .sif
+    already exists, so the cost is paid once per (env, digest).
 
     Where the container artifact lands:
       .sif: `<env.container_upload_target>/<env_name>_<digest>.sif`

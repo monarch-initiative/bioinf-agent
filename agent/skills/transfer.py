@@ -88,7 +88,8 @@ Trust contract
   paths validated BEFORE any subprocess (no metacharacter smuggling)
   remote overwrite refused (the `upload` token = "write NEW files only")
   local overwrite refused on download (no silent clobber)
-  size cap (5 GiB) on every upload, whatever the wire
+  an upload over 5 GiB never goes through the head node, and on another wire
+    is sent by a detached call only
 
 Manifest — every transfer is journaled
 --------------------------------------
@@ -127,10 +128,12 @@ from agent.skills.outcomes import proven, refused, broke, degraded, loop
 # Constants
 # ---------------------------------------------------------------------------
 
-# Upload cap, applied on every wire. Anything larger is pulled by a compute
-# node (download_reference_database with compute_env, acquire_reference_via_recipe)
-# rather than pushed from here; refusing keeps us a good citizen on the shared
-# head node.
+# The weight above which an upload's wire decides. Through the head node (scp)
+# nothing heavier is sent: receiving and hashing it there loads the node every
+# user of the cluster shares. On another wire weight is no limit, the wait is: a
+# call that waits cannot be sure to hash it and see it land before its client's
+# watchdog ends the call, so a heavier upload is a detached call's
+# (`background=True`).
 _MAX_TRANSFER_BYTES: int = 5 * 1024 * 1024 * 1024  # 5 GiB
 
 # A detached transfer (`background=True`) has no stream watchdog over it, so it
@@ -221,10 +224,10 @@ def _validate_remote_abs_path(remote_abs_path: str) -> str:
     return norm
 
 
-def _validate_local_path_for_upload(local_path: str) -> Path:
-    """Source for an upload: must exist, be a regular file or a directory of
-    them (no symlinks anywhere, to defend against redirect attacks), and be
-    under the size cap."""
+def _validate_local_path_for_upload(local_path: str, wire: str) -> Path:
+    """Source for an upload on `wire`: must exist, be a regular file or a
+    directory of them (no symlinks anywhere, to defend against redirect
+    attacks), and weigh no more than this call may send on that wire."""
     if not isinstance(local_path, str) or not local_path:
         raise TransferError(
             f"local_path must be a non-empty string, got {local_path!r}")
@@ -248,12 +251,20 @@ def _validate_local_path_for_upload(local_path: str) -> Path:
         raise TransferError(
             f"local_path {local_path!r} stat failed: {e}") from e
     if sz > _MAX_TRANSFER_BYTES:
-        raise TransferError(
-            f"local_path {local_path!r} is {sz} bytes — exceeds the upload "
-            f"cap of {_MAX_TRANSFER_BYTES} bytes "
-            f"({_MAX_TRANSFER_BYTES // (1024**3)} GiB). Have a compute node pull it "
-            f"instead: download_reference_database(compute_env=…) or "
-            f"acquire_reference_via_recipe.")
+        cap = human_size(_MAX_TRANSFER_BYTES)
+        if wire == "scp_head_node":
+            raise TransferError(
+                f"local_path {local_path!r} is {human_size(sz)}, over the {cap} one upload "
+                f"through a head node may weigh, and this env's uploads go through its head "
+                f"node (data_transfer: scp_head_node). Send it over Globus (type globus in the "
+                f"env's data_transfer block), or have a compute node pull it: "
+                f"download_reference_database(compute_env=…) or acquire_reference_via_recipe.")
+        if not detached():
+            raise TransferError(
+                f"local_path {local_path!r} is {human_size(sz)}, over the {cap} a call that "
+                f"waits is sure to hash and see land before its client stops waiting. Make this "
+                f"call again with background=True: the detached call sends it whatever its size, "
+                f"waits the transfer out and checks what arrived.")
     return p
 
 
@@ -1001,10 +1012,22 @@ def _do_transfer(*, direction: str,
             primitive_name=direction)
         zone = zone_info["zone"]
 
+        # The wire. The provider for an ssh-mode env is created ONCE here and
+        # reused for what an upload may weigh, the transport-specific
+        # no-overwrite check, parent-dir prep, AND the transfer itself — so
+        # the pre-checks don't assume ssh when the wire protocol is Globus (a
+        # Globus transfer makes zero ssh calls). local-mode envs handle byte
+        # movement inline (no provider).
+        provider = None
+        if env_type != "local":
+            from agent.skills import transfer_providers
+            provider = transfer_providers.get_transfer_provider(env)
+        transport_name = "local_copy" if env_type == "local" else provider.name
+
         # 4) Direction-specific local-side checks.
         tree = None    # a directory upload's {relative path: sha256}
         if direction == "upload":
-            lp = _validate_local_path_for_upload(local_path)
+            lp = _validate_local_path_for_upload(local_path, transport_name)
             if lp.is_dir():
                 tree, size_bytes = _scan_tree(lp)
                 local_sha = None
@@ -1015,17 +1038,6 @@ def _do_transfer(*, direction: str,
             lp = _validate_local_path_for_download(local_path)
             size_bytes = 0  # known post-transfer for downloads
             local_sha = None
-
-        # Provider for ssh-mode envs. Created ONCE here and reused for the
-        # transport-specific no-overwrite check, parent-dir prep, AND the
-        # transfer itself — so the pre-checks don't assume ssh when the
-        # wire protocol is Globus (a Globus transfer makes zero ssh calls).
-        # local-mode envs handle byte movement inline (no provider).
-        provider = None
-        if env_type != "local":
-            from agent.skills import transfer_providers
-            provider = transfer_providers.get_transfer_provider(env)
-        transport_name = "local_copy" if env_type == "local" else provider.name
 
         # 5) An earlier transfer to the same place not yet in place (its task's end not
         # seen, or its verified bytes' rename not made) holds it: a second copy would race it.

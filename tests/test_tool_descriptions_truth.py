@@ -37,6 +37,8 @@ def test_patch_pipeline_names_the_keys_it_accepts_and_blocks(descriptions):
 
 
 def test_the_corrected_sentences_stay_corrected(descriptions):
-    assert "no cap" not in descriptions["upload"], "the upload cap applies on every wire"
+    upload = " ".join(descriptions["upload"].split())
+    assert "no cap" not in upload and "never sent through a head node" in upload, \
+        "over 5 GiB an upload is refused on the scp wire and is a background call's on another"
     naming = sorted(n for n, t in descriptions.items() if "compute_env_access" in t)
     assert not naming, f"the loader rejects a compute_env_access key; named by {naming}"
