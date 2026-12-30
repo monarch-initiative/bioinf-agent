@@ -322,17 +322,36 @@ def render_recipe_runner_script(*, name: str, recipe_filename: str,
 
 
 def render_image_recipe(*, command: str, sif: str, env_name: str, digest: str,
-                        apptainer_module: str) -> str:
-    """The recipe for a tool whose data step lives inside its own image: run `command`
-    in the staged .sif with the image's own environment (never the node's), in the
-    acquisition directory, which the image sees at the same path."""
+                        apptainer_module: str, common_data: str) -> str:
+    """The recipe for a step that runs inside a frozen image: run `command` in the staged
+    .sif with the image's own environment (never the node's), in the acquisition
+    directory. Of the cluster's files the image sees two parts, each at its own path:
+    the acquisition directory, which it writes, and the env's common-data zone
+    `common_data`, read-only, so a command reads a reference where a download put it (the
+    FASTA an index is built from) and changes no bundle but its own."""
     load = f"module load {apptainer_module}\n" if apptainer_module else ""
+    zone = shlex.quote(f"{common_data}:{common_data}:ro")
     return (f"#!/usr/bin/env bash\n"
             f"# Runs one command inside the frozen image {env_name} ({digest}), from its staged .sif.\n"
+            f"# The image sees this directory, and the common-data zone around it read-only.\n"
             f"set -euo pipefail\n"
             f"{load}"
-            f'apptainer exec --cleanenv --bind "$PWD" --pwd "$PWD" {shlex.quote(sif)} '
+            f'apptainer exec --cleanenv --bind {zone} --bind "$PWD" --pwd "$PWD" {shlex.quote(sif)} '
             f'bash -c {shlex.quote(command)}\n')
+
+
+def _unseen_by_image(command: str, access: Mapping, env: Mapping, compute_env: str, common_root: str) -> list[str]:
+    """The paths `command` names that a step inside an image cannot see on `compute_env`:
+    those under the env's scratch, container or pipelines zone, or under a directory a
+    project is granted there. A path under the common-data zone is seen (the bundle
+    directory is in it), and any other path is the image's own."""
+    from agent.skills.pipeline_description import paths_under
+    roots = [str((zone(dict(env)) or {}).get("path") or "") for zone in (
+        compute_access.get_agent_scratch_target, compute_access.get_container_upload_target,
+        compute_access.get_agent_pipelines_target)]
+    roots += [str(d.get("path") or "") for project in access.get("projects") or []
+              for d in compute_access.get_project_directories(project, compute_env)]
+    return [p for p in paths_under(command, roots) if not transfer._under(common_root, p)]
 
 
 # ---------------------------------------------------------------------------
@@ -556,6 +575,14 @@ def acquire_via_recipe(*, name: str, recipe_local_path: str = "", compute_env: s
             return refused("acquire.no_container_zone",
                 error=f"compute_env {compute_env!r} declares no container_upload_target, so it "
                       f"holds no staged .sif to run in")
+        unseen = _unseen_by_image(command, access, env, compute_env, common_root)
+        if unseen:
+            return refused("acquire.command_names_unseen_path", acq_dir=acq_dir, paths=unseen[:5],
+                error=f"the command names {unseen[:3]}, which a step inside an image cannot see on "
+                      f"{compute_env}: the image sees its bundle directory {acq_dir} and, read-only, the "
+                      f"common-data zone {common_root}",
+                remedy=f"put the file under {common_root} first (upload it there, or "
+                       f"download_reference_database(…, compute_env={compute_env!r})), then name it by that path")
         sif = stage_apptainer.sif_remote_path(env, record, freeze_request_key)
         staged = stage_apptainer._remote_sif_exists(env, sif)
         if staged is None:
@@ -577,7 +604,7 @@ def acquire_via_recipe(*, name: str, recipe_local_path: str = "", compute_env: s
         env_name = record.get("name") or freeze_request_key.split("|", 1)[0]
         recipe_filename = "run_in_image.sh"
         recipe_text = render_image_recipe(command=command, sif=sif, env_name=env_name, digest=digest,
-                                          apptainer_module=module)
+                                          apptainer_module=module, common_data=common_root)
         image = {"request_key": freeze_request_key, "env": env_name, "digest": digest, "command": command}
         description = description or f"Reference data produced by `{command}` inside {env_name} ({digest})"
         bundle_version = bundle_version or f"image:{env_name}@{digest}"

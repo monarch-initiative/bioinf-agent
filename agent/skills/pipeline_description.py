@@ -60,7 +60,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
-from typing import Any, Literal, Mapping, Optional, Union
+from typing import Any, Iterable, Literal, Mapping, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -277,8 +277,15 @@ def machine_paths_in(command: str) -> list[str]:
             roots.append(str(fn()).rstrip("/"))
         except Exception:
             pass
+    return paths_under(command, roots)
+
+
+def paths_under(command: str, roots: Iterable[str]) -> list[str]:
+    """The absolute paths a command names that lie under one of `roots`, each once, in
+    the order the command names them."""
+    under = [r.rstrip("/") for r in roots if r and r.rstrip("/")]
     return [tok for tok in dict.fromkeys(_ABS_PATH_RE.findall(command))
-            if any(tok == r or tok.startswith(r + "/") for r in roots if r)]
+            if any(tok == r or tok.startswith(r + "/") for r in under)]
 
 
 def check(desc: PipelineDescription) -> list[str]:

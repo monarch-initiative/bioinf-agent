@@ -204,11 +204,19 @@ def acquire_reference_via_recipe(
     carry its version). Lands in `<common_data>/<name>/` by default (`remote_dir`
     overrides, must stay under common_data).
 
-    A tool whose data step ships INSIDE its own image (a setup script in the
-    container, not a script in its repo) takes `freeze_request_key` + `command`
-    instead of `recipe_path`: the recipe is then `command` run in that frozen
-    env's staged .sif (stage_apptainer_image first), in the bundle directory.
-    Every produced file is hashed, at any depth.
+    A step that runs INSIDE a frozen image takes `freeze_request_key` + `command`
+    instead of `recipe_path`: a tool's own setup script in its container, or a
+    reference BUILT from a file already on the cluster (an aligner index:
+    `command="bwa index -p chr22 <common_data>/chr22_hg38/chr22.fa.gz"`). The
+    recipe is then `command` run in that frozen env's staged .sif
+    (stage_apptainer_image first), in the bundle directory. Of the cluster's
+    files the image sees the bundle directory, which it writes, and the env's
+    common-data zone, read-only: a file the command reads is named by its path
+    in that zone, fetched there (`download_reference_database(…, compute_env=…)`)
+    or uploaded there first. A command naming a path under the scratch,
+    container or pipelines zone or a project directory is refused
+    (`acquire.command_names_unseen_path`): the image cannot see it. Every
+    produced file is hashed, at any depth.
     """
     if not (name or "").strip() or not (compute_env or "").strip():
         return refused("data.recipe_missing_args", success=False,

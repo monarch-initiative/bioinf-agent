@@ -313,12 +313,18 @@ class TestRecipeRunner:
 class TestDataStepInsideTheImage:
     KEY = "monarch-phenologs=0.3.0|linux/amd64|none"
 
-    def _call(self, monkeypatch, *, staged=True, **kw):
+    def _call(self, monkeypatch, *, staged=True, granted="/proj/lab", **kw):
         from agent.skills import stage_apptainer, transfer, submit_workflow
-        access = {**_FAKE_ACCESS, "compute_envs": [{**_FAKE_ACCESS["compute_envs"][0],
-                                                    "apptainer_module": "apptainer/1.5.0",
-                                                    "container_upload_target": {"path": "/work/containers",
-                                                                                "permissions": ["upload"]}}]}
+        zone = {"permissions": ["file_name_only", "upload", "download", "exec"]}
+        access = {"compute_envs": [{**_FAKE_ACCESS["compute_envs"][0],
+                                    "apptainer_module": "apptainer/1.5.0",
+                                    "agent_scratch_target": {"path": "/work/scratch", **zone},
+                                    "agent_pipelines_target": {"path": "/work/pipelines", **zone},
+                                    "container_upload_target": {"path": "/work/containers",
+                                                                "permissions": ["upload"]}}],
+                  "projects": [{"name": "lab", "compute_env_access": [
+                      {"compute_env": "hpc", "directories": [{"path": granted, "permissions": ["upload"]}]},
+                      {"compute_env": "other", "directories": [{"path": "/elsewhere", "permissions": ["upload"]}]}]}]}
         monkeypatch.setattr(compute_access, "load_access", lambda *_a, **_k: access)
         monkeypatch.setattr(stage_apptainer, "_remote_sif_exists", lambda env, sif, **k: staged)
         sent = {}
@@ -342,7 +348,8 @@ class TestDataStepInsideTheImage:
         assert r["outcome"] == "proven" and r["recipe"] == "run_in_image.sh", r
         recipe = sent["/work/common/kg_2026/run_in_image.sh"]
         assert "module load apptainer/1.5.0\n" in recipe
-        assert "apptainer exec --cleanenv --bind \"$PWD\" --pwd \"$PWD\" /work/containers/monarch_phenologs_b8b8b8b8b8b8.sif " in recipe
+        assert ("apptainer exec --cleanenv --bind /work/common:/work/common:ro --bind \"$PWD\" --pwd \"$PWD\" "
+                "/work/containers/monarch_phenologs_b8b8b8b8b8b8.sif ") in recipe
         assert r["image"]["digest"] == "sha256:" + "b8" * 32 and "01_download_and_setup.py" in r["note"]
         assert "'python /app/python/01_download_and_setup.py -p . -gv 2026-03-06'" in recipe
 
@@ -355,3 +362,36 @@ class TestDataStepInsideTheImage:
         assert r["code"] == "acquire.recipe_or_image"
         r, _ = self._call(monkeypatch, freeze_request_key=self.KEY, command="true", remote_dir="/work/common")
         assert r["code"] == "acquire.remote_dir_outside_common_data", "never the zone root itself"
+
+    def test_a_reference_is_built_from_a_file_where_a_download_put_it(self, monkeypatch):
+        """The image sees the common-data zone read-only, so a command names the file it
+        builds from by its path there; a path in the image itself is the image's own."""
+        r, sent = self._call(monkeypatch, freeze_request_key=self.KEY,
+                             command="bwa index -p chr22 /work/common/chr22_hg38/chr22.fa.gz && ls /opt/tool/db")
+        assert r["outcome"] == "proven", r
+        assert "'bwa index -p chr22 /work/common/chr22_hg38/chr22.fa.gz && ls /opt/tool/db'" \
+            in sent["/work/common/kg_2026/run_in_image.sh"]
+
+    def test_a_path_is_under_a_zone_by_whole_directory_names(self, monkeypatch):
+        """`/work/scratch_old` is not in the scratch zone `/work/scratch`; and a file in the
+        common-data zone is seen whatever else is granted around it."""
+        r, _ = self._call(monkeypatch, freeze_request_key=self.KEY, command="ls /work/scratch_old/x /work/commons/y")
+        assert r["outcome"] == "proven", r
+        r, _ = self._call(monkeypatch, granted="/work", freeze_request_key=self.KEY,
+                          command="bwa index -p chr22 /work/common/chr22_hg38/chr22.fa.gz")
+        assert r["outcome"] == "proven", "the project's directory holds the zone; the zone is still seen"
+        r, _ = self._call(monkeypatch, granted="/work", freeze_request_key=self.KEY, command="ls /work/other/x")
+        assert r["code"] == "acquire.command_names_unseen_path" and r["paths"] == ["/work/other/x"], r
+
+    @pytest.mark.parametrize("path", ["/work/scratch/lab/assembly.fa", "/work/pipelines/run1/results/x.fa",
+                                      "/work/containers/tool.sif", "/proj/lab/assembly.fa"],
+                             ids=["scratch", "pipelines", "containers", "a_project_directory"])
+    def test_a_command_naming_a_file_the_image_cannot_see_is_refused_before_anything_is_sent(self, monkeypatch, path):
+        r, sent = self._call(monkeypatch, freeze_request_key=self.KEY, command=f"bwa index -p chr22 {path}")
+        assert (r["outcome"], r["code"]) == ("refused", "acquire.command_names_unseen_path"), r
+        assert r["paths"] == [path] and path in r["error"] and "/work/common" in r["remedy"], r
+        assert sent == {}, "nothing was sent and no job was submitted"
+
+    def test_a_directory_granted_on_another_env_is_no_reason_to_refuse(self, monkeypatch):
+        r, _ = self._call(monkeypatch, freeze_request_key=self.KEY, command="ls /elsewhere/x")
+        assert r["outcome"] == "proven", r
