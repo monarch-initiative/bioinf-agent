@@ -655,11 +655,8 @@ class GlobusProvider(TransferProvider):
                 f"{e.timeout}s",
                 provider=self.name)
         if res.returncode != 0:
-            return broke("transfer.globus_ls_failed", error=
-                f"`globus stat` no-overwrite check failed "
-                f"(rc={res.returncode}): "
-                f"{(res.stderr or '').strip()[:300]}",
-                provider=self.name)
+            return self._cli_failed("transfer.globus_ls_failed",
+                                    "`globus stat` no-overwrite check failed", res)
         try:
             payload = _json.loads(res.stdout or "{}")
         except _json.JSONDecodeError as e:
@@ -697,9 +694,8 @@ class GlobusProvider(TransferProvider):
                          error=f"`globus rename` to {dst} did not answer within {timeout}s; "
                                f"it may have been made")
         if res.returncode != 0:
-            return broke("transfer.globus_rename_failed", provider=self.name, partial_path=src,
-                         error=f"`globus rename` to {dst} failed (rc={res.returncode}): "
-                               f"{(res.stderr or '').strip()[:300]}")
+            return self._cli_failed("transfer.globus_rename_failed", f"`globus rename` to {dst} failed",
+                                    res, partial_path=src)
         return {"renamed_to": dst}
 
     def _stopped(self, out: dict, task_id: str) -> dict:
@@ -918,13 +914,8 @@ class GlobusProvider(TransferProvider):
                 provider=self.name)
 
         if res.returncode != 0:
-            return broke("transfer.globus_submit_failed",
-                error=
-                    f"`globus transfer` exited {res.returncode}: "
-                    f"{(res.stderr or '').strip()[:500]}",
-                provider=self.name,
-                hint=    self._submit_hint(res),
-            )
+            return self._cli_failed("transfer.globus_submit_failed", "`globus transfer` failed", res,
+                                    hint=self._path_hint(res))
 
         try:
             payload = _json.loads(res.stdout or "{}")
@@ -964,12 +955,7 @@ class GlobusProvider(TransferProvider):
                 f"`globus task show {task_id}` timed out after {e.timeout}s",
                 provider=self.name)
         if res.returncode != 0:
-            return broke("transfer.globus_show_failed",
-                error=
-                    f"`globus task show {task_id}` exited {res.returncode}: "
-                    f"{(res.stderr or '').strip()[:500]}",
-                provider=self.name,
-            )
+            return self._cli_failed("transfer.globus_show_failed", f"`globus task show {task_id}` failed", res)
         try:
             return _json.loads(res.stdout or "{}")
         except _json.JSONDecodeError as e:
@@ -1012,9 +998,8 @@ class GlobusProvider(TransferProvider):
                 f"`globus task event-list {task_id}` timed out after "
                 f"{e.timeout}s")
         if res.returncode != 0:
-            return broke("transfer.globus_events_failed", error=
-                f"`globus task event-list {task_id}` exited "
-                f"{res.returncode}: {(res.stderr or '').strip()[:300]}")
+            return self._cli_failed("transfer.globus_events_failed",
+                                    f"`globus task event-list {task_id}` failed", res)
         try:
             payload = _json.loads(res.stdout or "{}")
         except _json.JSONDecodeError as e:
@@ -1246,9 +1231,32 @@ class GlobusProvider(TransferProvider):
             "hint": "PERMISSION_DENIED (unclassified — see event-list)",
         })
 
+    def _cli_failed(self, code: str, what: str, res: subprocess.CompletedProcess, *,
+                    hint: Optional[str] = None, **fields) -> dict:
+        """A `globus` command that exited non-zero, as an answer. The CLI says why in a
+        JSON object, kept here only in part. When it says the user's own login stands
+        in the way, the command that puts that right LEADS the error, so every caller
+        that hands the error on hands the remedy on with it."""
+        login = self._login_hint(res)
+        lead = f"{login[:1].upper()}{login[1:]}. " if login else ""
+        return broke(code, provider=self.name, **_hint(login or hint), **fields,
+                     error=f"{lead}{what} (rc={res.returncode}): {(res.stderr or '').strip()[:500]}")
+
     @staticmethod
-    def _submit_hint(res: subprocess.CompletedProcess) -> Optional[str]:
-        """Translate common globus-cli error patterns to actionable hints."""
+    def _path_hint(res: subprocess.CompletedProcess) -> Optional[str]:
+        """What to check when a submission names a path the service cannot reach."""
+        msg_l = ((res.stderr or "") + " " + (res.stdout or "")).lower()
+        if "no such file or directory" in msg_l or "not found" in msg_l:
+            return ("source path or destination is unreachable — check "
+                    "the path is correct + (for local endpoints) inside "
+                    "the folder Globus Connect Personal serves")
+        return None
+
+    @staticmethod
+    def _login_hint(res: subprocess.CompletedProcess) -> Optional[str]:
+        """The command that puts the user's Globus login right, when a failed command's
+        own words say the login is the cause: a session too old for the endpoint, no
+        login at all, an endpoint to activate, a consent to give."""
         msg = (res.stderr or "") + " " + (res.stdout or "")
         msg_l = msg.lower()
         # A collection that requires a recent login with a given identity answers with
@@ -1273,10 +1281,6 @@ class GlobusProvider(TransferProvider):
         if "consent required" in msg_l:
             return ("missing OAuth consent — run "
                     "`globus session consent <scope>`")
-        if "no such file or directory" in msg_l or "not found" in msg_l:
-            return ("source path or destination is unreachable — check "
-                    "the path is correct + (for local endpoints) inside "
-                    "the folder Globus Connect Personal serves")
         return None
 
 

@@ -391,6 +391,30 @@ def _globus_download(calls: list, state: dict):
 
 class TestGlobus:
     @pytest.mark.integration
+    def test_an_upload_stopped_by_a_login_too_old_says_what_renews_it_and_sends_nothing(
+            self, tmp_path, monkeypatch):
+        calls: list = []
+
+        def fake_run(argv, *a, **kw):
+            calls.append(argv)
+            return MagicMock(returncode=1, stdout="", stderr=json.dumps({
+                "authorization_parameters": {
+                    "session_message": "Session reauthentication required (Globus Transfer)",
+                    "session_required_single_domain": ["example.edu"]},
+                "code": "EndpointPermissionDenied", "message": "m" * 900}, indent=2))
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        src = tmp_path / "big.sif"
+        src.write_bytes(b"x" * 64)
+
+        out = transfer.upload("demo_project", "hpc", str(src), "/w/scratch/demo_project/big.sif",
+                              access_path=str(_globus_access(tmp_path)))
+        assert out["outcome"] == "broke", out
+        assert out["error"].startswith("The endpoint requires a recent login with your example.edu "
+                                       "identity — run `globus session update example.edu` (browser), "
+                                       "then retry. `globus stat` no-overwrite check failed"), out["error"]
+        assert [c[:2] for c in calls] == [["globus", "stat"]], "nothing was submitted"
+
+    @pytest.mark.integration
     def test_past_the_wait_cap_the_receipt_says_still_running_and_the_status_call_finishes_it(
             self, tmp_path, monkeypatch):
         clock = {"t": 0.0, "done": False}

@@ -732,6 +732,43 @@ class TestCliMissing:
         assert out["hint"] == ("the endpoint requires a recent login with your example.edu identity — "
                                "run `globus session update example.edu` (browser), then retry")
 
+    @pytest.mark.integration
+    @pytest.mark.parametrize("call", [
+        lambda p: p.remote_exists(env=_env_ssh(), abs_remote_path="/work/u/x.sif", timeout=30),
+        lambda p: p.rename("/work/u/.x.sif.partial", "/work/u/x.sif", timeout=30),
+        lambda p: p._task_show(_TASK_ID, timeout=30),
+        lambda p: p._fetch_task_events(_TASK_ID, timeout=30),
+        lambda p: p._submit_transfer(src_ep=_LOCAL_EP, src_path="/a/x.sif", dst_ep=_REMOTE_EP,
+                                     dst_path="/work/u/.x.sif.partial", label="l", timeout=30),
+    ], ids=["stat", "rename", "task_show", "event_list", "transfer"])
+    def test_a_login_too_old_leads_every_failed_command_with_the_command_that_renews_it(
+            self, monkeypatch, call):
+        """The first Globus command of an upload is the no-overwrite check, not the
+        submission. With a login older than the endpoint accepts it answered with the
+        first 300 characters of a JSON object, which end before anything a person can
+        act on: the remedy leads now, whichever command met the stale login."""
+        blob = ('{\n  "authorization_parameters": {\n    "session_message": '
+                '"Session reauthentication required (Globus Transfer)",\n'
+                '    "session_required_identities": [],\n    "session_required_mfa": false,\n'
+                '    "session_required_single_domain": [\n      "example.edu"\n    ]\n  },\n'
+                '  "code": "EndpointPermissionDenied",\n  "message": "' + "m" * 900 + '"\n}')
+        monkeypatch.setattr(subprocess, "run",
+                            lambda *a, **kw: MagicMock(returncode=1, stdout="", stderr=blob))
+        out = call(_provider())
+        remedy = ("the endpoint requires a recent login with your example.edu identity — "
+                  "run `globus session update example.edu` (browser), then retry")
+        assert out["outcome"] == "broke" and out["hint"] == remedy, out
+        assert out["error"].startswith(f"T{remedy[1:]}. `globus "), out["error"]
+        assert "(rc=1): {" in out["error"], "what the CLI said still follows"
+
+    @pytest.mark.integration
+    def test_a_failure_that_is_not_the_login_leads_with_nothing(self, monkeypatch):
+        monkeypatch.setattr(subprocess, "run", lambda *a, **kw: MagicMock(
+            returncode=1, stdout="", stderr="GlobusAPIError: 502 Bad Gateway"))
+        out = _provider().remote_exists(env=_env_ssh(), abs_remote_path="/work/u/x.sif", timeout=30)
+        assert out["error"] == ("`globus stat` no-overwrite check failed (rc=1): "
+                                "GlobusAPIError: 502 Bad Gateway") and "hint" not in out
+
 
 # ===========================================================================
 # globus_task_status — the public poll primitive. Its task_ids come from the
