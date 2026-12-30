@@ -389,7 +389,7 @@ def _validate_project(proj: object, idx: int, project_names: set[str],
     name = proj.get("name")
     if not isinstance(name, str) or not name:
         raise ConfigError(f"{path}: projects[{idx}].name must be a non-empty string")
-    if not PROJECT_NAME_RE.match(name):
+    if not PROJECT_NAME_RE.fullmatch(name):
         bad = sorted({ch for ch in name if not re.match(r"[A-Za-z0-9._-]", ch)})
         detail = (f"has illegal character(s) {bad!r}" if bad
                   else f"may not start with {name[0]!r}")

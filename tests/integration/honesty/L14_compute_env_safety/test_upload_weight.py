@@ -98,8 +98,9 @@ class TestOnGlobus:
                               access_path=str(_globus_access(tmp_path)))
         assert (out["outcome"], out["provider"]) == ("proven", "globus"), out
         assert seen["hashed"] == ["reads.bin"]
-        assert [c[:2] for c in seen["ran"]] == [["globus", "stat"], ["globus", "transfer"],
-                                               ["globus", "task"], ["globus", "rename"]]
+        assert [c[:2] for c in seen["ran"]] == [["globus", "stat"], ["globus", "endpoint"],
+                                               ["globus", "transfer"], ["globus", "task"],
+                                               ["globus", "rename"]]
 
 
 class TestALocalCopy:

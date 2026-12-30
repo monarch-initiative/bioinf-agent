@@ -220,7 +220,7 @@ def _parse_sinfo_output(text: str) -> list[dict]:
         # `%P` marks the cluster default with a trailing `*`.
         is_default = name.endswith("*")
         name = name.rstrip("*")
-        if not SAFE_PATTERN_CHARS_RE.match(name):
+        if not SAFE_PATTERN_CHARS_RE.fullmatch(name):
             continue
         gres = row["gres"]
         gpus = _parse_gres_gpus(gres)

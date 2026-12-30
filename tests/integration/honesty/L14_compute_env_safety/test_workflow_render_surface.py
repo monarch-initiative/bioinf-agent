@@ -53,6 +53,7 @@ class TestSbatchHeader:
                 "#SBATCH --cpus-per-task=2",
                 "#SBATCH --output=%x-%j.out",
                 "#SBATCH --error=%x-%j.err",
+                "#SBATCH --no-requeue",
         ]:
             assert line in sh, f"missing SBATCH directive: {line!r}"
         # No --partition for a CPU job (the cluster default), no --account unless set.

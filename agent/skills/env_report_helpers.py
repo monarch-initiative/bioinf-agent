@@ -206,7 +206,7 @@ def split_spec(tok: str) -> tuple[str, str]:
     """`samtools=1.21` → ('samtools', '1.21'); `notebook<7` → ('notebook', '<7');
     `fastqc` → ('fastqc', ''). An equality operator is dropped (a pin is a pin); any
     other operator stays on the version, because `<7` and `7` are different asks."""
-    m = _SPEC_RE.match((tok or "").strip())
+    m = _SPEC_RE.fullmatch((tok or "").strip())
     if not m or not m.group("name"):
         return (tok or "").strip(), ""
     op, ver = m.group("op") or "", m.group("ver").strip()
@@ -255,7 +255,7 @@ def constraint_holds(requested: str, installed: str) -> Optional[bool]:
     `~=1.4`). None when `requested` is not a constraint, or either side carries no
     numeric version to compare — a verdict is never read off a value that could not
     be parsed."""
-    m = _CONSTRAINT_RE.match((requested or "").strip())
+    m = _CONSTRAINT_RE.fullmatch((requested or "").strip())
     if not m:
         return None
     op, want = m.group(1), _version_tuple(m.group(2))

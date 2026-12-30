@@ -102,7 +102,7 @@ def _repo_needles(known_repo: str) -> list[str]:
         owner, repo = bare.group(1).lower(), re.sub(r"[.]git$", "", bare.group(2)).lower()
         return [f"github.com/{owner}/{repo}", f"{owner}.github.io/{repo}"]
     body = re.sub(r"^[a-z+]+://", "", s.lower())              # https://host/path -> host/path
-    ssh = re.match(r"^[^@/]+@([^:/]+):(.+)$", body)             # user@host:path  -> host/path
+    ssh = re.fullmatch(r"^[^@/]+@([^:/]+):(.+)$", body)             # user@host:path  -> host/path
     if ssh:
         body = f"{ssh.group(1)}/{ssh.group(2)}"
     body = re.sub(r"[.]git$", "", body.rstrip("/"))

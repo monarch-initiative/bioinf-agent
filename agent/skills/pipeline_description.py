@@ -239,7 +239,7 @@ def _companions(base: str, with_: list[Companion], where: str, problems: list[st
                 problems.append(f"{where}: `with` takes an ending to append (\".fai\") or one "
                                 f"{{old ending: new ending}} pair per entry, got {entry!r}")
             continue
-        if not rule.add or "/" in rule.add or "/" in rule.strip or not VALUE_RE.match(rule.add + rule.strip):
+        if not rule.add or "/" in rule.add or "/" in rule.strip or not VALUE_RE.fullmatch(rule.add + rule.strip):
             if endings:
                 problems.append(f"{where}: `with` entry {entry!r} is not a file-name ending")
             continue
@@ -287,7 +287,7 @@ def check(desc: PipelineDescription) -> list[str]:
     problems: list[str] = []
 
     def name_ok(what: str, name: str) -> bool:
-        if not NAME_RE.match(name):
+        if not NAME_RE.fullmatch(name):
             problems.append(f"{what} {name!r}: names are lower case, start with a letter and use only "
                             f"letters, digits and `_`")
             return False
@@ -297,7 +297,7 @@ def check(desc: PipelineDescription) -> list[str]:
             return False
         return True
 
-    if not NAME_RE.match(desc.name) or len(desc.name) > 64:
+    if not NAME_RE.fullmatch(desc.name) or len(desc.name) > 64:
         problems.append(f"name {desc.name!r}: lower case, starting with a letter, letters digits and `_`, at most "
                         f"64 characters (it names the directory and the cluster job)")
 
@@ -328,18 +328,18 @@ def check(desc: PipelineDescription) -> list[str]:
                 problems.append(f"samples.rows[{n}].{key}: {cell!r} holds a comma, quote, line break or outer "
                                 f"space, which samples.csv cannot carry")
             elif key == "sample":
-                if not SAMPLE_RE.match(cell):
+                if not SAMPLE_RE.fullmatch(cell):
                     problems.append(f"samples.rows[{n}].sample: {cell!r} must start with a letter or digit and "
                                     f"use only letters, digits, `.`, `_`, `-`")
                 if cell in seen_samples:
                     problems.append(f"samples.rows[{n}].sample: {cell!r} names two rows")
                 seen_samples.add(cell)
             elif key in columns and columns[key].kind == "file":
-                if not _ABS_SAFE_PATH_RE.match(cell):
+                if not _ABS_SAFE_PATH_RE.fullmatch(cell):
                     problems.append(f"samples.rows[{n}].{key}: {cell!r} is not {_PATH_RULE}")
                 else:
                     _companions(cell, columns[key].with_, f"samples.rows[{n}].{key}", problems, endings=False)
-            elif key in columns and columns[key].kind == "value" and not VALUE_RE.match(cell):
+            elif key in columns and columns[key].kind == "value" and not VALUE_RE.fullmatch(cell):
                 problems.append(f"samples.rows[{n}].{key}: {cell!r} is pasted into a command; use letters, "
                                 f"digits and `_./+:,=@%-` only")
 
@@ -357,7 +357,7 @@ def check(desc: PipelineDescription) -> list[str]:
             problems.append(f"param {name}: `with` names files beside a `file`")
         if kind in ("file", "prefix"):
             path = getattr(p, kind)
-            if not _ABS_SAFE_PATH_RE.match(path):
+            if not _ABS_SAFE_PATH_RE.fullmatch(path):
                 problems.append(f"param {name}: {path!r} is not {_PATH_RULE}")
             _companions(path, p.with_, f"param {name}", problems)
         elif kind == "value":
@@ -365,18 +365,18 @@ def check(desc: PipelineDescription) -> list[str]:
             if text is None:
                 problems.append(f"param {name}: {p.value!r} was read as a {type(p.value).__name__}; put the "
                                 f"text in quotes so the command gets what you wrote")
-            elif not VALUE_RE.match(text):
+            elif not VALUE_RE.fullmatch(text):
                 problems.append(f"param {name}: {text!r} is pasted into a command; use letters, digits and "
                                 f"`_./+:,=@%-` only (longer text belongs in a file the command reads)")
         elif isinstance(p.script, str):
             if not p.script.startswith("/"):
                 problems.append(f"param {name}: script {p.script!r} is not an absolute path; or give "
                                 f"{{script: {{name: <file name>, text: <the script>}}}}")
-            elif not SCRIPT_NAME_RE.match(PurePosixPath(p.script).name):
+            elif not SCRIPT_NAME_RE.fullmatch(PurePosixPath(p.script).name):
                 problems.append(f"param {name}: the script's file name {PurePosixPath(p.script).name!r} must use "
                                 f"only letters, digits, `_`, `.`, `-`")
         else:
-            if not SCRIPT_NAME_RE.match(p.script.name):
+            if not SCRIPT_NAME_RE.fullmatch(p.script.name):
                 problems.append(f"param {name}: script name {p.script.name!r} must be a bare file name of "
                                 f"letters, digits, `_`, `.`, `-`")
             if len(p.script.text.encode("utf-8")) > SCRIPT_CAP_BYTES:
@@ -483,7 +483,7 @@ def check(desc: PipelineDescription) -> list[str]:
                 problems.append(f"{where} output {oname}: no file named")
             for f in files:
                 internal = REF_RE.sub(lambda m: "{" + m.group(1).upper() + "}", f)
-                if not f or "/" in f or not ARTIFACT_RE.match(internal) or internal in (".", ".."):
+                if not f or "/" in f or not ARTIFACT_RE.fullmatch(internal) or internal in (".", ".."):
                     problems.append(f"{where} output {oname}: {f!r} must be a bare file name in the stage's "
                                     f"working directory (letters, digits, `_.-`, `*` or `?` for a pattern, "
                                     f"placeholders)")
@@ -514,9 +514,9 @@ def check(desc: PipelineDescription) -> list[str]:
             problems.append(f"{where}: cpus must be 1 or more")
         if st.gpus is not None and st.gpus < 0:
             problems.append(f"{where}: gpus cannot be negative")
-        if st.mem is not None and not _MEM_RE.match(st.mem):
+        if st.mem is not None and not _MEM_RE.fullmatch(st.mem):
             problems.append(f"{where}: mem {st.mem!r} must look like 8G or 12000M")
-        if st.time is not None and not _TIME_RE.match(st.time):
+        if st.time is not None and not _TIME_RE.fullmatch(st.time):
             problems.append(f"{where}: time {st.time!r} must look like HH:MM:SS or D-HH:MM:SS")
         # A stage whose name is refused still counts as one the later stages can read: the
         # name is its one problem, and a read of it is checked like any other read.

@@ -78,6 +78,61 @@ def _fake_run_submit_then_succeeded(captured):
     return fake_run
 
 
+class TestThisMachinesEndpoint:
+    """Globus accepts a task for an endpoint that is not connected and lets it wait, so
+    the endpoint on this machine is asked before anything is submitted."""
+
+    def _transfer(self, tmp_path, direction):
+        f = tmp_path / "x.txt"
+        f.write_text("hi")
+        if direction == "upload":
+            return _provider().upload_one(env=_env_ssh(), local_path=f, abs_remote_path="/work/u/x.txt",
+                                          local_sha256="0" * 64, timeout=60)
+        return _provider().download_one(env=_env_ssh(), abs_remote_path="/work/u/in.bam",
+                                        local_path=tmp_path / "in.bam", timeout=60)
+
+    @pytest.mark.integration
+    @pytest.mark.parametrize("direction", ["upload", "download"])
+    @pytest.mark.parametrize("answer, word", [
+        ('{"gcp_connected": false, "gcp_paused": false}', "is not connected"),
+        ('{"gcp_connected": true, "gcp_paused": true}', "is paused"),
+    ])
+    def test_nothing_is_submitted_while_it_is_down(self, monkeypatch, tmp_path, direction, answer, word):
+        ran = []
+
+        def fake_run(argv, *a, **kw):
+            ran.append(argv)
+            return MagicMock(returncode=0, stderr="", stdout=answer)
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        out = self._transfer(tmp_path, direction)
+        assert (out["outcome"], out["code"]) == ("broke", "transfer.globus_local_endpoint_down"), out
+        assert f"Globus Connect Personal on this machine (endpoint 'my-laptop') {word}" in out["error"]
+        assert out["error"].endswith("then retry. Nothing was submitted.")
+        assert ran == [["globus", "endpoint", "show", _LOCAL_EP, "--format", "json"]]
+
+    @pytest.mark.integration
+    @pytest.mark.parametrize("returncode, answer", [
+        (0, '{"gcp_connected": true, "gcp_paused": false}'),
+        (0, '{"gcp_connected": null, "gcp_paused": null}'),
+        (0, "not json"),
+        (0, "[]"),
+        (1, '{"gcp_connected": false}'),
+    ], ids=["connected", "another kind of endpoint", "not json", "not an object", "the command failed"])
+    def test_any_other_answer_lets_the_transfer_go(self, monkeypatch, tmp_path, returncode, answer):
+        captured = []
+        rest = _fake_run_submit_then_succeeded(captured)
+
+        def fake_run(argv, *a, **kw):
+            if argv[1] != "endpoint":
+                return rest(argv, *a, **kw)
+            captured.append(argv)
+            return MagicMock(returncode=returncode, stderr="", stdout=answer)
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        out = self._transfer(tmp_path, "upload")
+        assert "error" not in out, out
+        assert [c[1] for c in captured] == ["endpoint", "transfer", "task", "rename"]
+
+
 class TestSubmitArgvShape:
     @pytest.mark.integration
     def test_upload_argv_is_local_to_remote(self, monkeypatch, tmp_path):
@@ -89,8 +144,8 @@ class TestSubmitArgvShape:
             env=_env_ssh(), local_path=f, abs_remote_path="/work/u/x.txt",
             local_sha256="0"*64, timeout=60)
         assert "error" not in out, out
-        assert captured, "no subprocess call recorded"
-        argv = captured[0]
+        assert captured[0][:3] == ["globus", "endpoint", "show"], "this machine's endpoint is asked first"
+        argv = captured[1]
         # argv[0] is `globus`, argv[1] is `transfer`
         assert argv[0] == "globus"
         assert argv[1] == "transfer"
@@ -122,7 +177,7 @@ class TestSubmitArgvShape:
             env=_env_ssh(), abs_remote_path="/work/u/in.bam",
             local_path=out_path, timeout=60)
         assert "error" not in out, out
-        argv = captured[0]
+        argv = captured[1]                      # after the look at this machine's endpoint
         # Source is REMOTE, destination is LOCAL — under the partial name, put in
         # place once the task SUCCEEDED and what landed was read.
         assert argv[2] == f"{_REMOTE_EP}:/work/u/in.bam"

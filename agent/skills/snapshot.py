@@ -139,20 +139,30 @@ def _ssh_remote_cmd(path: str) -> str:
             f"-printf {shlex.quote(_FIND_PRINTF)}")
 
 
+#: How long a recursive walk runs where the files are before it stops and says so,
+#: under the stream watchdog. A walk the caller has stopped waiting for would otherwise
+#: go on reading the tree on the login node.
+_WALK_S = 480
+
+
 def _ssh_remote_cmd_deep(path: str, name_glob: Optional[str],
                          max_entries: int) -> str:
     """The deep-mode remote command: recursive find, optional basename glob,
     capped by `head`. Pinned by a test, like the overview shape.
 
     The cap asks for ONE MORE line than the caller's limit — seeing cap+1
-    lines is how truncation is DETECTED rather than guessed. `head` closing
-    the pipe makes the pipeline's status head's (0), so a capped run is not
-    mistaken for a find failure. path and glob are shlex.quote'd; the cap is
-    an int by the time it is interpolated (validated at the entry point)."""
+    lines is how truncation is DETECTED rather than guessed. The command's
+    status is the walk's own, except that a walk `head` ended by closing the
+    pipe (141, the cap) is a success: so a walk `timeout` stopped at `_WALK_S`
+    (124) or one that could not read everything never reads as whole. path and
+    glob are shlex.quote'd; the cap is an int by the time it is interpolated
+    (validated at the entry point)."""
     q = shlex.quote(path)
     glob_part = f"-name {shlex.quote(name_glob)} " if name_glob else ""
-    return (f"find {q} '(' -type f -o -type d ')' {glob_part}"
-            f"-printf {shlex.quote(_FIND_PRINTF)} | head -n {int(max_entries) + 1}")
+    walk = (f"timeout {_WALK_S} find {q} '(' -type f -o -type d ')' {glob_part}"
+            f"-printf {shlex.quote(_FIND_PRINTF)} | head -n {int(max_entries) + 1}; "
+            f's=${{PIPESTATUS[0]}}; [ "$s" -ne 141 ] || exit 0; exit "$s"')
+    return f"bash -c {shlex.quote(walk)}"
 
 
 def _remote_error(env_name: str, env: dict, path: str, rc: int, stderr: str, error: str) -> dict:
@@ -163,15 +173,11 @@ def _remote_error(env_name: str, env: dict, path: str, rc: int, stderr: str, err
     return err
 
 
-#: How long a summary walks before it stops and says so, under the stream watchdog.
-_SUMMARY_WALK_S = 480
-
-
 def _ssh_remote_cmd_summary(path: str, name_glob: Optional[str]) -> str:
     """The summary-mode remote command: each file's size and path under `path`,
     added up on the remote side per child of `path` (`.` for the files directly
     in it), so the answer is one line per child however many files there are.
-    `find` stops at `_SUMMARY_WALK_S` and pipefail carries its status out, so a
+    `find` stops at `_WALK_S` and pipefail carries its status out, so a
     walk that was cut short or could not read everything never reads as whole.
     A line that does not open with a size (a name with a newline in it) is not
     counted twice. path and glob are shlex.quote'd."""
@@ -180,7 +186,7 @@ def _ssh_remote_cmd_summary(path: str, name_glob: Optional[str]) -> str:
     tab = shlex.quote(r"\t")
     add_up = shlex.quote(r'$1 ~ /^[0-9]+$/ && NF > 1 {i = index($2, "/"); k = i ? substr($2, 1, i - 1) : "."; '
                          r'n[k]++; b[k] += $1} END {for (k in n) printf "%s\t%d\t%.0f\n", k, n[k], b[k]}')
-    walk = (f"set -o pipefail; timeout {_SUMMARY_WALK_S} find {shlex.quote(path)} -type f {glob_part}"
+    walk = (f"set -o pipefail; timeout {_WALK_S} find {shlex.quote(path)} -type f {glob_part}"
             f"-printf {size_and_path} | awk -F {tab} {add_up}")
     return f"bash -c {shlex.quote(walk)}"
 
@@ -468,19 +474,28 @@ def _deep_listing(project: dict, access: dict, path: str,
     all_entries: list[dict] = []
     per_env_counts: dict[str, int] = {}
     errors: list[dict] = []
-    truncated = False
+    truncated = stopped = False
     for env_name, env in plans:
         env_type = env.get("type")
         if env_type == "local":
             env_entries, env_trunc = _local_walk_deep(path, name_glob, max_entries)
         elif env_type == "ssh":
-            res = subprocess.run(
-                _ssh_argv(env, _ssh_remote_cmd_deep(path, name_glob, max_entries)),
-                capture_output=True, text=True, timeout=timeout)
-            if res.returncode != 0:
-                errors.append(_remote_error(env_name, env, path, res.returncode, res.stderr,
-                                            f"find failed (rc={res.returncode})"))
+            try:
+                res = subprocess.run(
+                    _ssh_argv(env, _ssh_remote_cmd_deep(path, name_glob, max_entries)),
+                    capture_output=True, text=True, timeout=max(timeout, _WALK_S + 30))
+            except subprocess.TimeoutExpired as e:
+                errors.append({"compute_env": env_name, "path": path,
+                               "error": f"no answer from {env_name} within {e.timeout}s"})
                 continue
+            if res.returncode == 124:
+                stopped = True
+                errors.append({"compute_env": env_name, "path": path,
+                               "error": f"the walk stopped at {_WALK_S}s; the listing holds only what it reached"})
+            elif res.returncode != 0:
+                errors.append(_remote_error(env_name, env, path, res.returncode, res.stderr,
+                                            f"find could not read everything (rc={res.returncode}); the "
+                                            f"listing leaves out what it could not read"))
             parsed = _parse_find_output(res.stdout)
             env_trunc = len(parsed) > max_entries
             env_entries = parsed[:max_entries]
@@ -500,7 +515,7 @@ def _deep_listing(project: dict, access: dict, path: str,
         "path":           path,
         "name_glob":      name_glob,
         "entry_cap":      max_entries,
-        "truncated":      truncated,
+        "truncated":      truncated or stopped,
         "compute_envs":   [n for n, _ in plans],
         "captured_at":    datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "entries":        all_entries,
@@ -512,6 +527,9 @@ def _deep_listing(project: dict, access: dict, path: str,
                        f"nothing is lost on disk; re-call with a larger "
                        f"max_entries, a deeper path, or a name_glob to get "
                        f"the rest")
+    elif stopped:
+        out["note"] = (f"the tree is too large to walk in {_WALK_S}s, so the listing is short: list a "
+                       f"deeper path, one child at a time (summary=True sizes them)")
     if errors:
         out["errors"] = errors
     return out
@@ -532,7 +550,7 @@ def _summary(proj_name: str, plans: list[tuple[str, dict]], path: str,
         else:
             try:
                 res = subprocess.run(_ssh_argv(env, _ssh_remote_cmd_summary(path, name_glob)),
-                                     capture_output=True, text=True, timeout=max(timeout, _SUMMARY_WALK_S + 30))
+                                     capture_output=True, text=True, timeout=max(timeout, _WALK_S + 30))
             except subprocess.TimeoutExpired as e:
                 errors.append({"compute_env": env_name, "path": path,
                                "error": f"no answer from {env_name} within {e.timeout}s"})
@@ -540,7 +558,7 @@ def _summary(proj_name: str, plans: list[tuple[str, dict]], path: str,
             rows = _parse_summary(res.stdout)
             if res.returncode == 124:
                 errors.append({"compute_env": env_name, "path": path,
-                               "error": f"the walk stopped at {_SUMMARY_WALK_S}s; the totals cover only what "
+                               "error": f"the walk stopped at {_WALK_S}s; the totals cover only what "
                                         f"it reached — summarize a deeper path"})
             elif res.returncode != 0:
                 errors.append(_remote_error(env_name, env, path, res.returncode, res.stderr,
@@ -663,8 +681,13 @@ def snapshot_project(project_name: str,
                 env_entries.extend(_local_walk(p))
                 continue
             if env_type == "ssh":
-                res = subprocess.run(_ssh_argv(env, _ssh_remote_cmd(p)),
-                                     capture_output=True, text=True, timeout=timeout)
+                try:
+                    res = subprocess.run(_ssh_argv(env, _ssh_remote_cmd(p)),
+                                         capture_output=True, text=True, timeout=timeout)
+                except subprocess.TimeoutExpired as e:
+                    errors.append({"compute_env": env_name, "path": p,
+                                   "error": f"no answer from {env_name} within {e.timeout}s"})
+                    continue
                 if res.returncode != 0:
                     # An env_target path may not exist yet (project hasn't
                     # uploaded anything to its namespace) — that's not an

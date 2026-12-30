@@ -728,6 +728,12 @@ class GlobusProvider(TransferProvider):
                       on_task: Optional[Callable[[str], None]] = None) -> dict:
         started = time.perf_counter()
 
+        # 0) This machine's endpoint. Globus accepts a task for an endpoint that is not
+        # connected and then lets it wait, which reads as a slow transfer.
+        down = self._local_endpoint_down(timeout=self._SUBMIT_TIMEOUT_S)
+        if down is not None:
+            return down
+
         # 1) Submit.
         sub = self._submit_transfer(
             src_ep=src_ep, src_path=src_path,
@@ -780,10 +786,14 @@ class GlobusProvider(TransferProvider):
                     hint=    "globus credential / activation expired",
                 ), task_id)
             if (time.perf_counter() - wait_started) > wait_cap:
+                nice = str(status.get("nice_status") or "").upper()
+                waiting_on = (f"Globus reports this machine's endpoint as {nice}: the task moves again "
+                              f"once Globus Connect Personal is running here. "
+                              if nice in ("GC_NOT_CONNECTED", "GC_PAUSED") else "")
                 return loop("transfer.globus_sync_wait_exceeded",
                     error=
                         f"Globus task {task_id} did not reach a terminal "
-                        f"state within the {wait_cap}s sync-wait cap. The "
+                        f"state within the {wait_cap}s sync-wait cap. {waiting_on}The "
                         f"task is still {status.get('status')!r} — WE stopped "
                         f"waiting; Globus did NOT stop transferring. It keeps "
                         f"running server-side, so the bytes may well land. "
@@ -877,6 +887,31 @@ class GlobusProvider(TransferProvider):
         else:
             result["local_sha256"] = out_sha
         return proven("transfer.globus_transferred", **result)
+
+    def _local_endpoint_down(self, *, timeout: int) -> Optional[dict]:
+        """The error for a transfer this machine's endpoint cannot carry, because Globus
+        Connect Personal is not running or is paused; None when Globus says neither. An
+        answer that cannot be read stops nothing: the submission that follows reports
+        its own failure."""
+        import json as _json
+        try:
+            res = subprocess.run(["globus", "endpoint", "show", self._local_ep, "--format", "json"],
+                                 capture_output=True, text=True, timeout=timeout)
+            ep = _json.loads(res.stdout) if res.returncode == 0 else {}
+        except (FileNotFoundError, subprocess.TimeoutExpired, ValueError, TypeError):
+            return None
+        if not isinstance(ep, dict):
+            return None
+        if ep.get("gcp_connected") is False:
+            state, remedy = "is not connected", ("open the Globus Connect Personal app (on Linux, "
+                                                 "`globusconnectpersonal -start &`)")
+        elif ep.get("gcp_paused") is True:
+            state, remedy = "is paused", "resume it in the Globus Connect Personal app"
+        else:
+            return None
+        return broke("transfer.globus_local_endpoint_down", provider=self.name, hint=remedy,
+                     error=(f"Globus Connect Personal on this machine (endpoint {self._local_name!r}) {state}, "
+                            f"so no transfer can start: {remedy}, then retry. Nothing was submitted."))
 
     def _submit_transfer(self, *, src_ep: str, src_path: str,
                          dst_ep: str, dst_path: str, label: str,

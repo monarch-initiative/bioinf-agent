@@ -31,8 +31,10 @@ def snapshot_project(project_name: str, path: Optional[str] = None,
     `max_entries` caps ONE CALL's output (default 20000) and is raisable
     without ceiling — a truncated result says `truncated: true` and names
     the remedy, so a complete sweep is always reachable and never silently
-    short. Building a sample sheet: deep-list with a glob, raise the cap if
-    `truncated`, then write the CSV from `entries[].path`.
+    short. A walk still running after 8 minutes is stopped where it runs and
+    the listing says so (`truncated`, `errors`): list a deeper path. Building
+    a sample sheet: deep-list with a glob, raise the cap if `truncated`, then
+    write the CSV from `entries[].path`.
 
     SUMMARY (`path=` and `summary=True`): no entries; instead `children` —
     {compute_env, name, files, bytes} per child of `path` (`.` for the files

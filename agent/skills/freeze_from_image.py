@@ -210,7 +210,7 @@ def _command_word(evidence: str) -> str:
     except ValueError:
         return ""
     for w in words:
-        if _ENV_ASSIGN_RE.match(w) or w in ("sudo", "env", "exec"):
+        if _ENV_ASSIGN_RE.fullmatch(w) or w in ("sudo", "env", "exec"):
             continue
         return w.rsplit("/", 1)[-1]
     return ""

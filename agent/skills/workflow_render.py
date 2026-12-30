@@ -35,7 +35,7 @@ _MODULE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_+./-]+$")
 def _check_safe_token(name: str, value: str) -> None:
     if not isinstance(value, str) or not value:
         raise ValueError(f"{name} must be a non-empty string")
-    if not _SAFE_TOKEN_RE.match(value):
+    if not _SAFE_TOKEN_RE.fullmatch(value):
         raise ValueError(
             f"{name}={value!r} must be alnum + `_.-` (no path separators "
             f"or shell metacharacters)")
@@ -44,7 +44,7 @@ def _check_safe_token(name: str, value: str) -> None:
 def _check_module(name: str, value: str) -> None:
     if not isinstance(value, str) or not value:
         raise ValueError(f"{name} must be a non-empty string")
-    if not _MODULE_TOKEN_RE.match(value):
+    if not _MODULE_TOKEN_RE.fullmatch(value):
         raise ValueError(
             f"{name}={value!r} must be alnum + `_+./-` (Lmod module token)")
 
@@ -94,12 +94,12 @@ def _check_slurm(slurm: Mapping) -> dict:
     out: dict = {}
     # time: HH:MM:SS | D-HH:MM:SS | D-
     t = slurm["time"]
-    if not isinstance(t, str) or not _TIME_RE.match(t):
+    if not isinstance(t, str) or not _TIME_RE.fullmatch(t):
         raise ValueError(f"slurm.time={t!r} must look like HH:MM:SS, D-HH:MM:SS, or D-")
     out["time"] = t
     # mem: like "6G" / "45g" / "12000M"
     m = slurm["mem"]
-    if not isinstance(m, str) or not _MEM_RE.match(m):
+    if not isinstance(m, str) or not _MEM_RE.fullmatch(m):
         raise ValueError(f"slurm.mem={m!r} must look like 6G / 45g / 12000M")
     out["mem"] = m
     # cpus / ntasks: bounded positive ints with defaults
@@ -117,7 +117,7 @@ def _check_slurm(slurm: Mapping) -> dict:
     # some sites let a GPU job target several partitions). Omitted ⇒ no line.
     if slurm.get("partition"):
         p = slurm["partition"]
-        if not isinstance(p, str) or not _PARTITION_RE.match(p):
+        if not isinstance(p, str) or not _PARTITION_RE.fullmatch(p):
             raise ValueError(
                 f"slurm.partition={p!r} must be one or more comma-separated safe "
                 f"tokens (alnum + `_.-`)")
@@ -184,6 +184,14 @@ _GPU_PLACEMENT_HEADER_NOTE = {
 }
 
 
+# A scheduler may put a batch job back in its queue after a node failure or a
+# preemption. It would then start over under the same job id, after its first end
+# was read as final (`cluster_jobs.TERMINAL_STATES`), and nothing here is run twice
+# unless someone asks.
+_NO_REQUEUE = ("# The scheduler never starts this job again by itself: after a node failure it is over.\n"
+               "#SBATCH --no-requeue\n")
+
+
 _EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
 
 
@@ -192,7 +200,7 @@ def _check_email(email: str) -> str:
     mail lines. Rejects anything with shell metacharacters or whitespace."""
     if not email:
         return ""
-    if not isinstance(email, str) or not _EMAIL_RE.match(email):
+    if not isinstance(email, str) or not _EMAIL_RE.fullmatch(email):
         raise ValueError(f"email={email!r} is not a valid email address")
     return email
 
@@ -228,6 +236,7 @@ def _render_sbatch_header(workflow_name: str, slurm_v: dict, email: str) -> str:
         + line(sv.get("account"), f"#SBATCH --account={sv.get('account')}")
         + f"#SBATCH --output=%x-%j.out\n"
         + f"#SBATCH --error=%x-%j.err\n"
+        + _NO_REQUEUE
         + line(email, "#SBATCH --mail-type=END")
         + line(email, f"#SBATCH --mail-user={email}")
     )

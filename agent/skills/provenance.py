@@ -108,7 +108,7 @@ def extract_run_lines(dockerfile_text: str) -> list[str]:
     cmds: list[str] = []
     i = 0
     while i < len(lines):
-        m = _RUN_RE.match(lines[i])
+        m = _RUN_RE.fullmatch(lines[i])
         if not m:
             i += 1
             continue

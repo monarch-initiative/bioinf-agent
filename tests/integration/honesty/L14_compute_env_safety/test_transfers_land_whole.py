@@ -415,6 +415,30 @@ class TestGlobus:
         assert [c[:2] for c in calls] == [["globus", "stat"]], "nothing was submitted"
 
     @pytest.mark.integration
+    def test_past_the_wait_cap_a_task_held_up_by_this_machines_endpoint_says_so(self, tmp_path, monkeypatch):
+        """The endpoint went away after the submit (the app was closed, the laptop slept)."""
+        clock = {"t": 0.0}
+        monkeypatch.setattr(transfer_providers.time, "perf_counter", lambda: clock["t"])
+        monkeypatch.setattr(transfer_providers.time, "sleep",
+                            lambda s: clock.__setitem__("t", clock["t"] + s))
+
+        def fake_run(argv, *a, **kw):
+            if argv[:2] == ["globus", "endpoint"]:
+                return MagicMock(returncode=0, stderr="", stdout=json.dumps({"gcp_connected": True}))
+            if argv[:2] == ["globus", "transfer"]:
+                return MagicMock(returncode=0, stderr="", stdout=json.dumps({"task_id": _TASK_ID}))
+            return MagicMock(returncode=0, stderr="", stdout=json.dumps(
+                {"status": "ACTIVE", "nice_status": "GC_NOT_CONNECTED"}))
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        src = tmp_path / "x.txt"
+        src.write_text("hi")
+        out = transfer_providers.GlobusProvider(_GLOBUS).upload_one(
+            env=_env_ssh(), local_path=src, abs_remote_path="/w/u/x.txt", local_sha256="0" * 64, timeout=600)
+        assert (out["outcome"], out["code"]) == ("loop", "transfer.globus_sync_wait_exceeded"), out
+        assert ("Globus reports this machine's endpoint as GC_NOT_CONNECTED: the task moves again once "
+                "Globus Connect Personal is running here.") in out["error"]
+
+    @pytest.mark.integration
     def test_past_the_wait_cap_the_receipt_says_still_running_and_the_status_call_finishes_it(
             self, tmp_path, monkeypatch):
         clock = {"t": 0.0, "done": False}
@@ -441,6 +465,7 @@ class TestGlobus:
         out = transfer.upload("demo_project", "hpc", str(src), "/w/scratch/demo_project/big.sif",
                               access_path=str(_globus_access(tmp_path)))
         assert (out["outcome"], out["code"]) == ("loop", "transfer.globus_sync_wait_exceeded"), out
+        assert "this machine's endpoint" not in out["error"]
         assert out["task_id"] == _TASK_ID
         assert out["partial_path"] == "/w/scratch/demo_project/.big.sif.partial"
         assert not any(c[:2] == ["globus", "rename"] for c in calls), "nothing in place yet"
@@ -827,7 +852,7 @@ class TestGlobus:
             env=_env_ssh(), local_path=src, abs_remote_path="/w/u/results",
             local_sha256="", timeout=60, tree=transfer._scan_tree(src)[0])
         assert out["outcome"] == "proven", out
-        submit = calls[0]
+        submit = next(c for c in calls if c[:2] == ["globus", "transfer"])
         assert submit[3] == f"{_REMOTE_EP}:/w/u/.results.partial"
         assert "--delete-destination-extra" in submit, \
             "files an earlier attempt left in the partial must not ride into place"
@@ -954,7 +979,7 @@ class TestGlobus:
                 if direction == "download":
                     Path(argv[3].split(":", 1)[1]).write_bytes(b"BAM\x01" * 8)
                 return MagicMock(returncode=0, stderr="", stdout=json.dumps({"task_id": _TASK_ID}))
-            if argv[:2] == ["globus", "rename"]:
+            if argv[:2] in (["globus", "rename"], ["globus", "endpoint"]):
                 return MagicMock(returncode=0, stderr="", stdout="")
             if "asked" not in meanwhile:            # another process asks while this call waits
                 meanwhile["asked"] = None

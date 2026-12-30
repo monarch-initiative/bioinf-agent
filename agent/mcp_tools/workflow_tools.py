@@ -158,7 +158,7 @@ def _scan_r_runtime_installs(github_repo: str, ref: str) -> list[str]:
                 pkg = q.group(2)
                 # Filter out obvious non-package strings (version numbers, paths, options)
                 if pkg and not pkg.startswith(("/", "./", "http", "https")) and "." not in pkg[:1]:
-                    if re.match(r"^[A-Za-z][A-Za-z0-9._]*$", pkg):
+                    if re.fullmatch(r"^[A-Za-z][A-Za-z0-9._]*$", pkg):
                         found.add(pkg)
     return sorted(found)
 

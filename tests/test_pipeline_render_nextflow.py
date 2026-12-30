@@ -953,6 +953,8 @@ class TestLauncher:
             "#SBATCH --account=acct\n"
             "#SBATCH --output=%x-%j.out\n"
             "#SBATCH --error=%x-%j.err\n"
+            "# The scheduler never starts this job again by itself: after a node failure it is over.\n"
+            "#SBATCH --no-requeue\n"
             "#SBATCH --mail-type=END\n"
             "#SBATCH --mail-user=someone@example.org\n")
 

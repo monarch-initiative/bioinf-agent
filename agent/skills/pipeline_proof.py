@@ -331,7 +331,7 @@ def _run_records(status: Mapping) -> str:
     """The run's record directory as a status names it (`runs/<the launcher's stamp>`),
     or "" when that look found none."""
     rel = str((status.get("pipeline") or {}).get("stamp") or "")
-    return rel if _RUN_REL_RE.match(rel) else ""
+    return rel if _RUN_REL_RE.fullmatch(rel) else ""
 
 
 def _no_records(status: Mapping) -> str:
@@ -443,7 +443,8 @@ def _cluster_listing(project_name: str, compute_env: str, results_dir: str, *,
     env, why = authorized(project_name, compute_env, results_dir, "download")
     if env is None:
         return None, why
-    script = (_SEEN_FN + f"fresh {shlex.quote(results_dir)}; "
+    there = shlex.quote(results_dir)
+    script = (_SEEN_FN + f"fresh {there}; [ -e {there} ] || exit 0; "
               + _ssh_remote_cmd_deep(results_dir, None, _RESULTS_LISTING_CAP))
     for attempt in range(_READ_TRIES):
         if attempt:

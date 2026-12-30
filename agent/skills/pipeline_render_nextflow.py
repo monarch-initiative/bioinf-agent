@@ -239,7 +239,7 @@ def _check_command_expressible(stage: PipelineStage, command: str) -> None:
 
 
 def _check_identifier(label: str, value: str, remedy: str) -> None:
-    if not isinstance(value, str) or not _IDENT_RE.match(value):
+    if not isinstance(value, str) or not _IDENT_RE.fullmatch(value):
         raise ValueError(f"{label} {value!r} is not a Groovy identifier (letters, digits, "
                          f"`_`, not starting with a digit); {remedy}")
     if value in RESERVED_NAMES:
@@ -248,7 +248,7 @@ def _check_identifier(label: str, value: str, remedy: str) -> None:
 
 
 def _check_artifact(stage: PipelineStage, artifact: str, known: set[str]) -> None:
-    if not isinstance(artifact, str) or not artifact or not ARTIFACT_RE.match(artifact) \
+    if not isinstance(artifact, str) or not artifact or not ARTIFACT_RE.fullmatch(artifact) \
             or ".." in artifact.split("/"):
         raise ValueError(
             f"stage {stage.name}: artifact {artifact!r} is not a bare filename or glob "
@@ -297,7 +297,7 @@ def _check_record(record: PipelineRecord) -> None:
         for o in s.outputs:
             _check_artifact(s, o.artifact, known)
     for sc in record.scripts:
-        if not SCRIPT_NAME_RE.match(sc.name):
+        if not SCRIPT_NAME_RE.fullmatch(sc.name):
             raise ValueError(
                 f"script {sc.name!r} is not a bare filename (letters, digits, `_.-`); rename "
                 f"the script")
@@ -319,7 +319,7 @@ def _slug(artifact: str) -> str:
 
 def _nf_memory(mem: str) -> str:
     """SLURM `32G` / `12000M` -> Nextflow `'32 GB'` / `'12000 MB'`."""
-    if not isinstance(mem, str) or not _MEM_RE.match(mem):
+    if not isinstance(mem, str) or not _MEM_RE.fullmatch(mem):
         raise ValueError(f"mem={mem!r} must look like 6G / 45g / 12000M; size the stage "
                          f"with `mem: <N>G`")
     return f"'{mem[:-1]} {mem[-1].upper()}B'"
@@ -329,7 +329,7 @@ def _nf_time(t: str) -> str:
     """SLURM `HH:MM:SS` / `D-HH:MM:SS` / `D-` -> Nextflow's unit form (`'4h'`,
     `'1d 12h 30m'`). The colon form is SLURM's, not Nextflow's, so it is converted
     rather than quoted through."""
-    if not isinstance(t, str) or not _TIME_RE.match(t):
+    if not isinstance(t, str) or not _TIME_RE.fullmatch(t):
         raise ValueError(f"time={t!r} must look like HH:MM:SS, D-HH:MM:SS, or D-; size the "
                          f"stage with `time: HH:MM:SS`")
     days, hms = (t.split("-", 1) + [""])[:2] if "-" in t else ("", t)
@@ -489,7 +489,7 @@ def _param_comment(ctx: _Context, p: PipelineParam) -> str:
 def _param_default_expr(p: PipelineParam) -> str:
     if p.default is None:
         return "null"
-    if _INT_RE.match(p.default):
+    if _INT_RE.fullmatch(p.default):
         return p.default
     return _nf_quote(p.default)
 
@@ -1080,9 +1080,9 @@ def params_yaml_line(key: str, value: str) -> str:
     """One params.yaml line that Nextflow reads back as the value written: an integer
     as a number; a float-shaped value (`1e-5`) or a word YAML would take as something
     else (`yes`) quoted, so the command gets the text, never a respelling."""
-    if _INT_RE.match(value):
+    if _INT_RE.fullmatch(value):
         return _yaml_line(key, int(value))
-    if _NF_FLOAT_RE.match(value):
+    if _NF_FLOAT_RE.fullmatch(value):
         return f"{key}: '{value}'"
     return _yaml_line(key, value)
 

@@ -96,8 +96,10 @@ def test_the_listing_is_one_hop_of_a_literal_shape(ssh):
                   f"{RESULTS}/table.tsv\t5\t1.0\tf\n")
     listing, why = PP._cluster_listing("demo", "hpc", RESULTS)
     assert why == "" and listing == {"s1": ("dir", 4096), "s1/a.bam": ("file", 77), "table.tsv": ("file", 5)}
-    remote = (snapshot._SEEN_FN + f"fresh {RESULTS}; find {RESULTS} '(' -type f -o -type d ')' "
-              "-printf '%p\\t%s\\t%T@\\t%y\\n' | head -n 20001")
+    walk = (f"timeout 480 find {RESULTS} '(' -type f -o -type d ')' "
+            "-printf '%p\\t%s\\t%T@\\t%y\\n' | head -n 20001; "
+            's=${PIPESTATUS[0]}; [ "$s" -ne 141 ] || exit 0; exit "$s"')
+    remote = snapshot._SEEN_FN + f"fresh {RESULTS}; [ -e {RESULTS} ] || exit 0; bash -c {shlex.quote(walk)}"
     assert ssh.seen == [["ssh", "-n", "-o", "BatchMode=yes", "u@h.example.edu",
                          "bash -lc " + shlex.quote("echo; " + remote)]]
 
@@ -142,7 +144,7 @@ def test_a_directory_past_the_cap_is_not_read_as_whole(ssh, monkeypatch):
     monkeypatch.setattr(PP, "_RESULTS_LISTING_CAP", 2)
     ssh.stdout = f"{RESULTS}\t1\t1.0\td\n{RESULTS}/a\t1\t1.0\tf\n{RESULTS}/b\t1\t1.0\tf\n"
     assert PP._cluster_listing("demo", "hpc", RESULTS) == (None, f"{RESULTS} holds more than 2 entries")
-    assert ssh.seen[0][-1].endswith("| head -n 3'"), "the hop asks for one line past the cap, which is how it knows"
+    assert "| head -n 3; " in ssh.seen[0][-1], "the hop asks for one line past the cap, which is how it knows"
 
 
 

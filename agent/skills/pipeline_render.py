@@ -178,7 +178,7 @@ def parse_manifest(text: str) -> dict[str, str]:
     for ln in text.splitlines():
         if not ln.strip():
             continue
-        m = _MANIFEST_LINE_RE.match(ln)
+        m = _MANIFEST_LINE_RE.fullmatch(ln)
         if not m:
             raise ValueError(f"malformed manifest line: {ln!r}")
         out[m.group(2)] = m.group(1)

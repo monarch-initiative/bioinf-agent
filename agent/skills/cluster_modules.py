@@ -78,7 +78,7 @@ def validate_pattern(pattern: Optional[str]) -> Optional[str]:
         return None  # treat empty as absent
     if len(pattern) > 128:
         raise ValueError(f"pattern length {len(pattern)} exceeds 128")
-    if not SAFE_PATTERN_CHARS_RE.match(pattern):
+    if not SAFE_PATTERN_CHARS_RE.fullmatch(pattern):
         raise ValueError(
             f"pattern {pattern!r} contains forbidden characters — "
             f"only alnum + '_+.-/' allowed")
@@ -144,7 +144,7 @@ def _parse_module_avail_output(text: str) -> list[str]:
             # A valid module entry looks like `<name>` or `<name>/<version>`.
             # Skip anything containing characters that don't fit (paths,
             # comments, etc.).
-            if not SAFE_PATTERN_CHARS_RE.match(tok):
+            if not SAFE_PATTERN_CHARS_RE.fullmatch(tok):
                 continue
             out.append(tok)
     return out

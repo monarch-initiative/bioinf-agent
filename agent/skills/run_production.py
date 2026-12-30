@@ -176,7 +176,7 @@ def _check_params(overrides: Optional[Mapping], text: str, where: str) -> None:
                           params=sorted(allowed),
                           remedy=f"params= takes the keys of {_PARAMS_FILE}; the samplesheet is always "
                                  f"{SAMPLESHEET_FILENAME} in the run directory")
-        if not _VALUE_RE.match(sv):
+        if not _VALUE_RE.fullmatch(sv):
             raise _refuse("run_production.unsafe_param_value",
                           f"params[{k!r}] is not a path, a word or a number: {sv[:80]!r}",
                           remedy=f"edit {_PARAMS_FILE} in the run directory for anything else")
@@ -326,7 +326,7 @@ def _check_samplesheet(text: str, record: PipelineRecord, where: str) -> tuple[l
     for col in record.samplesheet.columns:
         cells = [r.get(col.name, "") for r in rows]
         if col.name == _SAMPLE_KEY:
-            bad, rule = [c for c in cells if not _SAMPLE_RE.match(c)], \
+            bad, rule = [c for c in cells if not _SAMPLE_RE.fullmatch(c)], \
                 "letters, digits and ._-, starting with a letter or digit (it names a directory)"
         elif col.value_kind in ("path", "prefix"):
             relative = [c for c in cells if not c.startswith("/")]
@@ -334,9 +334,9 @@ def _check_samplesheet(text: str, record: PipelineRecord, where: str) -> tuple[l
                 raise _refuse("run_production.samplesheet_relative_path",
                               f"column {col.name!r} must hold absolute paths at the locus; got {relative[:3]}",
                               remedy="absolute paths for data: a run resolves relative ones against its launch directory")
-            bad, rule = [c for c in cells if not cluster_jobs._ABS_SAFE_PATH_RE.match(c)], "an absolute path of letters, digits and ._/+-"
+            bad, rule = [c for c in cells if not cluster_jobs._ABS_SAFE_PATH_RE.fullmatch(c)], "an absolute path of letters, digits and ._/+-"
         elif col.placeholder != col.name:                       # binds a placeholder of a stage's command
-            bad, rule = [c for c in cells if not _VALUE_RE.match(c)], "a path, a word or a number (it is pasted into a command)"
+            bad, rule = [c for c in cells if not _VALUE_RE.fullmatch(c)], "a path, a word or a number (it is pasted into a command)"
         else:                                                   # read only by a script, through the sheet
             continue
         if bad:
@@ -526,7 +526,7 @@ def _remote_prefixes_exist(env: dict, prefixes: list[str], *, timeout: int) -> d
     clean = [p for p in prefixes if p]
     if not clean:
         return {"ok": True, "missing": []}
-    bad = [p for p in clean if not cluster_jobs._ABS_SAFE_PATH_RE.match(p)]
+    bad = [p for p in clean if not cluster_jobs._ABS_SAFE_PATH_RE.fullmatch(p)]
     if bad:
         raise _refuse("run_production.unsafe_input_path",
                       f"path(s) hold characters a remote check cannot carry: {bad[:5]}")
@@ -554,7 +554,7 @@ def _remote_listings(env: dict, *, families: list[str], directories: list[str], 
     out: dict[str, dict] = {"family": {}, "directory": {}}
     if not asked:
         return out
-    bad = [p for _, p in asked if not cluster_jobs._ABS_SAFE_PATH_RE.match(p)]
+    bad = [p for _, p in asked if not cluster_jobs._ABS_SAFE_PATH_RE.fullmatch(p)]
     if bad:
         raise _refuse("run_production.unsafe_input_path",
                       f"path(s) hold characters a remote check cannot carry: {bad[:5]}")
@@ -1077,7 +1077,7 @@ def run_production_pipeline(project_name: str,
                  record has no proof yet. No tool passes it on.
     """
     try:
-        if walltime and not _WALLTIME_RE.match(str(walltime)):
+        if walltime and not _WALLTIME_RE.fullmatch(str(walltime)):
             raise _refuse("run_production.bad_walltime", f"walltime {walltime!r} is not a SLURM time",
                           remedy="minutes, MM:SS, HH:MM:SS, D-HH, D-HH:MM or D-HH:MM:SS")
         access = compute_access.load_access(Path(access_path) if access_path else None)

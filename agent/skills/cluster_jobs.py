@@ -155,7 +155,7 @@ def _validate_job_id(job_id: str) -> str:
             f"job_id must be a string, got {type(job_id).__name__}")
     if not job_id:
         raise ValueError("job_id is required (got empty string)")
-    if not _JOB_ID_RE.match(job_id):
+    if not _JOB_ID_RE.fullmatch(job_id):
         raise ValueError(
             f"job_id {job_id!r} is malformed — expected digits with "
             f"an optional `_<task>` suffix (refused before any ssh)")
@@ -272,7 +272,7 @@ def cluster_job_status(project_name: str,
             return refused("cluster.not_ssh_env", error=
                 f"cluster_job_status only supports ssh compute envs; "
                 f"got type={env_type!r} on env {compute_env_name!r}")
-        if run_dir and not _ABS_SAFE_PATH_RE.match(run_dir):
+        if run_dir and not _ABS_SAFE_PATH_RE.fullmatch(run_dir):
             return refused("cluster.unsafe_run_dir", error=
                 f"run_dir {run_dir!r} is not an absolute safe path (refused before ssh)")
         if run_dir:
@@ -755,7 +755,7 @@ def remote_paths_exist(env: dict, paths: list[str], *,
     clean = [str(p) for p in (paths or []) if p]
     if not clean:
         return {"ok": True, "checked": []}
-    bad = [p for p in clean if not _ABS_SAFE_PATH_RE.match(p)]
+    bad = [p for p in clean if not _ABS_SAFE_PATH_RE.fullmatch(p)]
     if bad:
         return refused("cluster.unsafe_input_path", error=
             f"input path(s) are not absolute safe paths (refused before ssh): "

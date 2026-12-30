@@ -546,7 +546,7 @@ def probe_package_family(tool: str, timeout: int = 12) -> dict[str, Any]:
     Absent is not unchecked: a failed search returns `{"probe_error": ...}` rather than an
     empty family, so "this tool has no siblings" is never inferred from a probe that did not
     run."""
-    base = re.match(r"^(.*?)\d*$", tool.strip().lower()).group(1)
+    base = re.fullmatch(r"^(.*?)\d*$", tool.strip().lower()).group(1)
     if not base:
         return {}
     data, err = _fetch_json(
@@ -563,7 +563,7 @@ def probe_package_family(tool: str, timeout: int = 12) -> dict[str, Any]:
     for pkg in data:
         if pkg.get("owner") not in ("bioconda", "conda-forge"):
             continue
-        if not pat.match(str(pkg.get("name") or "")):
+        if not pat.fullmatch(str(pkg.get("name") or "")):
             continue
         m = _GH_REPO_RE.search(str(pkg.get("dev_url") or pkg.get("home") or ""))
         members.append({
@@ -582,7 +582,7 @@ def probe_package_family(tool: str, timeout: int = 12) -> dict[str, Any]:
     # `bowtie` is bowtie1 — so "highest numeric suffix" is "newest lineage", which is the one
     # ordering claim this function makes and the only one the names actually support.
     def _suffix(n: str) -> int:
-        m = re.match(rf"^{re.escape(base)}(\d*)$", n)
+        m = re.fullmatch(rf"^{re.escape(base)}(\d*)$", n)
         return int(m.group(1)) if m and m.group(1) else 0
 
     asked = tool.strip().lower()
@@ -1097,7 +1097,7 @@ def _tag_matches(requested: str, tag: str, tool: str = "") -> bool:
     rk, nk = _version_key(req), _version_key(norm)
     if rk is not None and nk is not None and rk == nk:
         return True
-    m = _TAG_BUILDHASH_RE.match(norm)
+    m = _TAG_BUILDHASH_RE.fullmatch(norm)
     if m and m.group(1) == req:
         return True
     # Rule 5 is the LAST resort and only for the genuinely un-PEP440-parseable build-hash
@@ -2865,8 +2865,8 @@ def resolve(
         _user_word = ""     # handled; do not also run the word-vs-word comparison below
     if _user_word and _user_word != tool.strip().lower():
         decision["normalized_from"] = user_said
-        _base = re.match(r"^(.*?)\d*$", _user_word).group(1)
-        _tbase = re.match(r"^(.*?)\d*$", tool.strip().lower()).group(1)
+        _base = re.fullmatch(r"^(.*?)\d*$", _user_word).group(1)
+        _tbase = re.fullmatch(r"^(.*?)\d*$", tool.strip().lower()).group(1)
         # `r-{name}` / `bioconductor-{name}` are this module's OWN channel conventions, not
         # a rename by the ride — strip them before comparing, or every language='r' call
         # would read as a cross-family substitution.

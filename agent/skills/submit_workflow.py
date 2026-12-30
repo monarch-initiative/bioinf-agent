@@ -94,7 +94,7 @@ def _parse_sbatch_parsable(stdout: str) -> Optional[str]:
     if not head:
         return None
     token = head.split(";", 1)[0].strip()
-    return token if _JOB_ID_RE.match(token) else None
+    return token if _JOB_ID_RE.fullmatch(token) else None
 
 
 def resolve_gpu_placement(per_job_slurm: Mapping, env: Mapping) -> dict:
@@ -253,7 +253,7 @@ def scancel_via_ssh(env: dict, job_id: str, *, timeout: int = 60) -> dict:
     otherwise. scancel answers for the job named: the tasks a Nextflow manager had
     submitted are the manager's to cancel as it stops, and `squeue -u $USER` says what
     is left."""
-    if not isinstance(job_id, str) or not _JOB_ID_RE.match(job_id):
+    if not isinstance(job_id, str) or not _JOB_ID_RE.fullmatch(job_id):
         return refused("submit.scancel_bad_job_id",
                        error=f"job id {job_id!r} is not the digits sbatch returns (refused before any ssh)")
     argv = _ssh_argv(env, _login_shell(f"scancel {shlex.quote(job_id)}"))

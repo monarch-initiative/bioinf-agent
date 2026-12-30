@@ -198,7 +198,7 @@ _PYTHON_RE = re.compile(r"^python[\d.]*$")
 
 
 def _is_interpreter(base: str) -> bool:
-    return base in _INTERPRETERS or bool(_PYTHON_RE.match(base))
+    return base in _INTERPRETERS or bool(_PYTHON_RE.fullmatch(base))
 #: Code that looks a package UP (its metadata, its version attribute) rather than running it.
 _METADATA_LOOKUP = re.compile(
     r"installed\.packages\s*\(|importlib\.metadata|pkg_resources\.get_distribution|conda-meta|"
@@ -219,7 +219,7 @@ _SHELL_WRAP = re.compile(r"^\s*(?:bash|sh|zsh|dash)\s+(?:-[a-z]+\s+)*?-[a-z]*c\s
 
 def _unwrap_shell(ev: str) -> str:
     """The command inside a `bash -c "…"` wrapper, else `ev` itself."""
-    m = _SHELL_WRAP.match(ev.strip())
+    m = _SHELL_WRAP.fullmatch(ev.strip())
     return m.group(2) if m else ev
 
 
@@ -437,7 +437,7 @@ def evidence_shape_violation(evidence: str, tool: str = "",
     ex = _COMMENT.sub(" ", ev).strip()
     if not ex:
         return f"evidence {ev!r} is entirely a comment — the shell would run nothing"
-    if _CONST_TRUE.match(ex):
+    if _CONST_TRUE.fullmatch(ex):
         return f"evidence {ev!r} is a constant-true cheat — it passes without exercising the tool"
     if sc := _SHORT_CIRCUITED.match(ex):
         return (f"evidence {ev!r} begins with a constant-true short-circuit "
