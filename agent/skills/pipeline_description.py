@@ -580,8 +580,9 @@ def _defaults(sized: bool) -> list[PipelineDefault]:
                         "stage's flat under results/), by copy (publish_dir_mode)", source="caller"),
         PipelineDefault(key="resume", value="on: the launch line carries -resume; drop it for a fresh run",
                         source="default"),
-        PipelineDefault(key="errors", value="finish: a failure submits nothing new and in-flight tasks complete; "
-                        "`-resume` re-runs what failed; no retries", source="default"),
+        PipelineDefault(key="errors", value="a sample that fails stops only itself: every other sample runs to "
+                        "the end and the run then ends as failed; `-resume` runs what failed and what follows "
+                        "it; no retries", source="default"),
         PipelineDefault(key="cache", value="lenient on the cluster, standard locally", source="default"),
         PipelineDefault(key="queue_size", value=f"{NEXTFLOW_QUEUE_SIZE} jobs queued or running at once on the cluster",
                         source="default"),
