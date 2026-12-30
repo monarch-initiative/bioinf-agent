@@ -732,6 +732,11 @@ def _keep_inputs_call(stage: PipelineStage, ctx: _Context) -> Optional[str]:
     return f"{_KEEP_INPUTS_FN}([{', '.join(kept)}], [{', '.join(written)}])"
 
 
+def _reads_the_sheet(record: PipelineRecord, ctx: _Context) -> bool:
+    """Whether a stage takes the samplesheet as a file (a script of its own reads it)."""
+    return any(_stage_inputs(s, ctx)["sheets"] for s in record.stages)
+
+
 def _render_workflow_block(record: PipelineRecord, ctx: _Context) -> str:
     lines = ["workflow {"]
     # Refuse before any job is submitted when the slurm profile names no .sif: an empty
@@ -751,6 +756,9 @@ def _render_workflow_block(record: PipelineRecord, ctx: _Context) -> str:
         f"{_INDENT}if (workflow.profile.tokenize(',').contains('slurm') && {empty})"
         f"\n{_INDENT * 2}error \"nextflow.config, profile slurm: process.container is empty; set it "
         f"to the .sif built from image {digests}\"")
+    if _reads_the_sheet(record, ctx):
+        lines.append(f"{_INDENT}{_PLAIN_SHEET_FN}(file(params.{SAMPLESHEET_PARAM[0]}, checkIfExists: true))"
+                     f"   // before anything reads it")
     # The launch record: what the run was given, written before any task runs so a run
     # killed hard still has it (RUN_RECORD_BLOCK, the standard of every rendered pipeline).
     lines.append(RUN_RECORD_BLOCK)
@@ -804,6 +812,33 @@ _CHECKSUM_DEF = "\n".join([
     "}"])
 
 
+#: The helper that leaves the samplesheet as plain lines before anything reads it; main.nf
+#: defines it when a stage reads the samplesheet as a file. Nextflow's own reader drops what
+#: a spreadsheet adds (a byte-order mark, a carriage return ending each line); a script that
+#: reads the file does not, and a `read` loop never sees a last row with no newline after it.
+#: A launch through `run_production_pipeline` writes the run's samples.csv plain already
+#: (`run_production._plain_sheet`); this is for the sheet a person writes and runs by hand.
+#: Bytes are rewritten, never characters, so nothing else in the file can change.
+_PLAIN_SHEET_FN = "plain_sheet"
+_PLAIN_SHEET_DEF = "\n".join([
+    f"// {_PLAIN_SHEET_FN}(sheet): the samplesheet, rewritten where it is as plain lines when a spreadsheet saved it",
+    "// (a byte-order mark, Windows or old-Mac line endings, no newline after the last row), so a script that",
+    "// reads the file finds the values Nextflow's own reader finds. A sheet that is plain already is not touched.",
+    f"def {_PLAIN_SHEET_FN}(sheet) {{",
+    f"{_INDENT}def held = new String(sheet.bytes, 'ISO-8859-1')   // one character per byte",
+    f"{_INDENT}def marked = held.length() >= 3 && [0xEF, 0xBB, 0xBF] == (0..2).collect {{ held.codePointAt(it) }}",
+    f"{_INDENT}def plain = (marked ? held.substring(3) : held).replace('\\r\\n', '\\n').replace('\\r', '\\n')",
+    f"{_INDENT}if (plain && !plain.endsWith('\\n')) plain += '\\n'",
+    f"{_INDENT}if (plain == held || held.indexOf(0) >= 0) return   // plain already, or no text this can read (UTF-16)",
+    f"{_INDENT}try {{ sheet.bytes = plain.getBytes('ISO-8859-1') }}",
+    f"{_INDENT}catch (IOException e) {{",
+    f"{_INDENT * 2}error \"${{sheet}} was saved by a spreadsheet (a byte-order mark, carriage returns or no last newline) \" +",
+    f"{_INDENT * 3}\"and cannot be rewritten here (${{e}}): save it as plain text with Unix line endings\"",
+    f"{_INDENT}}}",
+    f"{_INDENT}log.info \"${{sheet.name}}: rewritten as plain lines (it was saved by a spreadsheet)\\n\"",
+    "}"])
+
+
 #: What a cohort stage takes from a per-sample stage, and the helper main.nf defines to
 #: gather it. A task that fails is set aside and every other sample runs on (nextflow.config,
 #: errorStrategy), so a plain `.collect()` would hand a cohort stage the samples that got
@@ -837,6 +872,8 @@ def _render_main(record: PipelineRecord, ctx: _Context) -> str:
     ]
     if any(0 < sum(o.published for o in s.outputs) < len(s.outputs) for s in record.stages):
         parts += [_DECLARED_DEF, ""]
+    if _reads_the_sheet(record, ctx):
+        parts += [_PLAIN_SHEET_DEF, ""]
     if any(_stage_inputs(s, ctx)["edited"] for s in record.stages):
         parts += [_CHECKSUM_DEF, ""]
     if any(s.scope == "cohort" and _stage_inputs(s, ctx)["collects"] for s in record.stages):

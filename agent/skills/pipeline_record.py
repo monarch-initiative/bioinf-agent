@@ -36,7 +36,7 @@ from typing import Any, Literal, Optional
 import yaml
 from pydantic import BaseModel, ConfigDict
 
-from agent.models.core_data import slots_in as placeholders
+from agent.models.core_data import FileListing, slots_in as placeholders
 
 #: Where a script lands in the generated directory (Nextflow's own convention).
 SCRIPT_DIR = "bin"
@@ -178,17 +178,19 @@ class PipelineScript(BaseModel):
 
 class BoundInput(BaseModel):
     """A shared file the description names, as it was when the pipeline was built: what a
-    later run's reference is compared with. One anchor rule (`core_data.anchor_for_path`):
-    a file up to the hash cap by sha256, a larger one by size, a directory or a prefix's
-    family by existence. A pipeline proven on a cluster names cluster paths, which are
-    never hashed from here: `sha256` is then the hash the path's download left beside it
-    (`<path>.source.sha256`) when there is one, and a file states its size."""
+    later run's reference is compared with. One anchor rule: a file up to the hash cap by
+    sha256 and a larger one by size (`core_data.anchor_for_path`); a directory or a
+    prefix's family by its `listing`, every file's name and size
+    (`core_data.listing_for_path`). A pipeline proven on a cluster names cluster paths,
+    which are never hashed from here: `sha256` is then the hash the path's download left
+    beside it (`<path>.source.sha256`) when there is one, and a file states its size."""
     model_config = ConfigDict(extra="forbid")
     param: str                                 # the params.yaml key
     path: str
     kind: Literal["file", "directory", "prefix"]
     sha256: Optional[str]
     size_bytes: Optional[int]
+    listing: Optional[FileListing]             # a directory's or a family's files; None for one file, and for a directory of more files than are listed
 
 
 class LocalRuntime(BaseModel):

@@ -111,14 +111,20 @@ def test_a_second_identifier_gets_its_own_column():
         [line.strip() for line in files["main.nf"].splitlines()]
 
 
-def test_a_new_samples_name_is_never_an_unproven_value_and_its_value_columns_are_compared():
-    """The sample's name is the row's identity; every other value column a command binds
-    is a value the proof ran with, and a launch naming another one is told so."""
+def test_a_new_samples_name_is_never_a_new_value_and_its_value_columns_are_listed_apart():
+    """The sample's name is the row's identity. Every other value column is what a
+    samplesheet is for (an accession, a seed, a condition): a value the build's rows
+    did not hold is listed for the reader, apart from the shared values a launch is
+    marked for, and never among them."""
     from agent.skills import run_production
     out = run_production._value_check(record_of(_two_ids()), {},
                                       [{"sample": "patientZ", "sample_id": "SRR777", "reads": "/d/z.fq"}])
-    assert out == {"status": "checked",
-                   "unproven": [{"param": "sample_id", "values": ["SRR777"], "proven": ["SRR001", "SRR002"]}]}
+    assert out == {"status": "checked", "unproven": [],
+                   "new_samplesheet_values": [{"param": "sample_id", "values": ["SRR777"],
+                                               "proven": ["SRR001", "SRR002"]}]}
+    built = run_production._value_check(record_of(_two_ids()), {},
+                                        [{"sample": "patientZ", "sample_id": "SRR001", "reads": "/d/z.fq"}])
+    assert built == {"status": "checked", "unproven": [], "new_samplesheet_values": []}
 
 
 def test_a_column_whose_every_row_is_its_own_value_lists_the_first_and_counts_them_all():
@@ -129,10 +135,10 @@ def test_a_column_whose_every_row_is_its_own_value_lists_the_first_and_counts_th
     rec = record_of(_two_ids())
     cap = run_production._LISTED
     sheet = [{"sample": f"p{i:04d}", "sample_id": f"SRR9{i:04d}", "reads": f"/d/{i}.fq"} for i in range(cap + 250)]
-    (entry,) = run_production._value_check(rec, {}, sheet)["unproven"]
+    (entry,) = run_production._value_check(rec, {}, sheet)["new_samplesheet_values"]
     assert entry == {"param": "sample_id", "values": [f"SRR9{i:04d}" for i in range(cap)],
                      "values_count": cap + 250, "proven": ["SRR001", "SRR002"]}
-    (whole,) = run_production._value_check(rec, {}, sheet[:cap])["unproven"]
+    (whole,) = run_production._value_check(rec, {}, sheet[:cap])["new_samplesheet_values"]
     assert len(whole["values"]) == cap and "values_count" not in whole
 
 

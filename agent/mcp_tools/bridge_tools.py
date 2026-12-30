@@ -453,12 +453,19 @@ def run_production_pipeline(project_name: str,
     Before anything is copied or launched it checks AT THE LOCUS: every image the stages
     run in is there (the staged `.sif` — refused with the `stage_apptainer_image` call to
     make otherwise; the docker image locally); every path the run binds — the shared path
-    parameters and every path cell of the samplesheet — exists; and the shared files
-    still hash to what the pipeline was built and proven with, where the path is the one
-    the build read. A file that diverged launches as `degraded`, never a bare success; so
-    does a value (a params.yaml value or a samplesheet value column) the build's own run
-    never used, named in `value_check`. A list a long samplesheet fills (those values,
-    paths that are missing) holds its first 50, with `<name>_count` beside it.
+    parameters and every path cell of the samplesheet — exists; and the shared files are
+    what the pipeline was built and proven with, where the path is the one the build
+    read (`reference_check`): a file by its sha256 (a file over 2 GiB, and a cluster
+    file with no recorded hash, by its size), an index's family of files and a directory
+    by every file's name and size. One that changed, or could not be compared, launches
+    as `degraded`, never a bare success; one that agrees by size alone is said to be
+    unchanged by size, its bytes not read, and is never counted as matched. A params.yaml
+    value the build's own run never used launches as `degraded` too
+    (`value_check.unproven`); a samplesheet value the build's rows did not hold (a seed,
+    an accession, a condition) is what a samplesheet is for: it is listed
+    (`value_check.new_samplesheet_values`) and marks nothing. A list a long samplesheet
+    fills (those values, paths that are missing) holds its first 50, with `<name>_count`
+    beside it.
 
     Inputs:
       pipeline     the name of a directory `build_pipeline` wrote under <workspace>/pipelines/,
@@ -478,7 +485,10 @@ def run_production_pipeline(project_name: str,
                    writes (main.nf, bin/, work/, results/, …), or a hand-edited file the build
                    would write over is refused.
       samplesheet  local CSV, one row per sample, with the columns the pipeline reads
-                   (`sample` first; paths absolute AT THE LOCUS). Required on the first
+                   (`sample` first; paths absolute AT THE LOCUS). UTF-8 text; what a
+                   spreadsheet adds around the values (a byte-order mark, Windows line
+                   endings, no last newline) is dropped: the run's samples.csv is written
+                   as plain lines, the file given untouched. Required on the first
                    launch into a run_dir. On a re-launch omit it to resume the run as it is,
                    or give the corrected sheet (a failed sample's row fixed or left out, rows
                    added): it is written over the run's samples.csv, `samplesheet.replaced`

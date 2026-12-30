@@ -19,6 +19,23 @@ params.outdir = 'results'
 // How outputs are published: copy, or link (a hard link, so no second copy on disk; results/ and work/ must share a filesystem).
 params.publish_dir_mode = 'copy'
 
+// plain_sheet(sheet): the samplesheet, rewritten where it is as plain lines when a spreadsheet saved it
+// (a byte-order mark, Windows or old-Mac line endings, no newline after the last row), so a script that
+// reads the file finds the values Nextflow's own reader finds. A sheet that is plain already is not touched.
+def plain_sheet(sheet) {
+    def held = new String(sheet.bytes, 'ISO-8859-1')   // one character per byte
+    def marked = held.length() >= 3 && [0xEF, 0xBB, 0xBF] == (0..2).collect { held.codePointAt(it) }
+    def plain = (marked ? held.substring(3) : held).replace('\r\n', '\n').replace('\r', '\n')
+    if (plain && !plain.endsWith('\n')) plain += '\n'
+    if (plain == held || held.indexOf(0) >= 0) return   // plain already, or no text this can read (UTF-16)
+    try { sheet.bytes = plain.getBytes('ISO-8859-1') }
+    catch (IOException e) {
+        error "${sheet} was saved by a spreadsheet (a byte-order mark, carriage returns or no last newline) " +
+            "and cannot be rewritten here (${e}): save it as plain text with Unix line endings"
+    }
+    log.info "${sheet.name}: rewritten as plain lines (it was saved by a spreadsheet)\n"
+}
+
 // checksum_of(files): one checksum of what the named files hold. A stage that reads the samplesheet or
 // calls a script takes it as an input, so -resume runs that stage again after an edit to one of them,
 // also an edit that leaves the file's size as it was.
@@ -121,6 +138,7 @@ process TABLE {
 workflow {
     if (workflow.profile.tokenize(',').contains('slurm') && !(workflow.container instanceof Map ? ['ALIGN', 'SORT', 'COUNT', 'TABLE'].every { workflow.container[it] } : workflow.container))
         error "nextflow.config, profile slurm: process.container is empty; set it to the .sif built from image sha256:c5d0c7ca366aa58f479e01f50cc99c35b6707c7e6d87fb919e7cd03a21ff4e89, sha256:d1585753f42f3b89a3c64bcb4bf8f5553befd15c1b388d954a8b995e21ecf9a1"
+    plain_sheet(file(params.samplesheet, checkIfExists: true))   // before anything reads it
     // runs/<stamp>/: every param as resolved and the samplesheet as read, written before
     // any task runs; nextflow.config writes trace.txt, report.html and timeline.html there.
     // The stamp is left out of params.json so the file re-runs as -params-file.

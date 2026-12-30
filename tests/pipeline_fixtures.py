@@ -323,7 +323,10 @@ class FakeCluster:
     """Stands in for the cluster a launch talks to: which paths exist, which sifs are
     staged, what the run directory holds, and what sbatch was asked. `observed` gives a
     shared path what a look at it finds there (`{exists, sha256, is_dir, size_bytes}`);
-    a path it does not name is there, with no hash beside it."""
+    a path it does not name is there, with no hash beside it. `listings` gives a prefix's
+    family or a directory the files a listing finds (`[(name, size)]`, or None for more
+    than are listed); one it does not name holds what this machine holds at that path,
+    or one small file when nothing is there."""
     def __init__(self, *, existing=(), sifs=(), run_state=None):
         self.existing = set(existing)
         self.sifs = set(sifs)
@@ -338,6 +341,7 @@ class FakeCluster:
         self.move_error = ""
         self.sbatch = None
         self.observed = {}
+        self.listings = {}
 
     def install(self, monkeypatch):
         from agent.skills import cluster_jobs, run_production, stage_apptainer, submit_workflow, transfer
@@ -363,6 +367,16 @@ class FakeCluster:
         monkeypatch.setattr(run_production, "_observe_cluster",
                             lambda env, paths, *, timeout: {p: self.observed.get(p, {"exists": True, "sha256": ""})
                                                             for p in paths})
+
+        def listing(path, family):
+            from agent.models import core_data
+            if path in self.listings:
+                return None if self.listings[path] is None else core_data.listing_of(self.listings[path])
+            here = core_data.listing_for_path(path, family=family)
+            return here if here is not None and here.files else core_data.listing_of([(Path(path).name, 1)])
+        monkeypatch.setattr(run_production, "_remote_listings", lambda env, *, families, directories, timeout: {
+            "family": {p: listing(p, True) for p in families},
+            "directory": {p: listing(p, False) for p in directories}})
 
         def upload(project_name, compute_env_name, local_path, remote_abs_path, access_path=None, timeout=600):
             self.uploads.append((local_path, remote_abs_path))

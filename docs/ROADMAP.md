@@ -188,15 +188,19 @@ what is true today so a later block starts from it; where one is a ruling it say
   `run_production_pipeline` refuses it (`run_production.pipeline_record_invalid`) and
   `list_installed_pipelines` lists it with the reason its record could not be read. The
   remedy is to build it again from its description; nothing converts one.
-- **A reference on a cluster that was cut short or replaced is not always caught at
-  launch.** A launch compares the sha256 a finished download left beside the file
-  (`<file>.source.sha256`) with the one the pipeline was built with. A file with no such
-  sidecar is reported as not compared and the launch goes ahead, downgraded
-  (`run_production.reference_unverified`); a path the pipeline was not built with (one
+- **A reference replaced by one of the same size is not always caught at launch.** A
+  launch compares a file by its sha256 on this machine (up to 2 GiB), and on a cluster
+  by its size and by the sha256 a finished download left beside it
+  (`<file>.source.sha256`) when the build recorded one; an index's family of files and a
+  directory are compared by every file's name and size, here and there. Nothing is
+  hashed on a login node and no file over 2 GiB is hashed anywhere, so bytes changed in
+  place under the same name and size are not seen: the answer says such a file is
+  unchanged by size and that its bytes were not read. A directory of more than 2000
+  files keeps no listing and is reported as not compared, the launch downgraded
+  (`run_production.reference_unverified`). A path the pipeline was not built with (one
   built on a laptop and pointed at the cluster's files) is reported as that and compared
-  with nothing. A file's size is read at launch and compared with nothing, though a
-  pipeline proven on the cluster recorded one, and the marker a cluster download writes
-  as its last act (`.acquired_<name>`) is read by nothing.
+  with nothing, and the marker a cluster download writes as its last act
+  (`.acquired_<name>`) is read by nothing.
 - **A proof on a cluster hashes no result.** Each published result is recorded with its
   size (nothing is hashed on a login node); a proof on this machine records its sha256
   as well.

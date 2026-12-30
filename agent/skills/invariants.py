@@ -144,9 +144,9 @@ REGISTRY: dict[str, Invariant] = {inv.id: inv for inv in [
                    "hashes to what was recorded (locus-aware: a cluster DB is checked over ssh)",
          enforced_by="agent.mcp_tools.pipeline_tools.build_pipeline",
          note="the build anchors every shared file the description names (sha256 up to the "
-              "cap, size above it, a prefix by existence) and a launch compares them at the "
-              "locus (run_production). How a reference was made or fetched is NOT in the "
-              "pipeline's record."),
+              "cap, size above it, a prefix's family and a directory by every file's name and "
+              "size) and a launch compares them at the locus (run_production). How a reference "
+              "was made or fetched is NOT in the pipeline's record."),
     _inv(id="I6", layer=LAYER_WORKFLOW, status=RETIRED,
          statement="every input/output path is absolute and every {PLACEHOLDER} in "
                    "usage.command_template is declared",

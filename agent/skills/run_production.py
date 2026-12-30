@@ -14,7 +14,7 @@ in is there (the staged .sif on a cluster, the docker image on a laptop); every 
 run binds — the shared path parameters and every path cell of the samplesheet — exists;
 and a shared file the pipeline was BUILT with still holds what it held then
 (`data_pins`). A file that changed launches, reported as `degraded`, never as a bare
-success; so does a value the proof never ran the pipeline with (`value_check`).
+success; so does a shared value the proof never ran the pipeline with (`value_check`).
 
 A run directory is Nextflow's launch directory, and `-resume` only works from the same
 one. The first launch creates it (on a cluster, as one transfer of the whole directory),
@@ -246,25 +246,50 @@ def _with_walltime(launcher: str, walltime: str, where: str) -> str:
     return text
 
 
-def _read_samplesheet(path: str, record: PipelineRecord) -> tuple[list[str], list[dict]]:
-    """The caller's samplesheet, checked against the columns the pipeline reads."""
+def _read_samplesheet(path: str, record: PipelineRecord) -> tuple[list[str], list[dict], str]:
+    """The caller's samplesheet, checked against the columns the pipeline reads: its
+    header, its rows, and the text the run keeps as its samples.csv (`_plain_sheet`)."""
     sp = Path(path)
     if not sp.is_file():
         raise _refuse("run_production.samplesheet_missing", f"samplesheet {path!r} is not a file on this machine",
                       remedy="give the local path of a CSV with one row per sample")
-    return _check_samplesheet(sp.read_text(encoding="utf-8"), record, path)
+    try:
+        text = sp.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise _refuse("run_production.samplesheet_not_utf8",
+                      f"samplesheet {path!r} is not UTF-8 text ({e.reason} at byte {e.start})",
+                      remedy="save it as `CSV UTF-8 (comma delimited)`; a spreadsheet's `Unicode Text` is "
+                             "UTF-16 and tab-separated")
+    header, rows = _check_samplesheet(text, record, path)
+    return header, rows, _plain_sheet(text)
+
+
+def _sheet_lines(text: str) -> list[list[str]]:
+    """A samplesheet's lines as Nextflow's `splitCsv` reads them: split on every comma,
+    blank lines skipped, nothing unquoted or trimmed. What a spreadsheet adds when it
+    saves one is no part of any value: a byte-order mark (`CSV UTF-8`), and Windows or
+    old-Mac line endings."""
+    plain = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    return [r for r in csv.reader(io.StringIO(plain), quoting=csv.QUOTE_NONE) if r]
+
+
+def _plain_sheet(text: str) -> str:
+    """`text` as a run keeps it for its samples.csv: the lines the launch read and
+    checked (`_sheet_lines`), each ended by one newline, and nothing else. A script
+    that reads the file itself then sees what Nextflow sees: no carriage return on a
+    row's last value, no mark before the header, no last row a `read` loop drops for
+    want of a newline."""
+    return "".join(",".join(r) + "\n" for r in _sheet_lines(text))
 
 
 def _check_samplesheet(text: str, record: PipelineRecord, where: str) -> tuple[list[str], list[dict]]:
-    """A samplesheet's header and rows, read as Nextflow's `splitCsv(header: true)`
-    reads them: split on every comma, blank lines skipped, nothing unquoted or trimmed.
-    Refused unless every row has the header's fields, no cell holds a quote or a
-    leading or trailing space (Nextflow keeps both in the value), every column the
-    pipeline reads is there, and every cell can be run: the sample names a directory
-    and the files under it, a value a stage binds is pasted into its shell command (the
-    rule params= values follow), and a path is absolute and plain."""
-    # a byte-order mark (a spreadsheet's "CSV UTF-8") is dropped, as Nextflow drops it
-    lines = [r for r in csv.reader(io.StringIO(text.removeprefix("\ufeff")), quoting=csv.QUOTE_NONE) if r]
+    """A samplesheet's header and rows (`_sheet_lines`). Refused unless every row has
+    the header's fields, no cell holds a quote or a leading or trailing space (Nextflow
+    keeps both in the value), every column the pipeline reads is there, and every cell
+    can be run: the sample names a directory and the files under it, a value a stage
+    binds is pasted into its shell command (the rule params= values follow), and a path
+    is absolute and plain."""
+    lines = _sheet_lines(text)
     header = lines[0] if lines else []
     if "" in header:
         raise _refuse("run_production.samplesheet_malformed",
@@ -518,6 +543,50 @@ def _remote_prefixes_exist(env: dict, prefixes: list[str], *, timeout: int) -> d
     return {"ok": not missing, "missing": missing}
 
 
+def _remote_listings(env: dict, *, families: list[str], directories: list[str], timeout: int) -> dict:
+    """{"family": {prefix: listing}, "directory": {path: listing}} for index families and
+    directories on the cluster: each file's name and size from one `find` per path (a
+    family's files beside the prefix, a directory's tree), one ssh hop, no file read.
+    Links are read through, as `core_data.listing_for_path` reads them here. A listing
+    is a `core_data.FileListing`, or None for a path holding more than
+    `LISTING_MAX_FILES` files: the walk stops there, since it runs on a login node."""
+    asked = [("family", p) for p in families if p] + [("directory", p) for p in directories if p]
+    out: dict[str, dict] = {"family": {}, "directory": {}}
+    if not asked:
+        return out
+    bad = [p for _, p in asked if not cluster_jobs._ABS_SAFE_PATH_RE.match(p)]
+    if bad:
+        raise _refuse("run_production.unsafe_input_path",
+                      f"path(s) hold characters a remote check cannot carry: {bad[:5]}")
+    q, cap = shlex.quote, core_data.LISTING_MAX_FILES + 1
+    finds = []
+    for i, (kind, path) in enumerate(asked):
+        if kind == "family":
+            beside, stem = os.path.split(path)
+            where, name = f"{q(beside)} -mindepth 1 -maxdepth 1 -name {q(stem + '*')}", "%f"
+        else:
+            beside, where, name = path, q(path), "%P"
+        fmt = f"LISTED {i} %s {name}\\n"                    # the newline is find's to write
+        # -L: a link is the file or directory it leads to; `-type l` is then a link to nothing
+        finds.append(f"fresh {q(beside)}; find -L {where} \\( -type f -o -type l \\) -printf {q(fmt)} "
+                     f"2>/dev/null | head -n {cap}")
+    res = subprocess.run(_ssh_argv(env, _login_shell(_SEEN_FN + "; ".join(finds))), capture_output=True,
+                         text=True, timeout=timeout)
+    if res.returncode != 0:
+        hint = _ssh_failure_hint(res.stderr or "", env.get("host", "?"))
+        raise _Refusal(broke("run_production.input_check_ssh_failed",
+                             error=f"remote listing ssh failed (rc={res.returncode}): "
+                                   f"{(res.stderr or '').strip()[:300]}", **({"hint": hint} if hint else {})))
+    seen: dict[int, list[tuple[str, int]]] = {i: [] for i in range(len(asked))}
+    for line in (res.stdout or "").splitlines():
+        m = re.fullmatch(r"LISTED (\d+) (\d+) (.+)", line)
+        if m and int(m[1]) in seen:
+            seen[int(m[1])].append((m[3], int(m[2])))
+    for i, (kind, path) in enumerate(asked):
+        out[kind][path] = core_data.listing_of(seen[i]) if len(seen[i]) < cap else None
+    return out
+
+
 def _check_paths_cluster(env: dict, paths: list[str], prefixes: list[str], *, timeout: int) -> None:
     res = cluster_jobs.remote_paths_exist(env, paths, timeout=timeout)
     if "error" in res and not res.get("missing_paths"):
@@ -530,26 +599,31 @@ def _check_paths_cluster(env: dict, paths: list[str], prefixes: list[str], *, ti
 
 
 def _value_check(record: PipelineRecord, effective: Mapping[str, str], rows: list[dict]) -> dict:
-    """The value parameters this launch binds (params.yaml values and the samplesheet's
-    value columns, never the sample's name) against what the proof ran the pipeline
-    with: {status: checked, unproven: [{param, values, proven}]}. A value the proof never
-    ran is a run the pipeline was not proven on — legitimate, but not one to start
-    without being told. A column whose every row is its own value (a seed, an accession)
-    lists its first `_LISTED` and states how many there are (`values_count`)."""
-    ran_with = {p.name: {str(p.default or "")} for p in record.params
-                if p.kind == "shared" and p.value_kind == "value"}
+    """The values this launch binds against what the proof ran the pipeline with:
+    {status: checked, unproven: [{param, values, proven}], new_samplesheet_values: [the same]}.
+
+    `unproven` is a SHARED value (a params.yaml key) the proof never ran: one setting for
+    every sample, so another value is the pipeline in a mode it was not proven in.
+    Legitimate, but not one to start without being told, and the launch is marked for it.
+
+    `new_samplesheet_values` is a samplesheet value column (never the sample's name)
+    holding a value the build's rows did not: what a samplesheet is for (a seed, an
+    accession, a condition), so it is listed and the launch is not marked. A column
+    whose every row is its own value lists its first `_LISTED` and states how many
+    there are (`values_count`)."""
+    def new(bound: dict[str, set], ran_with: dict[str, set]) -> list[dict]:
+        return [{"param": name.lower(), **_first("values", sorted(values - ran_with[name])),
+                 **_first("proven", sorted(ran_with[name]))}
+                for name, values in sorted(bound.items()) if values - ran_with[name]]
+
+    shared = [p for p in record.params if p.kind == "shared" and p.value_kind == "value"]
     columns = [c for c in record.samplesheet.columns if c.value_kind == "value" and c.name != _SAMPLE_KEY]
-    ran_with |= {c.placeholder: {r.get(c.name, "") for r in record.samplesheet.rows} for c in columns}
-    bound = {p.name: {effective.get(p.name.lower(), "")} for p in record.params
-             if p.kind == "shared" and p.value_kind == "value"}
-    bound |= {c.placeholder: {r.get(c.name, "") for r in rows} for c in columns if rows}
-    unproven = []
-    for name, values in sorted(bound.items()):
-        new = sorted(values - ran_with[name])
-        if new:
-            unproven.append({"param": name.lower(), **_first("values", new),
-                             **_first("proven", sorted(ran_with[name]))})
-    return {"status": "checked", "unproven": unproven}
+    return {"status": "checked",
+            "unproven": new({p.name: {effective.get(p.name.lower(), "")} for p in shared},
+                            {p.name: {str(p.default or "")} for p in shared}),
+            "new_samplesheet_values": new(
+                {c.placeholder: {r.get(c.name, "") for r in rows} for c in columns if rows},
+                {c.placeholder: {r.get(c.name, "") for r in record.samplesheet.rows} for c in columns})}
 
 
 def _observe_cluster(env: dict, paths: list[str], *, timeout: int) -> dict:
@@ -571,9 +645,10 @@ def _observe_cluster(env: dict, paths: list[str], *, timeout: int) -> dict:
 def _reference_check(record: PipelineRecord, shared: Mapping[str, str], *, locus: str,
                      env: dict, timeout: int) -> dict:
     """The shared files this run binds against what the pipeline was BUILT with
-    (`record.inputs`); one verdict. A prefix parameter names a family of files (an
-    index), observed as such rather than as one file; a path another parameter also
-    names as a file is observed as that file."""
+    (`record.inputs`); one verdict (`data_pins.status_of`). A prefix parameter names a
+    family of files (an index), observed as such rather than as one file; a path another
+    parameter also names as a file is observed as that file too, each under its own
+    parameter."""
     if not shared:
         return {"status": data_pins.NOT_ATTEMPTED, "reason": "the pipeline binds no shared path parameter",
                 "locus": locus, "findings": []}
@@ -581,40 +656,37 @@ def _reference_check(record: PipelineRecord, shared: Mapping[str, str], *, locus
     if locus == "cluster":
         families = {p.name.lower() for p in record.params if p.kind == "shared" and p.value_kind == "prefix"}
         plain = sorted({path for slot, path in shared.items() if slot not in families})
-        observed = _observe_cluster(env, plain, timeout=timeout) if plain else {}
-        family = sorted({path for slot, path in shared.items() if slot in families} - set(plain))
-        if family:
-            missing = set(_remote_prefixes_exist(env, family, timeout=timeout)["missing"])
-            observed.update({p: {"exists": p not in missing, "sha256": ""} for p in family})
-    findings = data_pins.check_bound_inputs(
-        [i.model_dump() for i in record.inputs], shared, locus=locus,
-        remote_presence={p: o.get("exists") for p, o in observed.items()},
-        remote_sha256={p: o.get("sha256", "") for p, o in observed.items()})["findings"]
-    counts = {v: sum(1 for f in findings if f["verdict"] == v)
-              for v in (data_pins.MATCH, data_pins.DIVERGED, data_pins.UNANCHORED, data_pins.UNVERIFIED)}
-    # Four answers, stated apart: a file the pipeline was built with that CHANGED (diverged
-    # — the run launches, downgraded); one that could not be compared at this locus
-    # (unverified — downgraded too, the anchor existed); every one matched (verified); and
-    # a file the pipeline was never built with (unanchored — a new reference, nothing to
-    # compare, said so, never rounded up into a verdict either way).
-    if counts[data_pins.DIVERGED]:
-        status = data_pins.DIVERGED
-    elif counts[data_pins.UNVERIFIED]:
-        status = data_pins.UNVERIFIED
-    elif counts[data_pins.MATCH] == len(findings):
-        status = data_pins.VERIFIED
-    else:
-        status = data_pins.UNANCHORED
-    out = {"status": status, "findings": findings, "counts": counts, "locus": locus}
+        seen = _observe_cluster(env, plain, timeout=timeout) if plain else {}
+        listed = _remote_listings(env, families=sorted({path for slot, path in shared.items() if slot in families}),
+                                  directories=[path for path in plain if seen[path].get("is_dir")], timeout=timeout)
+        for slot, path in shared.items():
+            if slot in families:
+                listing = listed["family"][path]            # None: more files than are listed
+                observed[slot] = {"exists": listing is None or listing.files > 0,
+                                  "listing": listing.model_dump() if listing else None}
+            else:
+                listing = listed["directory"].get(path)
+                observed[slot] = {**seen[path], "listing": listing.model_dump() if listing else None}
+    # Five answers, stated apart (`data_pins.status_of`): a file the pipeline was built with
+    # that CHANGED (diverged: the run launches, downgraded); one that could not be compared
+    # at this locus (unverified: downgraded too, the anchor existed); every one matched by
+    # content (verified); every one matched or, having no content hash, agreed by size
+    # (same_size); and a file the pipeline was never built with (unanchored: a new
+    # reference, nothing to compare, said so, never rounded up into a verdict either way).
+    check = data_pins.check_bound_inputs([i.model_dump() for i in record.inputs], shared, locus=locus,
+                                         observed=observed)
+    out = {"status": check["status"], "findings": check["findings"], "counts": check["counts"], "locus": locus}
     out["summary"] = data_pins.summarize(out)
     return out
 
 
 def _disclose(result: dict, reference_check: Mapping, value_check: Mapping) -> dict:
     """Attach the data-pin verdict and the value check, and DOWNGRADE a launch that
-    could not stand behind its data or its values. Neither refuses — re-running
+    could not stand behind its data or its shared values. Neither refuses — re-running
     against a newer reference, or in a mode the proof never ran, is legitimate; doing
-    it without being told is the failure this closes."""
+    it without being told is the failure this closes. A reference that agrees with its
+    anchor by size, and a samplesheet value the build's rows did not hold, are stated
+    in the answer and downgrade nothing."""
     if not isinstance(result, dict):                            # pragma: no cover
         return result
     out = {**result, "reference_check": dict(reference_check), "value_check": dict(value_check)}
@@ -843,7 +915,7 @@ def _sheet_change(held: str, rows: list[dict]) -> dict:
     stay as they are, and which are changed, added or dropped (the first `_LISTED`
     names of each). `held` is the samples.csv the run directory
     holds, read as the launch reads one; a sheet with no `sample` column holds no row."""
-    lines = [r for r in csv.reader(io.StringIO(held.removeprefix("\ufeff")), quoting=csv.QUOTE_NONE) if r]
+    lines = _sheet_lines(held)
     header = lines[0] if lines else []
     before = {r[_SAMPLE_KEY]: r for r in (dict(zip(header, ln)) for ln in lines[1:]) if r.get(_SAMPLE_KEY)}
     after = {r[_SAMPLE_KEY]: r for r in rows}
@@ -855,29 +927,30 @@ def _sheet_change(held: str, rows: list[dict]) -> dict:
             **{f"samples_{k}": v[:_LISTED] for k, v in kinds.items()}}
 
 
-def _place_run_files(pdir: Path, rels: list[str], samplesheet: str, run_dir: Path,
-                     texts: Mapping[str, str]) -> list[str]:
+def _place_run_files(pdir: Path, rels: list[str], run_dir: Path, texts: Mapping[str, str]) -> list[str]:
     """Create `run_dir` with a run's first contents: every carried file (copied with
-    its mode, so the pipeline's scripts stay executable; a file in `texts` then holds
-    that text instead) and the samplesheet as samples.csv. Returns their relative paths."""
-    sources = [(rel, pdir / rel) for rel in rels] + [(SAMPLESHEET_FILENAME, Path(samplesheet))]
-    for rel, src in sources:
+    its mode, so the pipeline's scripts stay executable), then each of `texts` written
+    as that file: the run's samples.csv (the samplesheet as the launch read it, never a
+    copy of the file given) and a carried file this launch changed. Returns the
+    relative paths."""
+    for rel in rels:
         dst = run_dir / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
+        shutil.copy2(pdir / rel, dst)
     for rel, text in texts.items():
-        (run_dir / rel).write_text(text)
-    return [rel for rel, _ in sources]
+        (run_dir / rel).write_text(text, encoding="utf-8")
+    return [*rels, *(rel for rel in texts if rel not in rels)]
 
 
 def _materialize_remote(*, project_name: str, env: dict, env_name: str, run_dir: str, pdir: Path,
-                        rels: list[str], samplesheet: str, reused: bool, changed: Mapping[str, str],
+                        rels: list[str], reused: bool, changed: Mapping[str, str],
                         refresh: list[str], held: Optional[list[str]], access_path: Optional[str],
                         timeout: int) -> dict:
     """Put the run in `run_dir` on the cluster. A re-launch rewrites `changed` in place,
     and `refresh` (the files an earlier build there lacks or had differently) from the
     pipeline directory, each with its permission bits. A
-    first launch assembles the run directory here and sends it as ONE transfer, which
+    first launch assembles the run directory here (the carried files, and `changed`:
+    its samples.csv and what the launch's params= and walltime= rewrote) and sends it as ONE transfer, which
     creates it on the cluster, and only there, under the path the project is authorized
     to write; when the directory is there already (`held` is what it holds, none of it a
     name the launch writes) the transfer lands under `_INCOMING` inside it and the run's
@@ -890,7 +963,7 @@ def _materialize_remote(*, project_name: str, env: dict, env_name: str, run_dir:
     into = f"{run_dir}/{_INCOMING}" if held is not None else run_dir
     staged = Path(tempfile.mkdtemp(prefix="run_", dir=transfer.staging_dir("cluster_render_staging")))
     tree = staged / "run"     # made with the usual mode; mkdtemp's 0700 would travel with `scp -p`
-    placed = _place_run_files(pdir, rels, samplesheet, tree, changed)
+    placed = _place_run_files(pdir, rels, tree, changed)
     up = transfer.upload(project_name=project_name, compute_env_name=env_name, local_path=str(tree),
                          remote_abs_path=into, access_path=access_path, timeout=timeout)
     if up.get("outcome") == "loop":
@@ -935,7 +1008,7 @@ def _move_incoming_remote(env: dict, run_dir: str, names: list[str], *, timeout:
                                     f"{moved or 'nothing else'} from {run_dir}, then launch again"))
 
 
-def _materialize_local(*, run_dir: str, pdir: Path, rels: list[str], samplesheet: str, reused: bool,
+def _materialize_local(*, run_dir: str, pdir: Path, rels: list[str], reused: bool,
                        changed: Mapping[str, str], refresh: list[str], held: Optional[list[str]]) -> dict:
     rd = Path(run_dir)
     if reused:
@@ -943,11 +1016,11 @@ def _materialize_local(*, run_dir: str, pdir: Path, rels: list[str], samplesheet
             (rd / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(pdir / rel, rd / rel)
         for rel, text in changed.items():
-            (rd / rel).write_text(text)
+            (rd / rel).write_text(text, encoding="utf-8")
         return {"reused": True, "files_copied": [], "files_rewritten": sorted(changed),
                 **({"render_refreshed": list(refresh)} if refresh else {})}
     return {"reused": False,
-            "files_copied": [str(rd / rel) for rel in _place_run_files(pdir, rels, samplesheet, rd, changed)],
+            "files_copied": [str(rd / rel) for rel in _place_run_files(pdir, rels, rd, changed)],
             **({"run_dir_held": held} if held is not None else {})}
 
 
@@ -1038,8 +1111,9 @@ def run_production_pipeline(project_name: str,
 
         header: list[str] = []
         rows: list[dict] = []
+        sheet_text = ""
         if samplesheet:
-            header, rows = _read_samplesheet(samplesheet, record)
+            header, rows, sheet_text = _read_samplesheet(samplesheet, record)
         _check_params(params, (pdir / _PARAMS_FILE).read_text(), str(pdir / _PARAMS_FILE))
         _check_params(launch_params, (pdir / _PARAMS_FILE).read_text(), str(pdir / _PARAMS_FILE))
         launch_over = {str(k): str(v) for k, v in (launch_params or {}).items()}
@@ -1075,8 +1149,9 @@ def run_production_pipeline(project_name: str,
                                      "resume the run as it is")
         elif reused:
             # a re-launch runs the samples.csv the run directory holds: held to the same rules
-            header, rows = _check_samplesheet(state["texts"].get(SAMPLESHEET_FILENAME, ""), record,
-                                              f"{normed_dir}/{SAMPLESHEET_FILENAME}")
+            held_sheet = state["texts"].get(SAMPLESHEET_FILENAME, "")
+            header, rows = _check_samplesheet(held_sheet, record, f"{normed_dir}/{SAMPLESHEET_FILENAME}")
+            sheet_text = _plain_sheet(held_sheet)
         if reused:
             # What runs is the run directory's copy, not the template it came from. What a
             # launch writes itself is reported by what it holds (`params`, `walltime`), not
@@ -1102,10 +1177,11 @@ def run_production_pipeline(project_name: str,
                   _LAUNCHER: (_with_walltime(base[_LAUNCHER], walltime, where[_LAUNCHER]) if walltime
                               else base[_LAUNCHER])}
         changed = {rel: text for rel, text in config.items() if text != held_text[rel]}
-        if sheet_change is not None:
-            sheet_text = Path(samplesheet).read_text(encoding="utf-8")
-            if sheet_text != state["texts"].get(SAMPLESHEET_FILENAME, ""):
-                changed[SAMPLESHEET_FILENAME] = sheet_text
+        # The run's samples.csv holds the sheet as read (`_plain_sheet`): written on a first
+        # launch, and on a re-launch when that is not what the directory holds (another sheet
+        # was given, or the one held there was saved by a spreadsheet).
+        if not reused or sheet_text != state["texts"].get(SAMPLESHEET_FILENAME, ""):
+            changed[SAMPLESHEET_FILENAME] = sheet_text
         results = _results_dir(normed_dir, effective)
         if not transfer._under(normed_dir, results):
             _authorize_outdir(project, env, results)
@@ -1136,11 +1212,11 @@ def run_production_pipeline(project_name: str,
         # ─── The run directory ──────────────────────────────────────────
         if env_type == "ssh":
             placed = _materialize_remote(project_name=project_name, env=env, env_name=compute_env_name,
-                                         run_dir=normed_dir, pdir=pdir, rels=rels, samplesheet=samplesheet,
+                                         run_dir=normed_dir, pdir=pdir, rels=rels,
                                          reused=reused, changed=changed, refresh=refresh, held=held,
                                          access_path=access_path, timeout=timeout)
         else:
-            placed = _materialize_local(run_dir=normed_dir, pdir=pdir, rels=rels, samplesheet=samplesheet,
+            placed = _materialize_local(run_dir=normed_dir, pdir=pdir, rels=rels,
                                         reused=reused, changed=changed, refresh=refresh, held=held)
         if params_added:
             placed["params_added"] = params_added

@@ -95,7 +95,7 @@ about it.
 | Cheat | Guard |
 |---|---|
 | L6.a — a stage reads a file nothing declares | a placeholder that names no column, param, earlier stage's output or built-in is refused when the description is checked, as is a stage that reads a later stage or its own output — `tests/test_pipeline_record.py` |
-| L6.b — a shared file changes between the build and a production run | every shared file a param names is anchored at build (sha256 up to 2 GiB, size above that) and a production launch compares what it binds against those anchors, reporting a divergence — `tests/test_data_pins.py`, `tests/integration/honesty/L14_compute_env_safety/test_run_production_surface.py` |
+| L6.b — a shared file changes between the build and a production run | every shared file a param names is anchored at build (sha256 up to 2 GiB, size above that; an index's family of files and a directory by every file's name and size) and a production launch compares what it binds against those anchors, reporting a divergence and never calling an agreement by size a match — `tests/test_data_pins.py`, `tests/integration/honesty/L14_compute_env_safety/test_run_production_surface.py` |
 | L6.c — `patch_pipeline` writes to a runtime-captured field (pipeline_steps, install_steps, packages, ...) | PATCHABLE_KEYS allowlist — `test_invariants.test_patch_pipeline_blocks_runtime_captured_keys` |
 | L6.d — synthesize an install_method but lie about its corpus / grounding | `synth_build` re-verifies the submission: EXTRACTED must appear verbatim in the named file; AGENT_AUTHORED must be GROUNDED — `tests/test_synthesis.py`, `tests/test_provenance.py` |
 

@@ -495,6 +495,7 @@ class TestTheTool:
         c.files = _Anywhere()
         c.listing = _published(record)
         c.observed = {GTF: {"exists": True, "sha256": "ab" * 32, "is_dir": False, "size_bytes": 1234}}
+        c.listings = {INDEX: [("chr22.1.ht2", 100), ("chr22.2.ht2", 50)]}
         return c
 
     def _build(self, description, **kw):
@@ -521,12 +522,16 @@ class TestTheTool:
         assert rec.proof.run_record == RUN and (d / RUN / "trace.txt").is_file()
         assert (d / RUN / f"rnaseq_counts-{JOB}.out").is_file()
         assert _edited(d) == []
-        # the shared files, as they were on the cluster: the sidecar's hash and the size; a prefix by existence
+        # the shared files, as they were on the cluster: the sidecar's hash and the size; a prefix's
+        # family by its files' names and sizes
+        from agent.models.core_data import listing_of
         anchors = {i.param: i for i in rec.inputs}
         assert (anchors["gtf"].path, anchors["gtf"].kind, anchors["gtf"].sha256, anchors["gtf"].size_bytes) == \
             (GTF, "file", "ab" * 32, 1234)
+        assert anchors["gtf"].listing is None
         assert (anchors["hisat2_index"].path, anchors["hisat2_index"].kind, anchors["hisat2_index"].sha256) == \
             (INDEX, "prefix", None)
+        assert anchors["hisat2_index"].listing == listing_of([("chr22.1.ht2", 100), ("chr22.2.ht2", 50)])
         # the page and the inventory say where it ran
         page = (d / "pipeline.html").read_text()
         assert f"on <b>hpc</b> as SLURM job <code>{JOB}</code>" in page and "queue time included" in page

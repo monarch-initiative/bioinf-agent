@@ -18,7 +18,8 @@ Single source of truth for:
   - RuntimeEnvironment (conda | jar-in-conda | r | docker | native; GPU fields)
   - Install-draft records (PackageRecord, InstallStep; PipelineStep: a command
                         run_in_env ran in a host env)
-  - Content anchors    (ContentAnchor, anchor_for_path: what a shared file was at build)
+  - Content anchors    (ContentAnchor, anchor_for_path: what a shared file was at build;
+                        FileListing, listing_for_path: what a family or a directory held)
   - Provenance schema  (one pipeline run on one sample; AssemblyInput for scaffolding)
   - SampleMeta schema  (source metadata for a sequencing run)
   - PhenopacketMeta    (GA4GH phenopacket clinical/genomic record)
@@ -1074,6 +1075,80 @@ def anchor_for_path(path: Any) -> Optional[ContentAnchor]:
         return ContentAnchor(kind="file", sha256=sha256_file(p), size_bytes=size)
     except OSError:
         return None
+
+
+#: The most files a family or a directory is listed for. A directory holding more is not
+#: walked to its end (on a cluster the walk runs on a login node): it keeps no listing, and
+#: a launch says it could not be compared.
+LISTING_MAX_FILES = 2000
+
+
+class FileListing(BaseModel):
+    """What a family of files (a prefix) or a directory HELD, without reading a byte: how
+    many files, their total size, and one checksum over every file's name and size. A
+    file that was cut short, renamed, added or removed changes it; a file replaced by
+    another of the same name and size does not, and nothing here claims otherwise."""
+    model_config = ConfigDict(extra="forbid")
+
+    files:       int
+    total_bytes: int
+    sha256:      str                 # of the lines `<name>\t<size>`, sorted by name
+
+
+def listing_of(entries: Any) -> FileListing:
+    """THE one listing checksum, over (name, size) pairs however they were observed (a
+    walk on this machine, a `find` on a cluster), so two loci cannot spell it two ways."""
+    rows = sorted(((str(n), int(s)) for n, s in entries), key=lambda e: e[0].encode("utf-8", "surrogateescape"))
+    return FileListing(files=len(rows), total_bytes=sum(s for _, s in rows),
+                       sha256=sha256_text("".join(f"{n}\t{s}\n" for n, s in rows)))
+
+
+def listing_for_path(path: Any, *, family: bool = False) -> Optional[FileListing]:
+    """List what is at `path` on this machine NOW. A `family` is every file named
+    `<path>*` beside it (what a prefix parameter stages); otherwise `path` is a directory
+    and the listing holds every file under it, named by its path inside it. A symbolic
+    link is read through, as the tool that opens it reads through it: a link to a file
+    is listed with that file's size and a link to a directory is entered (never one that
+    leads back to a directory it is inside); a link to nothing is listed as itself.
+    None when there are more than LISTING_MAX_FILES files or the path cannot be read;
+    nothing there is an empty listing."""
+    import glob
+    import os
+    p = str(Path(str(path)).expanduser())
+    entries: list[tuple[str, int]] = []
+
+    def add(name: str, full: str) -> None:
+        if os.path.isfile(full):
+            entries.append((name, os.stat(full).st_size))
+        elif os.path.islink(full) and not os.path.exists(full):
+            entries.append((name, os.lstat(full).st_size))
+
+    def walk(top: str, inside: str, above: frozenset) -> bool:
+        """False once there are more files than are listed."""
+        real = os.path.realpath(top)
+        if real in above:
+            return True
+        with os.scandir(top) as found:
+            for entry in found:
+                name = os.path.join(inside, entry.name)
+                if entry.is_dir():
+                    if not walk(entry.path, name, above | {real}):
+                        return False
+                else:
+                    add(name, entry.path)
+                if len(entries) > LISTING_MAX_FILES:
+                    return False
+        return True
+
+    try:
+        if family:
+            for hit in glob.glob(glob.escape(p) + "*"):
+                add(os.path.basename(hit), hit)
+        elif os.path.isdir(p) and not walk(p, "", frozenset()):
+            return None
+    except OSError:
+        return None
+    return listing_of(entries) if len(entries) <= LISTING_MAX_FILES else None
 
 
 class InstallStep(BaseModel):

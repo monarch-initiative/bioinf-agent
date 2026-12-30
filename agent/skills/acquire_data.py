@@ -682,7 +682,8 @@ def acquire_via_recipe(*, name: str, recipe_local_path: str = "", compute_env: s
 
 def _probe_cluster_path(env: dict, path: str, *, timeout: int = _PROBE_TIMEOUT) -> dict:
     """ONE ssh hop that reports {exists, is_dir, size_bytes, sha256} for a cluster path.
-    A file's size via `du -sb`; a directory states `is_dir` and no size (its tree is not
+    A file's size via `du -sbD` (of the file a link leads to, not of the link); a
+    directory states `is_dir` and no size (its tree is not
     walked on the login node). sha256 read from a `<path>.source.sha256` sidecar if
     present (the reproducibility anchor written by the download job).
     Returns {"error": ...} if the ssh itself fails (session down / unreachable)."""
@@ -692,7 +693,7 @@ def _probe_cluster_path(env: dict, path: str, *, timeout: int = _PROBE_TIMEOUT) 
     # Emit tagged lines so a MOTD banner can't confuse the parse.
     body = (
         _SEEN_FN + f"if seen {q}; then echo EXISTS=1; else echo EXISTS=0; fi; "
-        f"if [ -d {q} ]; then echo DIR=1; elif [ -e {q} ]; then du -sb {q} 2>/dev/null | cut -f1 | "
+        f"if [ -d {q} ]; then echo DIR=1; elif [ -e {q} ]; then du -sbD {q} 2>/dev/null | cut -f1 | "
         f"sed \"s/^/SIZE=/\"; fi; "
         f"if seen {q_side}; then head -n1 {q_side} | sed \"s/^/SHA=/\"; fi"
     )

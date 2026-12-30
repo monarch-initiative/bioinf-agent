@@ -529,18 +529,56 @@ class TestRealNextflow:
         assert params["merge_script"] == "bin/merge_counts.R" and params["design"] == "condition"
         assert (runs[-1] / "samples.csv").read_text().splitlines()[0] == "sample,reads,donor,condition"
 
+    @pytest.mark.parametrize("saved", [
+        lambda plain: b"\xef\xbb\xbf" + plain.replace(b"\n", b"\r\n"),
+        lambda plain: plain.replace(b"\n", b"\r"),
+        lambda plain: plain.rstrip(b"\n"),
+    ], ids=["mark_and_windows_lines", "old_mac_lines", "no_last_newline"])
+    def test_a_sheet_a_spreadsheet_saved_is_plain_lines_before_anything_reads_it(self, tmp_path, saved):
+        """Run by hand, with a samples.csv written in a spreadsheet: the pipeline rewrites
+        it where it is before a row or a script reads it, keeps that as the run's record,
+        and builds the rows it always built. A value beyond ASCII comes through as its bytes."""
+        rec = _point_at_real_files(de_record(), tmp_path / "data")
+        d = _write(render_nextflow(rec), tmp_path / "pipe")
+        plain = (d / "samples.csv").read_bytes().replace(b"untrt", "untrait\u00e9".encode("utf-8"))
+        assert plain.endswith(b"\n") and b"\r" not in plain and "\u00e9".encode("utf-8") in plain
+        (d / "samples.csv").write_bytes(saved(plain))
+        run = _nextflow(d, "run", "main.nf", "-profile", "local", "-params-file", "params.yaml", "-preview")
+        assert run.returncode == 0, run.stdout + run.stderr
+        assert (d / "samples.csv").read_bytes() == plain
+        assert "samples.csv: rewritten as plain lines" in run.stdout
+        (stamp,) = (d / "runs").iterdir()
+        assert (stamp / "samples.csv").read_bytes() == plain
+
+    def test_a_plain_sheet_is_not_touched_and_one_no_text_reader_can_read_is_left_alone(self, tmp_path):
+        rec = _point_at_real_files(de_record(), tmp_path / "data")
+        d = _write(render_nextflow(rec), tmp_path / "pipe")
+        sheet = d / "samples.csv"
+        before = sheet.stat().st_mtime_ns
+        run = _nextflow(d, "run", "main.nf", "-profile", "local", "-params-file", "params.yaml", "-preview")
+        assert run.returncode == 0, run.stdout + run.stderr
+        assert sheet.stat().st_mtime_ns == before and "rewritten" not in run.stdout
+        # UTF-16 (a spreadsheet's "Unicode Text"): every other byte is NUL, and it is not rewritten into
+        # something worse; the run then fails on its own reading of the rows
+        utf16 = sheet.read_text().replace("\n", "\r\n").encode("utf-16")
+        sheet.write_bytes(utf16)
+        _nextflow(d, "run", "main.nf", "-profile", "local", "-params-file", "params.yaml", "-preview")
+        assert sheet.read_bytes() == utf16
+
 
 def test_a_launch_names_a_sheet_value_the_proof_never_ran():
     """`condition` reaches DESeq2 through the samplesheet, not a placeholder, so the
-    values it ran with are the description's rows: a launch with another is a run the
-    pipeline was not proven on, and says so."""
+    values it ran with are the description's rows: a launch with another names it
+    among the samplesheet's new values, where a reader finds it, and is not marked for
+    it as it is for a shared value."""
     from agent.skills import run_production
     rec = de_record()
     ran = sorted({r["condition"] for r in rec.samplesheet.rows})
     same = run_production._value_check(rec, {}, [dict(r) for r in rec.samplesheet.rows])
-    assert not any(u["param"] == "condition" for u in same["unproven"]), same
+    assert not any(u["param"] == "condition" for u in same["new_samplesheet_values"]), same
     other = run_production._value_check(rec, {}, [{**r, "condition": "knockout"} for r in rec.samplesheet.rows])
-    assert {"param": "condition", "values": ["knockout"], "proven": ran} in other["unproven"], other
+    assert {"param": "condition", "values": ["knockout"], "proven": ran} in other["new_samplesheet_values"], other
+    assert not any(u["param"] == "condition" for u in other["unproven"]), other
 
 
 def test_a_column_a_command_names_keeps_the_command_rule_when_a_stage_reads_the_samplesheet():

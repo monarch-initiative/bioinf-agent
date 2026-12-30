@@ -89,11 +89,12 @@ def test_an_oversized_file_is_size_anchored_rather_than_hashed(tmp_path, monkeyp
 
 def test_an_oversized_input_is_not_reported_as_mutated(tmp_path, monkeypatch):
     """A file anchored by its digest and observed above the cap (sha256=None) must not
-    compare as a mismatch — a report crying a false mutation is itself a lie."""
+    compare as a mismatch — a report crying a false mutation is itself a lie. The sizes
+    are what both sides hold, and they agree: unchanged by size, never a match."""
     reads = _reads(tmp_path)
     built = cd.anchor_for_path(reads)
     anchors = [{"param": "r1", "path": reads, **built.model_dump()}]
     monkeypatch.setattr(cd, "ANCHOR_HASH_CAP_BYTES", 4)
     r = data_pins.check_bound_inputs(anchors, {"r1": reads})
     assert r["counts"][data_pins.DIVERGED] == 0
-    assert r["findings"][0]["verdict"] == data_pins.UNVERIFIED
+    assert r["findings"][0]["verdict"] == data_pins.SAME_SIZE

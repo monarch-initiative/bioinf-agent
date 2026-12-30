@@ -59,6 +59,35 @@ def description(tmp_path, frozen, proof) -> dict:
     return description_on_disk(tmp_path)
 
 
+def test_a_build_keeps_what_each_shared_file_was(description, tmp_path):
+    """What a later launch is compared with: a file by its content, a prefix's family
+    and a directory by every file's name and size."""
+    from agent.models.core_data import listing_of
+    out = PT.build_pipeline(description=description)
+    assert out["outcome"] == "proven", out
+    anchors = {i.param: i for i in load_pipeline_record(Path(out["dir"]) / ".pipeline" / "pipeline.yaml").inputs}
+    gtf = anchors["gtf"]
+    assert (gtf.kind, gtf.listing) == ("file", None) and len(gtf.sha256) == 64 and gtf.size_bytes > 0
+    index = anchors["hisat2_index"]
+    assert (index.kind, index.sha256, index.size_bytes) == ("prefix", None, None)
+    assert index.listing == listing_of([(f"chr22.{i}.ht2", 1) for i in range(1, 9)])
+
+
+def test_a_directory_a_description_names_is_anchored_by_its_listing(tmp_path, frozen, proof):
+    from agent.models.core_data import listing_of
+    from agent.skills import pipeline_description as pd
+    cache = tmp_path / "cache"
+    (cache / "sub").mkdir(parents=True)
+    (cache / "a.tbl").write_text("aaaa")
+    (cache / "sub" / "b.tbl").write_text("bb")
+    desc = probe_description({"look": {"run": "tool look {cache} > {sample}.txt", "out": {"txt": "{sample}.txt"}}},
+                             params={"cache": {"file": str(cache)}})
+    (anchor,), problems = PT._local_inputs(pd.parse(desc))
+    assert problems == []
+    assert (anchor.param, anchor.kind, anchor.sha256, anchor.size_bytes) == ("cache", "directory", None, None)
+    assert anchor.listing == listing_of([("a.tbl", 4), ("sub/b.tbl", 2)])
+
+
 def _cluster(monkeypatch, env: dict) -> None:
     monkeypatch.setattr(compute_access, "load_access", lambda path=None: {"compute_envs": [env]})
     monkeypatch.setattr(compute_access, "get_compute_env", lambda name, access: env)

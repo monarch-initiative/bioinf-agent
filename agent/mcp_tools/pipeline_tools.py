@@ -31,7 +31,7 @@ from typing import Any, Mapping, Optional
 
 from agent import mcp_server as _ms
 from agent.mcp_server import mcp
-from agent.models.core_data import anchor_for_path, frozen_image_ref
+from agent.models.core_data import anchor_for_path, frozen_image_ref, listing_for_path
 from agent.skills import compute_access
 from agent.skills import pipeline_description as _desc
 from agent.skills import pipeline_proof
@@ -386,8 +386,8 @@ def _read_scripts(desc: "_desc.PipelineDescription") -> tuple[dict[str, str], li
 
 def _local_inputs(desc: "_desc.PipelineDescription") -> tuple[list[BoundInput], list[str]]:
     """The anchor of every shared file a description names, as it is on this machine, and
-    a line for each that is not there. A prefix names a family of files and is anchored
-    by existence alone."""
+    a line for each that is not there. A prefix names a family of files, and it and a
+    directory are anchored by their files' names and sizes."""
     inputs: list[BoundInput] = []
     problems: list[str] = []
     for name, (kind, path) in _desc.shared_files(desc).items():
@@ -395,14 +395,16 @@ def _local_inputs(desc: "_desc.PipelineDescription") -> tuple[list[BoundInput], 
             if not glob.glob(path + "*"):
                 problems.append(f"param {name}: no file starts with the prefix {path}")
                 continue
-            inputs.append(BoundInput(param=name, path=path, kind="prefix", sha256=None, size_bytes=None))
+            inputs.append(BoundInput(param=name, path=path, kind="prefix", sha256=None, size_bytes=None,
+                                     listing=listing_for_path(path, family=True)))
             continue
         anchor = anchor_for_path(path)
         if anchor is None:
             problems.append(f"param {name}: {path} is not a file or a directory on this machine")
             continue
         inputs.append(BoundInput(param=name, path=path, kind=anchor.kind, sha256=anchor.sha256,
-                                 size_bytes=anchor.size_bytes))
+                                 size_bytes=anchor.size_bytes,
+                                 listing=listing_for_path(path) if anchor.kind == "directory" else None))
     return inputs, problems
 
 
@@ -412,7 +414,7 @@ def _cluster_inputs(desc: "_desc.PipelineDescription", env: dict,
     pipeline proven there: (the anchors, a line for each path that is not there, a stop
     when the cluster could not be asked). A file is anchored by its size and by the
     sha256 its download left beside it (`<path>.source.sha256`) when there is one, a
-    directory by that hash or by existence, a prefix by existence: nothing is hashed on
+    directory and a prefix's family by their files' names and sizes: nothing is hashed on
     the login node."""
     from agent.skills import run_production as rp
     shared = _desc.shared_files(desc)
@@ -421,6 +423,9 @@ def _cluster_inputs(desc: "_desc.PipelineDescription", env: dict,
     try:
         absent = set(rp._remote_prefixes_exist(env, families, timeout=_CLUSTER_LOOK_S)["missing"])
         seen = rp._observe_cluster(env, plain, timeout=_CLUSTER_LOOK_S) if plain else {}
+        listed = rp._remote_listings(env, families=[f for f in families if f not in absent],
+                                     directories=[p for p in plain if seen[p].get("is_dir")],
+                                     timeout=_CLUSTER_LOOK_S)
     except rp._Refusal as r:
         return [], [], dict(r.result)
     except subprocess.TimeoutExpired as e:
@@ -442,7 +447,8 @@ def _cluster_inputs(desc: "_desc.PipelineDescription", env: dict,
             if path in absent:
                 problems.append(f"param {name}: no file starts with the prefix {path} on {env_name}")
             else:
-                inputs.append(BoundInput(param=name, path=path, kind="prefix", sha256=None, size_bytes=None))
+                inputs.append(BoundInput(param=name, path=path, kind="prefix", sha256=None, size_bytes=None,
+                                         listing=listed["family"].get(path)))
             continue
         o = seen[path]
         if not o.get("exists"):
@@ -450,7 +456,8 @@ def _cluster_inputs(desc: "_desc.PipelineDescription", env: dict,
             continue
         is_dir = bool(o.get("is_dir"))
         inputs.append(BoundInput(param=name, path=path, kind="directory" if is_dir else "file",
-                                 sha256=o.get("sha256") or None, size_bytes=None if is_dir else o.get("size_bytes")))
+                                 sha256=o.get("sha256") or None, size_bytes=None if is_dir else o.get("size_bytes"),
+                                 listing=listed["directory"].get(path) if is_dir else None))
     return inputs, problems, None
 
 

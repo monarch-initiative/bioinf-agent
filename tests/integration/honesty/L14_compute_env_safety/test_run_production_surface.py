@@ -301,15 +301,60 @@ class TestGates:
         assert not (d / "run1").exists(), "refused before anything was copied"
 
     @pytest.mark.integration
-    def test_a_spreadsheets_byte_order_mark_is_read_as_nextflow_reads_it(self, tmp_path, local_ok):
+    @pytest.mark.parametrize("saved", [
+        "\ufeffsample,reads\ns1,{fq}\n",
+        "sample,reads\r\ns1,{fq}\r\n",
+        "\ufeffsample,reads\r\ns1,{fq}\r\n",
+        "sample,reads\rs1,{fq}\r",
+        "sample,reads\ns1,{fq}",
+        "sample,reads\n\ns1,{fq}\n\n\n",
+    ], ids=["byte_order_mark", "windows_lines", "mark_and_windows_lines", "old_mac_lines", "no_last_newline",
+            "blank_lines"])
+    def test_a_sheet_as_a_spreadsheet_saves_it_runs_as_plain_lines(self, tmp_path, local_ok, saved):
+        """A byte-order mark, Windows or old-Mac line endings, no newline after the last
+        row: Nextflow's reader drops them, and a script that reads the run's samples.csv
+        itself did not (a carriage return ended every row's last value, and a row with
+        no newline after it was never read). The run's own samples.csv is the sheet as
+        the launch read it, whatever the file given held around the values."""
         _render(tmp_path)
         d = tmp_path / "proj"; d.mkdir()
         fq = d / "r1.fq"; fq.write_text("x")
         sheet = tmp_path / "excel.csv"
-        sheet.write_text(f"\ufeffsample,reads\ns1,{fq}\n", encoding="utf-8")
+        sheet.write_bytes(saved.format(fq=fq).encode("utf-8"))
         r = _run_local(tmp_path, "rnaseq_counts", d / "run1", samplesheet=str(sheet),
                        access=_local_access(tmp_path, str(d)))
         assert r["outcome"] == "proven", r
+        assert (d / "run1" / "samples.csv").read_bytes() == f"sample,reads\ns1,{fq}\n".encode()
+        assert sheet.read_bytes() == saved.format(fq=fq).encode("utf-8"), "the file given is not touched"
+
+    @pytest.mark.integration
+    def test_a_sheet_that_is_not_utf8_text_is_refused_with_how_to_save_it(self, tmp_path, local_ok):
+        _render(tmp_path)
+        d = tmp_path / "proj"; d.mkdir()
+        fq = d / "r1.fq"; fq.write_text("x")
+        sheet = tmp_path / "unicode_text.csv"
+        sheet.write_bytes(f"sample,reads\ns1,{fq}\n".encode("utf-16"))
+        r = _run_local(tmp_path, "rnaseq_counts", d / "run1", samplesheet=str(sheet),
+                       access=_local_access(tmp_path, str(d)))
+        assert (r["outcome"], r["code"]) == ("refused", "run_production.samplesheet_not_utf8"), r
+        assert "CSV UTF-8" in r["remedy"] and not (d / "run1").exists()
+
+    @pytest.mark.integration
+    def test_a_relaunch_rewrites_a_held_sheet_a_spreadsheet_saved_and_leaves_a_plain_one(self, tmp_path, local_ok):
+        """The run's samples.csv was edited in place with a spreadsheet: the next launch
+        writes it back as plain lines, once, and says so."""
+        _render(tmp_path)
+        d = tmp_path / "proj"; d.mkdir()
+        fq = d / "r1.fq"; fq.write_text("x")
+        ap = _local_access(tmp_path, str(d))
+        assert _run_local(tmp_path, "rnaseq_counts", d / "run1", samplesheet=_sheet(tmp_path, [str(fq)]),
+                          access=ap)["success"]
+        (d / "run1" / "samples.csv").write_bytes(f"\ufeffsample,reads\r\nedited,{fq}\r\n".encode("utf-8"))
+        again = _run_local(tmp_path, "rnaseq_counts", d / "run1", access=ap)
+        assert again["outcome"] == "proven" and again["files_rewritten"] == ["samples.csv"], again
+        assert (d / "run1" / "samples.csv").read_bytes() == f"sample,reads\nedited,{fq}\n".encode()
+        once = _run_local(tmp_path, "rnaseq_counts", d / "run1", access=ap)
+        assert once["outcome"] == "proven" and once["files_rewritten"] == [], once
 
     @pytest.mark.integration
     @pytest.mark.parametrize("row,code", [
@@ -528,14 +573,32 @@ class TestLocalLaunch:
         r = _run_local(tmp_path, "rnaseq_counts", d / "run1", samplesheet=_sheet(tmp_path, [str(fq)]),
                        params={"stranded": "yes"}, access=ap)
         assert (r["outcome"], r["code"]) == ("degraded", "run_production.values_unproven"), r
-        assert r["value_check"] == {"status": "checked",
+        assert r["value_check"] == {"status": "checked", "new_samplesheet_values": [],
                                     "unproven": [{"param": "stranded", "values": ["yes"], "proven": ["reverse"]}]}
         manifest = __import__("json").loads(Path(r["manifest_path"]).read_text())
         assert manifest["value_check"] == r["value_check"]
         again = _run_local(tmp_path, "rnaseq_counts", d / "run1", access=ap)     # the run's own params.yaml
         assert again["code"] == "run_production.values_unproven"
         same = _run_local(tmp_path, "rnaseq_counts", d / "run2", samplesheet=_sheet(tmp_path, [str(fq)]), access=ap)
-        assert same["outcome"] == "proven" and same["value_check"] == {"status": "checked", "unproven": []}
+        assert same["outcome"] == "proven" and same["value_check"] == {
+            "status": "checked", "unproven": [], "new_samplesheet_values": []}
+
+    @pytest.mark.integration
+    def test_a_samplesheet_value_the_builds_rows_did_not_hold_is_listed_and_marks_nothing(self):
+        """A seed, an accession, a condition: a per-sample value is what a samplesheet is
+        for. It is listed in the answer; only a SHARED value the proof never ran marks
+        the launch."""
+        launched = {"outcome": "proven", "code": "run_production.local_launched", "job_id": "j"}
+        clean = {"status": "verified"}
+        listed = run_production._disclose(launched, clean, {
+            "status": "checked", "unproven": [],
+            "new_samplesheet_values": [{"param": "seed", "values": ["7"], "proven": ["1"]}]})
+        assert (listed["outcome"], listed["code"]) == ("proven", "run_production.local_launched")
+        assert listed["value_check"]["new_samplesheet_values"][0]["param"] == "seed"
+        shared = run_production._disclose(launched, clean, {
+            "status": "checked", "new_samplesheet_values": [],
+            "unproven": [{"param": "stranded", "values": ["yes"], "proven": ["reverse"]}]})
+        assert (shared["outcome"], shared["code"]) == ("degraded", "run_production.values_unproven")
 
     @pytest.mark.integration
     def test_the_same_directory_again_relaunches_without_copying(self, tmp_path, local_ok):
@@ -909,6 +972,25 @@ class TestClusterLaunch:
         assert remote.sbatch["dir"] == "/work/pipelines/new/run1"
 
     @pytest.mark.integration
+    def test_the_sheet_sent_to_the_cluster_is_plain_lines_and_a_held_one_is_rewritten_so(self, tmp_path, monkeypatch):
+        remote = _Remote(existing={"/data/r1.fq"} | _REFS, sifs=set(_SIF.values())).install(monkeypatch)
+        pdir = _render(tmp_path, compute_env="hpc", sif_paths=_SIF)
+        sheet = tmp_path / "excel.csv"
+        sheet.write_bytes("\ufeffsample,reads\r\ns0,/data/r1.fq\r\n".encode("utf-8"))
+        r = _run_ssh(tmp_path, "rnaseq_counts", "/work/pipelines/new/run1", samplesheet=str(sheet))
+        assert r["outcome"] == "proven", r
+        assert remote.sent["/work/pipelines/new/run1/samples.csv"] == b"sample,reads\ns0,/data/r1.fq\n"
+
+        texts = {rel: (pdir / rel).read_text() for rel in (MANIFEST_PATH, "launcher.sh", "params.yaml")}
+        texts["samples.csv"] = "sample,reads\r\ns0,/data/r1.fq\r\n"          # edited there with a spreadsheet
+        held = _Remote(existing={"/work/pipelines", "/data/r1.fq"} | _REFS, sifs=set(_SIF.values()),
+                       run_state={"exists": True, "missing": [], "samplesheet": True,
+                                  "texts": texts}).install(monkeypatch)
+        again = _run_ssh(tmp_path, "rnaseq_counts", "/work/pipelines/run1")
+        assert again["outcome"] == "proven" and again["files_rewritten"] == ["samples.csv"], again
+        assert held.writes == {"/work/pipelines/run1/samples.csv": "sample,reads\ns0,/data/r1.fq\n"}
+
+    @pytest.mark.integration
     def test_an_existing_directory_is_filled_through_a_staging_name(self, tmp_path, monkeypatch):
         """The granted directory itself, holding nothing the launch writes, takes the
         first launch: the run arrives as ONE transfer under .incoming inside it and is
@@ -1172,11 +1254,16 @@ class TestReferencePins:
     fixture's GTF is a shared path parameter; when the run binds the SAME path as the
     build anchored, the bytes decide: same → proven, changed → degraded, never a refusal."""
 
-    def _setup(self, tmp_path, *, gtf_text: str, rebind_text: str | None):
+    def _setup(self, tmp_path, *, gtf_text: str, rebind_text: str | None, index: bool = False):
+        from agent.models.core_data import listing_for_path
         gpath = tmp_path / "chr22.gtf"
         gpath.write_text(gtf_text)
-        anchored = [{"param": "gtf", "path": str(gpath), "kind": "file",
+        anchored = [{"param": "gtf", "path": str(gpath), "kind": "file", "listing": None,
                      "sha256": hashlib.sha256(gtf_text.encode()).hexdigest(), "size_bytes": len(gtf_text)}]
+        if index:           # the index too, as a build anchors one: its files' names and sizes
+            prefix = _refs(tmp_path)["hisat2_index"]
+            anchored.append({"param": "hisat2_index", "path": prefix, "kind": "prefix", "sha256": None,
+                             "size_bytes": None, "listing": listing_for_path(prefix, family=True).model_dump()})
         if rebind_text is not None:
             gpath.write_text(rebind_text)
         _render(tmp_path, inputs=anchored)
@@ -1201,13 +1288,42 @@ class TestReferencePins:
                        access=_local_access(tmp_path, str(d)))
         assert r["outcome"] == "proven", r
         check = r["reference_check"]
-        assert check["status"] == "unanchored" and check["counts"] == {"match": 1, "diverged": 0,
+        assert check["status"] == "unanchored" and check["counts"] == {"match": 1, "same_size": 0, "diverged": 0,
                                                                         "unanchored": 1, "unverified": 0}
         by_slot = {f["slot"]: f["verdict"] for f in check["findings"]}
         assert by_slot == {"gtf": "match", "hisat2_index": "unanchored"}
         assert check["summary"] == "1 matched, 1 not among the files the pipeline was built with"
         manifest = __import__("json").loads(Path(r["manifest_path"]).read_text())
         assert manifest["reference_check"]["status"] == "unanchored"
+
+    @pytest.mark.integration
+    def test_an_index_unchanged_since_the_build_is_a_proven_run_that_says_how_it_was_compared(self, tmp_path, local_ok):
+        """An index is a family of files with no content hash: every file's name and size
+        is what the build kept. Unchanged, the launch is proven and says the bytes were
+        not read; it is never counted among the matched."""
+        d, fq = self._setup(tmp_path, gtf_text="chr22\tv47\n", rebind_text=None, index=True)
+        r = _run_local(tmp_path, "rnaseq_counts", d / "run1", samplesheet=_sheet(tmp_path, [str(fq)]),
+                       access=_local_access(tmp_path, str(d)))
+        assert (r["outcome"], r["code"]) == ("proven", "run_production.local_launched"), r
+        check = r["reference_check"]
+        assert check["status"] == "same_size" and check["counts"] == {"match": 1, "same_size": 1, "diverged": 0,
+                                                                       "unanchored": 0, "unverified": 0}
+        assert check["summary"] == "1 matched, 1 unchanged by size (bytes not read)"
+        index = next(f for f in check["findings"] if f["slot"] == "hisat2_index")
+        assert index["reason"] == ("the same 1 file(s) by name and size as at the build (3 bytes); "
+                                   "their bytes were not read")
+
+    @pytest.mark.integration
+    def test_an_index_whose_files_changed_launches_degraded(self, tmp_path, local_ok):
+        d, fq = self._setup(tmp_path, gtf_text="chr22\tv47\n", rebind_text=None, index=True)
+        (tmp_path / "idx" / "chr22.2.ht2").write_text("another build's file")
+        r = _run_local(tmp_path, "rnaseq_counts", d / "run1", samplesheet=_sheet(tmp_path, [str(fq)]),
+                       access=_local_access(tmp_path, str(d)))
+        assert (r["outcome"], r["code"]) == ("degraded", "run_production.reference_diverged"), r
+        index = next(f for f in r["reference_check"]["findings"] if f["slot"] == "hisat2_index")
+        assert index["verdict"] == "diverged" and index["reason"] == (
+            "its files changed since the build: 1 file(s), 3 bytes then; 2 file(s), 23 bytes now"), index
+        assert r.get("job_id"), "it launches all the same: another reference is a legitimate run"
 
 
 # ===========================================================================

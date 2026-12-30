@@ -444,7 +444,7 @@ def test_cluster_probe_body_is_one_quoted_argument(monkeypatch):
     body = _remote_argv(seen[0])[2]
     q, q_side = shlex.quote(path), shlex.quote(path + ".source.sha256")
     assert body == "echo; " + _SEEN_FN + (f"if seen {q}; then echo EXISTS=1; else echo EXISTS=0; fi; "
-                    f"if [ -d {q} ]; then echo DIR=1; elif [ -e {q} ]; then du -sb {q} 2>/dev/null | cut -f1 | "
+                    f"if [ -d {q} ]; then echo DIR=1; elif [ -e {q} ]; then du -sbD {q} 2>/dev/null | cut -f1 | "
                     f"sed \"s/^/SIZE=/\"; fi; "
                     f"if seen {q_side}; then head -n1 {q_side} | sed \"s/^/SHA=/\"; fi")
 
