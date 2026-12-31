@@ -389,19 +389,29 @@ def _download(project_name: str, compute_env: str, remote: str, local: Path, *, 
               say: Callable[[str], None]) -> str:
     """Bring `remote` to `local` through the transfer surface; "" when it arrived, else
     why it did not, after `tries` attempts. A download the transfer surface refuses is
-    not asked for again."""
+    not asked for again, and one whose transfer is still the wire's (its end not seen)
+    is not sent again: the next attempt asks how that transfer ended, which puts what
+    arrived in place."""
     from agent.skills import transfer
-    why = ""
+    why, task = "", ""
     for attempt in range(tries):
         if attempt:
             time.sleep(_READ_PAUSE_S)
-        out = transfer.download(project_name, compute_env, remote, str(local))
-        if "error" not in out:
+        if task:
+            env, refusal = authorized(project_name, compute_env, remote, "download")
+            out = transfer.resolve_globus_task(env, task) if env else {"outcome": "refused", "error": refusal}
+            arrived = out.get("outcome") == "proven"
+        else:
+            out = transfer.download(project_name, compute_env, remote, str(local))
+            arrived = "error" not in out
+        if arrived:
             return ""
-        why = str(out["error"])[:400]
+        why = str(out.get("error") or out.get("hint") or out.get("code"))[:400]
         say(f"{remote} did not arrive (attempt {attempt + 1} of {tries}): {why}")
         if out.get("outcome") == "refused":
             break
+        # still the wire's: ask about it next; ended without the bytes: send again
+        task = str(out.get("task_id") or task) if out.get("outcome") == "loop" else ""
     return why
 
 

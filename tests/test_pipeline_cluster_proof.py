@@ -361,6 +361,45 @@ class TestTheProofOnTheCluster:
         assert proof.reason.endswith("could not be brought back from "
                                      f"{remote}/{RUN}: PermissionDenied: no download there")
 
+    @pytest.mark.parametrize("ends, sends, asks, why", [
+        (["proven"], 1, 1, ""),
+        (["loop", "proven"], 1, 2, ""),
+        (["loop", "loop"], 1, 2, "task t-1 is ACTIVE; poll again"),
+        (["broke"], 2, 1, "x did not arrive"),
+        (["refused"], 1, 1, "resolved on another env"),
+    ], ids=["it had succeeded", "it succeeds a look later", "it is still running", "it failed: sent again",
+            "it is not this env's"])
+    def test_a_record_pull_still_the_wires_is_asked_about_not_sent_again(self, monkeypatch, clock,
+                                                                         ends, sends, asks, why):
+        """The wait on a transfer ended without its end being seen: the transfer is still
+        Globus's, and a second copy would be refused as in flight. The next attempt asks
+        how the task ended, which puts what arrived in place."""
+        from agent.skills import transfer
+        sent, asked, left = [], [], list(ends)
+
+        def download(project_name, compute_env_name, remote_abs_path, local_path, access_path=None, timeout=600):
+            sent.append(remote_abs_path)
+            return ({"outcome": "loop", "code": "transfer.globus_task_unobserved", "task_id": "t-1",
+                     "error": "its end was not observed"} if len(sent) == 1 else
+                    {"outcome": "broke", "code": "transfer.failed", "error": "x did not arrive"})
+
+        def resolve(env, task_id):
+            asked.append((env["name"], task_id))
+            end = left.pop(0)
+            return {"proven": {"outcome": "proven", "code": "transfer.task_status_ok", "success": True},
+                    "loop": {"outcome": "loop", "code": "transfer.task_still_running", "task_id": task_id,
+                             "hint": f"task {task_id} is ACTIVE; poll again"},
+                    "broke": {"outcome": "broke", "code": "transfer.task_failed", "error": "disk full"},
+                    "refused": {"outcome": "refused", "code": "transfer.task_other_env",
+                                "error": "resolved on another env"}}[end]
+        monkeypatch.setattr(transfer, "download", download)
+        monkeypatch.setattr(transfer, "resolve_globus_task", resolve)
+        said: list = []
+        out = PP._download("demo", "hpc", "/scratch/agent/demo/run/runs/s", Path("/nowhere/s"), tries=3,
+                           say=said.append)
+        assert out == why and len(sent) == sends and asked == [("hpc", "t-1")] * asks
+        assert len(said) == (sends + asks if why else sends + asks - 1)
+
     def test_the_time_limit_cancels_nothing_once_the_project_may_not_use_the_cluster(self, monkeypatch, clock):
         """The cancellation is this module's own hop: it asks the access file as it
         stands at that moment, before any ssh."""
