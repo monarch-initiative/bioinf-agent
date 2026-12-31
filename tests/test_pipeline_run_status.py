@@ -276,10 +276,27 @@ def test_a_long_run_lists_the_tasks_to_act_on_and_counts_every_one(tmp_path, mon
     assert len(names) == cj.TASKS_LISTED
     assert names[:8] == [*failed, "ALIGN (S2)", "BUILD (a)", "TRIALS (a)", "TRIALS (b)", "ALIGN (S1)"], \
         "the failed first, then those not finished, then the finished, each in the run's own order"
-    assert pipe["tasks_listed"] == (f"{cj.TASKS_LISTED} of 303 tasks: the failed first, then those not finished; "
+    assert pipe["tasks_listed"] == (f"{cj.TASKS_LISTED} of 303 tasks: the failed first, then those not finished, "
+                                    f"then those that ran, then those reused from an earlier launch; "
                                     f"every finished task is in /w/run1/runs/20261015_030500/trace.txt")
     assert pipe["verdict"] == "running" and list(pipe)[-1] == "tasks"
     assert len(json.dumps(r)) < 12_000
+
+
+def test_a_long_relaunch_lists_what_it_ran_before_what_it_reused(tmp_path, monkeypatch):
+    """A relaunch reuses nearly every task. Listed in the run's own order, the fifty an
+    answer carried were all reused ones, and the sample that was put right was not there."""
+    import subprocess
+    ran = ("ALIGN (S140)", "SORT (S140)")
+    trace = [row.replace("\tCOMPLETED\t", "\tCACHED\t") if not any(f"\t{name}\t" in row for name in ran) else row
+             for row in _long_trace(failed=("SORT (S9)",))]
+    monkeypatch.setattr(subprocess, "run", _Cluster(trace, _IN_FLIGHT))
+    pipe = cj.cluster_job_status("demo", "hpc", "4242", run_dir="/w/run1", access_path=_access(tmp_path))["pipeline"]
+    assert pipe["task_summary"] == {"CACHED": 297, "COMPLETED": 2, "FAILED": 1, "SUBMITTED": 1, "RUNNING": 1,
+                                    "PENDING": 1}
+    names = [t["name"] for t in pipe["tasks"]]
+    assert names[:7] == ["SORT (S9)", "BUILD (a)", "TRIALS (a)", "TRIALS (b)", *ran, "ALIGN (S1)"]
+    assert [t["status"] for t in pipe["tasks"][4:7]] == ["COMPLETED", "COMPLETED", "CACHED"]
 
 
 def test_a_run_of_exactly_as_many_tasks_as_an_answer_lists_is_listed_whole(tmp_path, monkeypatch):

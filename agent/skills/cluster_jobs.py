@@ -419,18 +419,22 @@ def _by_stage(tasks: list[dict]) -> dict[str, dict[str, int]]:
 def _listed(pipeline: dict) -> dict:
     """A run's `pipeline` block as an answer carries it: every task of a run of up to
     TASKS_LISTED, else that many (the failed first, then those not finished, then the
-    finished, each kept in the run's own order) and `tasks_listed` saying so.
+    finished, those this launch ran before those it reused, each kept in the run's own
+    order) and `tasks_listed` saying so. A relaunch reuses nearly every task: the few it
+    ran are the sample that was put right.
     `task_summary` and `stage_summary` count every task either way."""
     tasks = pipeline.get("tasks")
     if not isinstance(tasks, list) or len(tasks) <= TASKS_LISTED:
         return pipeline
 
     def rank(task: dict) -> int:
-        return 0 if task.get("status") == TASK_FAILED else 2 if task.get("status") in TASK_DONE else 1
+        status = task.get("status")
+        return 0 if status == TASK_FAILED else 1 if status not in TASK_DONE else 3 if status == "CACHED" else 2
     trace = f"{pipeline['run_records']}/trace.txt" if pipeline.get("run_records") else "the run's trace.txt"
     return {**{k: v for k, v in pipeline.items() if k != "tasks"},
             "tasks_listed": (f"{TASKS_LISTED} of {len(tasks)} tasks: the failed first, then those not "
-                             f"finished; every finished task is in {trace}"),
+                             f"finished, then those that ran, then those reused from an earlier launch; "
+                             f"every finished task is in {trace}"),
             "tasks": sorted(tasks, key=rank)[:TASKS_LISTED]}
 
 

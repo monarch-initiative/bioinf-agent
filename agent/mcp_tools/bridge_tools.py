@@ -395,8 +395,9 @@ def cluster_job_status(project_name: str,
     not_started (the manager is queued) or unobserved (the manager ended and left no
     task record in run_dir — check that run_dir is where it was launched).
     A run of more than 50 tasks lists 50: the failed first, then those not
-    finished (`tasks_listed` says so and names the trace that holds the rest);
-    the counts and the verdict are over every task.
+    finished, then those that ran before those a relaunch reused (`tasks_listed`
+    says so and names the trace that holds the rest); the counts and the verdict
+    are over every task.
     A task that fails stops only its own sample: every other sample runs to the
     end, so the verdict is `failed` once the run is over, and `task_summary` counts
     the failed tasks until then. Each failed task (the first five) carries
