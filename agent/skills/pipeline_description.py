@@ -588,8 +588,9 @@ def _defaults(sized: bool) -> list[PipelineDefault]:
         PipelineDefault(key="resume", value="on: the launch line carries -resume; drop it for a fresh run",
                         source="default"),
         PipelineDefault(key="errors", value="a sample that fails stops only itself: every other sample runs to "
-                        "the end and the run then ends as failed; `-resume` runs what failed and what follows "
-                        "it; no retries", source="default"),
+                        "the end and the run then ends as failed; a task that never started (its job refused by "
+                        "the scheduler, or cancelled in the queue) stops the run, what is running finishing "
+                        "first; `-resume` runs what failed and what follows it; no retries", source="default"),
         PipelineDefault(key="cache", value="lenient on the cluster, standard locally", source="default"),
         PipelineDefault(key="queue_size", value=f"{NEXTFLOW_QUEUE_SIZE} jobs queued or running at once on the cluster",
                         source="default"),

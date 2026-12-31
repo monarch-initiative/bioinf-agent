@@ -34,7 +34,8 @@ words (an image not staged, a path that is not there). Nothing is written under 
 pipelines zone until a proof has passed; a failed run stays where it ran. A task that
 fails stops only its own sample, so one run names every task that failed: what each
 printed is in its own log (`failed_task_logs`), and `nextflow_error` is what Nextflow
-said when the failure is the workflow's.
+said when the failure is the workflow's, or a task never started (a job the scheduler
+refused), which ends the run.
 """
 from __future__ import annotations
 

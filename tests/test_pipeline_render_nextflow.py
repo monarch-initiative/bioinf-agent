@@ -624,7 +624,7 @@ class TestConfig:
                 "        // this filesystem is quota-bound.\n"
                 "        // workDir = '/path/on/scratch/rnaseq_counts/work'\n") in cfg
         assert (pr.NEXTFLOW_QUEUE_SIZE, pr.NEXTFLOW_SUBMIT_RATE) == (500, "100/1min")   # the comment spells these
-        assert "workDir =" not in _profile(cfg, "local") and cfg.count("workDir") == 1   # a hint, not a setting
+        assert "workDir =" not in _profile(cfg, "local") and cfg.count("workDir =") == 1   # a hint, not a setting
         assert ("            executor = 'slurm'\n"
                 + _set_me(DIGEST, 12) + CACHE +
                 "            beforeScript = 'module load apptainer/1.5.0'\n"
@@ -719,7 +719,13 @@ class TestConfig:
                 "    // A sample that fails stops only itself: its own later stages are not run and every other\n"
                 "    // sample runs to the end. Launch again once it is put right: -resume runs the tasks that\n"
                 "    // failed and what follows them, and nothing that finished.\n"
-                "    errorStrategy = 'ignore'\n"
+                "    // A task that never started stops the run instead: the scheduler refused its job (a request\n"
+                "    // no node can meet, a partition or account it does not know, a job limit), or the job was\n"
+                "    // cancelled or lost while it waited in the queue. No sample caused that. What is running\n"
+                "    // finishes, nothing more is submitted, and the run's log carries the scheduler's own words.\n"
+                "    // Set aside like a failed sample, a refused task leaves Nextflow waiting for it until the\n"
+                "    // manager job's time limit. .command.begin is what a task writes as it starts.\n"
+                "    errorStrategy = { task.workDir?.resolve('.command.begin')?.exists() ? 'ignore' : 'finish' }\n"
                 "}\n"
                 "// A run in which a task failed ends as a failed run, not as a clean one.\n"
                 "workflow.failOnIgnore = true\n") in cfg

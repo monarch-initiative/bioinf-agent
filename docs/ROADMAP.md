@@ -125,7 +125,8 @@ consciously waived — scope calls are the user's.
 
 ### The written pipeline: what it gives up, and what is open
 
-Recorded 2026-12-28, the entries on a failed sample rewritten 2026-12-29.
+Recorded 2026-12-28, the entries on a failed sample rewritten 2026-12-29, the stand-in
+rehearsal and the entry on a task that never started added 2026-12-30.
 `build_pipeline` (a pipeline written as a description, generated, and proven by running
 it) replaced the recorded-run design. These are the things that design did and this one
 does not, the limits of a proof run on a cluster, and the limits of a run. Each says
@@ -135,8 +136,14 @@ what is true today so a later block starts from it; where one is a ruling it say
   (`prove_on_cluster=True`) is tested against a faked cluster: the launch, the wait, the
   records pulled back, the results listing, and the literal text of every ssh command it
   sends. A production launch of a generated directory and the status read of its run are
-  tested the same way. The first real runs are still to come; drop this entry when they
-  have passed.
+  tested the same way. On 2026-12-30 the whole path (images staged, a reference fetched
+  and indexed on a compute node, reads uploaded, the proof, a production launch with a
+  failing row, the corrected relaunch, the results pulled back) passed on a local
+  stand-in: one container with a real SLURM and its accounting, Apptainer 1.5.0,
+  Nextflow 25.04.7 and Lmod, reached over ssh and the scp wire. That is not a cluster:
+  Globus, a shared filesystem between nodes, a home directory compute nodes cannot
+  write, memory limits that are enforced and a queue that makes a job wait were no part
+  of it. The first real runs are still to come; drop this entry when they have passed.
 - **One stage cannot be run on a cluster by itself.** `run_command` tries one command
   line in a frozen image on this machine only. On a cluster the unit is the whole
   pipeline (`build_pipeline(…, prove_on_cluster=True)`), or one data-preparing command
@@ -146,11 +153,21 @@ what is true today so a later block starts from it; where one is a ruling it say
   a proof that failed, runs every stage over the example rows again. A production run
   is different: a relaunch into its directory reuses what finished.
 - **A failed sample's own later stages, and every cohort stage, wait for a relaunch.**
-  Ruled 2026-12-29: every other sample runs to the end by default (`errorStrategy =
-  'ignore'`, and the run ends as failed, `workflow.failOnIgnore`). A cohort stage takes
+  Ruled 2026-12-29: every other sample runs to the end by default (`errorStrategy`
+  answers `'ignore'` for a task that began, and the run ends as failed,
+  `workflow.failOnIgnore`). A cohort stage takes
   every row's files or none (`every_row`), so a table over the samples that got through
   is never made by accident: launch again into the same directory with the row put
   right, or with a samplesheet that leaves it out.
+- **A task that never started stops the whole run, whoever stopped it.** Not a ruling:
+  the alternative was measured. A task whose job the scheduler refuses (a stage asking
+  for more memory than any node has) and that is set aside like a failed sample leaves
+  Nextflow 25.04 waiting for it for ever: the manager job sat until its time limit and
+  nothing said why. So a task with no `.command.begin` ends the run in order
+  (`errorStrategy` answers `'finish'`), with the scheduler's words in the answer. The
+  same rule takes a job cancelled while it waited in the queue: a person who cancels one
+  queued task to drop one sample ends the run that way too, some minutes later, and
+  launches again with the row left out.
 - **Nothing is retried, and no request grows after a failure.** Ruled 2026-12-29: not a
   default. A retry, a larger request on a second try, or another failure policy is one
   pipeline's own add-on, and a description has no field for one yet. Today it is a hand

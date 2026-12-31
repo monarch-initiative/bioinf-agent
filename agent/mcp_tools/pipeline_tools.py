@@ -545,9 +545,11 @@ def build_pipeline(description: dict[str, Any],
     returns ``broke`` with ``tasks``, every task that failed with its exit status and the
     end of its own log (``log_end``: a failed task stops only its own sample, so one run
     shows them all), and ``nextflow_error``, what Nextflow said when the failure is the
-    workflow's. It writes nothing under the pipelines zone, so an earlier build of the
-    same name stays as it was: fix the description and build again. A long proof is one
-    to start with ``background=True``.
+    workflow's or a task never started (on a cluster, a request the scheduler refused: its
+    own words are there, and the stage's ``mem``, ``cpus`` or ``time`` is what to change).
+    It writes nothing under the pipelines zone, so an earlier build of the same name stays
+    as it was: fix the description and build again. A long proof is one to start with
+    ``background=True``.
 
     **The proof on the cluster.** ``prove_on_cluster=True`` with ``compute_env=`` and
     ``project_name=`` runs that one proof THERE instead: for a pipeline that cannot run on

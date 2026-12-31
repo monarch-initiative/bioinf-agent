@@ -434,18 +434,31 @@ def _listed(pipeline: dict) -> dict:
             "tasks": sorted(tasks, key=rank)[:TASKS_LISTED]}
 
 
+#: The line Nextflow ends its report of an error with.
+_REPORT_END_RE = re.compile(r"(?m)^[ \t]*-- Check '[^'\n]*' file for details[ \t]*$")
+
+
 def error_report(text: str) -> str:
     """Nextflow's own report of an error, out of what a run printed: from the line that
-    marks it to the end, "" when the run reported none. It reports what stops a run: a
-    file the samplesheet names that is not there, a param with no value, a job the
-    scheduler refused. A task that fails stops no run of a rendered pipeline, and
-    Nextflow gives it one line; what it printed is in its own log (`log_end`).
+    marks it to the line that ends it (to the end of the text when that line is not
+    there), "" when the run reported none. It reports what stops a run: a file the
+    samplesheet names that is not there, a param with no value, a job the scheduler
+    refused. A task that fails stops no run of a rendered pipeline, and Nextflow gives
+    it one line; what it printed is in its own log (`log_end`). While what is running
+    finishes, Nextflow prints the report again with every update of its progress: a
+    report is carried once, and the progress between two of them not at all.
     A report longer than ERROR_TEXT_CAP is cut in the middle, and says so: its start
     names what failed, and the reason is at the end."""
     at = text.find(ERROR_MARK)
     if at < 0:
         return ""
-    said = text[at:].strip()
+    reports: list[str] = []
+    for block in text[at:].split(ERROR_MARK)[1:]:
+        end = _REPORT_END_RE.search(block)
+        report = (ERROR_MARK + (block[:end.end()] if end else block)).strip()
+        if report not in reports:
+            reports.append(report)
+    said = "\n\n".join(reports)
     if len(said) <= ERROR_TEXT_CAP:
         return said
     head = ERROR_TEXT_CAP * 3 // 8
@@ -485,6 +498,10 @@ def _build_pipeline_run_cmd(run_dir: str, job_id: str) -> str:
               f"{{print $w}}' {q(run_dir)}/\"$stamp\"/trace.txt 2>/dev/null | head -n {FAILED_LOGS} "
               f"| while IFS= read -r wd; do echo \"LOG_BEGIN $wd\"; "
               f"tail -c {LOG_END_BYTES} \"$wd/.command.log\" 2>/dev/null; echo; echo LOG_END; done; fi; "
+              # the end of the manager job's own .err, which SLURM writes beside its .out: what a
+              # manager that never reached Nextflow said (a module that is not there) is only there
+              f"echo MANAGER_ERR_BEGIN; tail -c {LOG_END_BYTES} \"${{out%.out}}.err\" 2>/dev/null; echo; "
+              f"echo MANAGER_ERR_END; "
               f"exit 0")
     return _login_shell(script)
 
@@ -676,12 +693,19 @@ def _read_pipeline_run(env: dict, run_dir: str, job_id: str, manager_rows: list[
     tasks = [_task_view(r, ends) for r in trace_rows] + in_flight
     summary = dict(Counter(t.get("status", "") for t in tasks))
     said = error_report("\n".join(_block(lines, "ERROR")))
+    # A manager that died with no failed task and no report from Nextflow has said why
+    # nowhere but in its own .err (it never reached Nextflow, or Nextflow itself was
+    # killed). Any other run's .err holds only notices, and is left out.
+    manager_err = "\n".join(_block(lines, "MANAGER_ERR")).strip()
+    unexplained = (any(r.get("verdict") == DIED for r in manager_rows) and not said
+                   and TASK_FAILED not in summary)
     # the verdict and the summary lead: the task list is as long as the run
     return {"run_dir": run_dir, "verdict": _pipeline_verdict(tasks, manager_rows),
             "task_summary": summary, "stage_summary": _by_stage(tasks), "manager_log": out_log, "stamp": stamp,
             "run_records": f"{run_dir}/{stamp}" if stamp else None,
             **({"scheduler_unread": unread} if unread else {}),
-            **({"nextflow_error": said} if said else {}), "tasks": tasks}
+            **({"nextflow_error": said} if said else {}),
+            **({"manager_err_end": manager_err} if unexplained and manager_err else {}), "tasks": tasks}
 
 
 # ---------------------------------------------------------------------------

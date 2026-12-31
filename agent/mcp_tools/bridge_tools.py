@@ -400,7 +400,13 @@ def cluster_job_status(project_name: str,
     `log_end`, the end of its own log: what it printed, and what the scheduler
     said of it (out of memory, out of time). `pipeline.nextflow_error` is
     Nextflow's own report when an error stopped the whole run (a file that is
-    not there, a param with no value). Once the sample is put right,
+    not there, a param with no value, a task that never started: the scheduler
+    refused its job, and the report holds the scheduler's own words, so the
+    stage's request or the compute env's `slurm` block is what to change; or
+    its job was cancelled or lost in the queue). `pipeline.manager_err_end`
+    is the end of the manager job's own `.err`, carried when the manager died
+    and neither a failed task nor Nextflow says why (it never reached Nextflow:
+    a module that is not on the cluster any more). Once the sample is put right,
     `run_production_pipeline` on the same `run_dir` re-launches with `-resume`:
     the failed tasks and what follows them run, and nothing that finished.
 

@@ -786,10 +786,13 @@ class TestRecordOnDisk:
         assert values["queue_size"] == "500 jobs queued or running at once on the cluster"
         assert values["submit_rate"] == "100/1min: at most 100 SLURM submissions a minute"
         assert {d.source for d in rec.defaults} <= {"default", "caller"}
-        # a failing sample stops only itself, as nextflow.config sets it (errorStrategy 'ignore', failOnIgnore)
+        # as nextflow.config sets it (errorStrategy: 'ignore' for a task that began, 'finish' for one that
+        # never did; failOnIgnore)
         assert values["errors"] == (
             "a sample that fails stops only itself: every other sample runs to the end and the run then ends "
-            "as failed; `-resume` runs what failed and what follows it; no retries")
+            "as failed; a task that never started (its job refused by the scheduler, or cancelled in the queue) "
+            "stops the run, what is running finishing first; `-resume` runs what failed and what follows it; "
+            "no retries")
         assert values["run_records"] == (
             "one directory per run, runs/<timestamp>/, never overwritten: params.json (every param as resolved), "
             "samples.csv as read, trace.txt (every task), report.html, timeline.html")

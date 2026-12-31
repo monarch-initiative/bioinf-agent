@@ -175,6 +175,9 @@ RUN_RECORD_FILES = tuple(name for name, _, _ in RUN_RECORDS)
 #: over several lines, and the command is in the task's .command.sh and on the page.
 TRACE_FIELDS = ("task_id,native_id,name,status,exit,submit,start,complete,realtime,%cpu,peak_rss,"
                 "container,workdir")
+#: The file Nextflow's wrapper makes in a task's work directory as the task starts: there
+#: for every task that began, whatever became of it, and not for one that was never run.
+TASK_BEGAN = ".command.begin"
 #: THE RUN RECORDS — the standard of every rendered pipeline: two blocks, verbatim. The
 #: config names the run (one stamp, a params entry because the strict config parser allows
 #: no variables) and points Nextflow's three observers into runs/<stamp>/; the workflow
@@ -1054,7 +1057,13 @@ def _render_config(record: PipelineRecord, ctx: _Context) -> str:
           f"{_INDENT}// A sample that fails stops only itself: its own later stages are not run and every other",
           f"{_INDENT}// sample runs to the end. Launch again once it is put right: -resume runs the tasks that",
           f"{_INDENT}// failed and what follows them, and nothing that finished.",
-          f"{_INDENT}errorStrategy = 'ignore'",
+          f"{_INDENT}// A task that never started stops the run instead: the scheduler refused its job (a request",
+          f"{_INDENT}// no node can meet, a partition or account it does not know, a job limit), or the job was",
+          f"{_INDENT}// cancelled or lost while it waited in the queue. No sample caused that. What is running",
+          f"{_INDENT}// finishes, nothing more is submitted, and the run's log carries the scheduler's own words.",
+          f"{_INDENT}// Set aside like a failed sample, a refused task leaves Nextflow waiting for it until the",
+          f"{_INDENT}// manager job's time limit. {TASK_BEGAN} is what a task writes as it starts.",
+          f"{_INDENT}errorStrategy = {{ task.workDir?.resolve('{TASK_BEGAN}')?.exists() ? 'ignore' : 'finish' }}",
           "}",
           "// A run in which a task failed ends as a failed run, not as a clean one.",
           "workflow.failOnIgnore = true", ""]
@@ -1217,4 +1226,4 @@ __all__ = ["render_nextflow", "bound_commands", "run_lines", "RESERVED_NAMES", "
            "RUN_LOCAL", "RUN_HPC", "RUN_HPC_NEXTFLOW",
            "RUN_STAMP_LINE", "MANAGER_LOG_LINES", "MANAGER_LOG_NAMES",
            "STRICT_MODE_LINE", "SAMPLESHEET_PARAM", "OUTDIR_PARAM", "RUN_RECORDS", "RUN_RECORD_FILES",
-           "RUN_RECORD_CONFIG", "RUN_RECORD_BLOCK"]
+           "RUN_RECORD_CONFIG", "RUN_RECORD_BLOCK", "TASK_BEGAN"]

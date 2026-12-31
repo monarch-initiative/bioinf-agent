@@ -686,8 +686,11 @@ Container:
 Tip: when you have fixed the problem you can continue the execution adding the option `-resume` to the run command line
 
  -- Check '.nextflow.log' file for details
-Execution cancelled -- Finishing pending tasks before exit
 """
+#: What Nextflow prints after its report while the tasks that are running finish: its
+#: progress, and with every update of it the report again.
+_FINISHING = ("\nexecutor >  slurm (2)\n[b2/8761f2] ALIGN (HG00096) | 2 of 2 \u2714\n[42/db6c71] ALIGN (MIXED01) | 0 of 2\n"
+              "Execution cancelled -- Finishing pending tasks before exit\n")
 _BANNER = "N E X T F L O W  ~  version 26.04.6\nLaunching `main.nf` [tiny_murdock] - revision: 1676ca54b3\n"
 _OPENED = "run records: runs/20261228_120000/\n"
 _SUBMITTED = "[40/c60c66] Submitted process > HISAT2 (SRR1039508)\n[69/3b89b6] Submitted process > HISAT2 (SRR1039509)\n"
@@ -765,7 +768,7 @@ def test_a_long_report_is_cut_in_the_middle_and_says_so(tmp_path, through_bash):
 
 
 def test_no_more_of_a_log_than_so_many_bytes_is_read_for_the_report(tmp_path, through_bash):
-    wide = _run_with_log(tmp_path, _OPENED + _REPORT + "x" * 300_000 + "\n")["nextflow_error"]
+    wide = _run_with_log(tmp_path, _OPENED + _REPORT.replace("(empty)", "x" * 300_000))["nextflow_error"]
     assert f"[... {cj._ERROR_BYTES - cj.ERROR_TEXT_CAP} characters left out ...]" in wide
 
 
@@ -777,7 +780,7 @@ def test_output_that_is_not_text_does_not_stop_the_read(tmp_path, through_bash):
     out = _run_with_log(tmp_path, log)
     assert out["stamp"] == "runs/20261228_120000" and out["verdict"] == "failed" and len(out["tasks"]) == 2
     assert "Command output:\n  BAM\x01\ufffd\ufffd\ufffd\n" in out["nextflow_error"]
-    assert out["nextflow_error"].endswith("Execution cancelled -- Finishing pending tasks before exit")
+    assert out["nextflow_error"].endswith(" -- Check '.nextflow.log' file for details"), "read to its last line"
 
 
 def test_a_failed_proofs_error_is_read_the_same_way(tmp_path):
@@ -791,6 +794,88 @@ def test_a_failed_proofs_error_is_read_the_same_way(tmp_path):
     assert "Work dir:\n  /w/run1/work/40/c60c6654fa3b3375ec91f69cbf0253" in pipeline_proof.nextflow_error(tmp_path)
     assert cj.error_report(_BANNER + _OPENED + _SUBMITTED) == ""
     assert cj.error_report("[ERROR] " + _REPORT) == _REPORT.strip(), "the compact log format marks the same line"
+
+
+def test_a_report_nextflow_printed_again_and_again_is_carried_once(tmp_path, through_bash):
+    """A run that stops in order lets what is running finish, and Nextflow prints its
+    report again with every update of its progress meanwhile (a real run's log held it
+    three times in forty seconds). The answer carries the report once, without the
+    progress between; another error's report is carried too."""
+    again = _REPORT + _FINISHING + _REPORT + _FINISHING + _REPORT
+    out = _run_with_log(tmp_path, _BANNER + _OPENED + _SUBMITTED + again)
+    assert out["nextflow_error"] == _REPORT.strip()
+    other = "ERROR ~ No such file or directory: /w/run1/samples.csv\n\n -- Check '.nextflow.log' file for details\n"
+    assert cj.error_report(_REPORT + _FINISHING + other + _FINISHING + _REPORT) == _REPORT.strip() + "\n\n" + other.strip()
+    assert cj.error_report(_REPORT + _FINISHING) == _REPORT.strip(), "what follows a report's last line is progress"
+    unended = "ERROR ~ Unknown config attribute `params.x`\n\nexecutor >  slurm (2)\n"
+    assert cj.error_report(unended) == unended.strip(), "a report with no last line of its own runs to the end"
+
+
+# ---------------------------------------------------------------------------
+# What a manager that died said for itself
+# ---------------------------------------------------------------------------
+#
+# SLURM writes the manager job's stderr to `<pipeline>-<job id>.err`, beside its `.out`.
+# A manager that dies before Nextflow starts (the module its launcher loads is not on
+# the cluster) leaves an empty `.out` and its reason there.
+
+_LMOD = ('Lmod has detected the following error: The following module(s) are unknown:\n"nextflow/25.04.7"\n\n'
+         "Please check the spelling or version number.")
+
+
+def _dead_manager(root, *, out="", err=_LMOD, manager=cj.DIED, moved=False, trace=None):
+    """A run directory as a manager job left it: its `.out` and `.err` beside the
+    launcher, or (`moved`) under the run's records with a trace, read through bash."""
+    run = root / "run1"
+    logs = run / "runs/20261228_120000" if moved else run
+    logs.mkdir(parents=True)
+    if moved:
+        (logs / "trace.txt").write_text((trace or "\n".join(TRACE.splitlines()[:2])) + "\n")
+    (logs / "mapped_reads-4242.out").write_text(out)
+    if err is not None:
+        (logs / "mapped_reads-4242.err").write_text(err)
+    return cj._read_pipeline_run({"host": "h", "user": "u"}, str(run), "4242", [{"verdict": manager}], timeout=30)
+
+
+def test_a_manager_that_died_before_nextflow_started_says_why_in_its_own_err(tmp_path, through_bash):
+    out = _dead_manager(tmp_path)
+    assert out["verdict"] == "failed" and out["tasks"] == [] and out["stamp"] == ""
+    assert out["manager_err_end"] == _LMOD
+    assert list(out).index("manager_err_end") < list(out).index("tasks")
+
+
+def test_the_end_of_a_long_err_is_what_is_carried(tmp_path, through_bash):
+    long = "".join(f"WARNING: line {n} of a noisy start\n" for n in range(400)) + _LMOD + "\n"
+    said = _dead_manager(tmp_path, err=long)["manager_err_end"]
+    assert len(long) > 4 * cj.LOG_END_BYTES and len(said) <= cj.LOG_END_BYTES
+    assert said.endswith("Please check the spelling or version number.") and long.strip().endswith(said)
+
+
+def test_the_managers_err_is_carried_only_when_nothing_else_says_why(tmp_path, through_bash):
+    """Every run's `.err` holds something (Nextflow's notice of a newer version): beside a
+    failed task's own log or Nextflow's report it would read as the reason, and is not it."""
+    notice = "Nextflow 26.10.9 is available - Please consider updating your version to it\n"
+    with_failed_task = _dead_manager(tmp_path / "a", out=_BANNER + _OPENED, err=notice, moved=True,
+                                     trace="\n".join(TRACE.splitlines()[:3]))
+    assert with_failed_task["task_summary"] == {"COMPLETED": 1, "FAILED": 1}
+    assert "manager_err_end" not in with_failed_task
+    with_report = _dead_manager(tmp_path / "b", out=_BANNER + _OPENED + _REPORT, err=notice, moved=True)
+    assert with_report["nextflow_error"] and "manager_err_end" not in with_report
+    clean = _dead_manager(tmp_path / "c", out=_BANNER + _OPENED, err=notice, moved=True, manager=cj.SUCCEEDED)
+    assert clean["verdict"] == "succeeded" and "manager_err_end" not in clean
+    going = _dead_manager(tmp_path / "d", out=_BANNER + _OPENED, err=notice, moved=True, manager=cj.RUNNING)
+    assert "manager_err_end" not in going
+    for name, err in (("e", ""), ("f", "\n\n"), ("g", None)):
+        assert "manager_err_end" not in _dead_manager(tmp_path / name, err=err), "an .err that says nothing"
+
+
+def test_a_manager_killed_mid_run_with_no_failed_task_carries_its_err_from_the_run_records(tmp_path, through_bash):
+    """The launcher moves the manager's two logs under runs/<stamp>/ once the stamp
+    exists: the `.err` is read from beside the `.out`, wherever that is."""
+    killed = "slurmstepd: error: Detected 1 oom_kill event in StepId=4242.batch. Some of the step tasks have been OOM Killed.\n"
+    out = _dead_manager(tmp_path, out=_BANNER + _OPENED, err=killed, moved=True)
+    assert out["stamp"] == "runs/20261228_120000" and out["task_summary"] == {"COMPLETED": 1}
+    assert out["manager_err_end"] == killed.strip()
 
 
 # ---------------------------------------------------------------------------
