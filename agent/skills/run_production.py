@@ -825,6 +825,27 @@ def _write_remote(env: dict, run_dir: str, texts: Mapping[str, str], *, timeout:
                                  rewritten=wrote))
 
 
+def _set_modes_remote(env: dict, run_dir: str, modes: Mapping[str, int], *, timeout: int) -> None:
+    """Give files of a run directory on the cluster their permission bits; one ssh hop.
+    A wire need not carry them: Globus writes each file with the cluster's default mode,
+    and a stage that runs its script by name, with no interpreter before it, is then
+    refused by the shell (exit 126)."""
+    if not modes:
+        return
+    q = shlex.quote
+    by_mode: dict[int, list[str]] = {}
+    for rel, mode in sorted(modes.items()):
+        by_mode.setdefault(mode, []).append(q(f"{run_dir}/{rel}"))
+    script = " && ".join(f"chmod {mode:o} {' '.join(paths)}" for mode, paths in sorted(by_mode.items()))
+    res = subprocess.run(_ssh_argv(env, _login_shell(script)), capture_output=True, text=True, timeout=timeout)
+    if res.returncode != 0:
+        raise _Refusal(broke("run_production.modes_not_set",
+                             error=f"the run's files are in {run_dir}, but the permission bits of {sorted(modes)} "
+                                   f"could not be set (rc={res.returncode}): {(res.stderr or '').strip()[:300]}",
+                             remedy="nothing was launched; launch again: the run's files are in place, and every "
+                                    "launch sets these bits"))
+
+
 def _launch_names(rels: Collection[str]) -> set[str]:
     """The top-level names a launch writes in a run directory: the carried files and the
     directories holding them, the samplesheet, what Nextflow and the launcher make, and
@@ -954,10 +975,14 @@ def _materialize_remote(*, project_name: str, env: dict, env_name: str, run_dir:
     creates it on the cluster, and only there, under the path the project is authorized
     to write; when the directory is there already (`held` is what it holds, none of it a
     name the launch writes) the transfer lands under `_INCOMING` inside it and the run's
-    files are then moved into place by name, never over anything."""
+    files are then moved into place by name, never over anything. Either way the carried
+    files that are executable in the pipeline directory (its scripts) are then given
+    those bits where they are (`_set_modes_remote`): no wire is trusted to carry them."""
+    scripts = {rel: mode for rel in rels if (mode := (pdir / rel).stat().st_mode & 0o777) & 0o111}
     if reused:
         _write_remote(env, run_dir, {**{rel: (pdir / rel).read_text() for rel in refresh}, **changed},
                       modes={rel: (pdir / rel).stat().st_mode & 0o777 for rel in refresh}, timeout=timeout)
+        _set_modes_remote(env, run_dir, scripts, timeout=timeout)
         return {"reused": True, "files_uploaded": [], "files_rewritten": sorted(changed),
                 **({"render_refreshed": list(refresh)} if refresh else {})}
     into = f"{run_dir}/{_INCOMING}" if held is not None else run_dir
@@ -985,6 +1010,7 @@ def _materialize_remote(*, project_name: str, env: dict, env_name: str, run_dir:
     if held is not None:
         _move_incoming_remote(env, run_dir, sorted({rel.split("/", 1)[0] for rel in placed}), timeout=timeout)
         out["run_dir_held"] = held
+    _set_modes_remote(env, run_dir, scripts, timeout=timeout)
     return out
 
 

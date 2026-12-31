@@ -547,6 +547,102 @@ def test_pieces_that_do_not_add_up_to_the_file_are_not_moved_over_it(tmp_path, m
     assert [p.name for p in run.iterdir()] == ["pipeline.html"], "neither the pieces nor what they decoded to are left"
 
 
+def _a_pipeline_with_scripts(tmp_path) -> tuple[Path, list[str]]:
+    """A pipeline directory as the writer leaves one: its launcher and the scripts under
+    bin/ executable, nothing else."""
+    pdir = tmp_path / "pipelines" / "p"
+    files = {"main.nf": "workflow {}\n", "launcher.sh": "#!/bin/bash\n", "bin/it's a script.py": "#!/usr/bin/env python3\n",
+             "bin/merge.R": "#!/usr/bin/env Rscript\n", ".pipeline/pipeline.yaml": "name: p\n"}
+    for rel, text in files.items():
+        (pdir / rel).parent.mkdir(parents=True, exist_ok=True)
+        (pdir / rel).write_text(text)
+        (pdir / rel).chmod(0o755 if rel.endswith(".sh") or rel.startswith("bin/") else 0o644)
+    (pdir / "bin/merge.R").chmod(0o750)
+    return pdir, sorted(files)
+
+
+def _a_wire_that_keeps_no_modes(monkeypatch, staging: Path) -> None:
+    """`transfer.upload` as Globus makes it: the files arrive whole, each with the
+    cluster's default mode. The run is assembled under `staging` before it is sent."""
+    import shutil
+    from agent.skills import transfer
+
+    def upload(project_name, compute_env_name, local_path, remote_abs_path, access_path=None, timeout=600):
+        shutil.copytree(local_path, remote_abs_path)
+        for f in Path(remote_abs_path).rglob("*"):
+            f.chmod(0o755 if f.is_dir() else 0o644)
+        return {"remote_abs_path": remote_abs_path}
+    monkeypatch.setattr(transfer, "upload", upload)
+    staging.mkdir()
+    monkeypatch.setattr(transfer, "staging_dir", lambda name: str(staging))
+
+
+def _modes(run: Path, rels: list[str]) -> dict[str, int]:
+    return {rel: (run / rel).stat().st_mode & 0o777 for rel in rels}
+
+
+@pytest.mark.parametrize("held", [False, True], ids=["a new directory", "a directory that is there"])
+def test_a_first_launch_leaves_the_scripts_executable_whatever_the_wire_kept(tmp_path, monkeypatch, held):
+    """Globus carries no permission bits. A stage that runs its script by name, with no
+    interpreter before it, needs the execute bit: the launch sets it where the files
+    landed, from the pipeline directory, and gives no other file one."""
+    from agent.skills import run_production as rp
+    pdir, rels = _a_pipeline_with_scripts(tmp_path)
+    _a_wire_that_keeps_no_modes(monkeypatch, tmp_path / "staging")
+    sent = _through_bash(monkeypatch, tmp_path)
+    run = tmp_path / "cluster" / "run1"
+    if held:
+        run.mkdir(parents=True)
+        (run / "notes.txt").write_text("mine\n")
+    else:
+        run.parent.mkdir()
+    out = rp._materialize_remote(project_name="demo", env={"host": "hpc.example.invalid", "user": "u"}, env_name="hpc",
+                                 run_dir=str(run), pdir=pdir, rels=rels, reused=False,
+                                 changed={"samples.csv": "sample\ns0\n"}, refresh=[],
+                                 held=["notes.txt"] if held else None, access_path=None, timeout=30)
+    assert out["reused"] is False and (run / "samples.csv").read_text() == "sample\ns0\n"
+    assert _modes(run, rels) == {".pipeline/pipeline.yaml": 0o644, "bin/it's a script.py": 0o755, "bin/merge.R": 0o750,
+                                 "launcher.sh": 0o755, "main.nf": 0o644}
+    assert (run / "samples.csv").stat().st_mode & 0o111 == 0
+    assert len(sent) == (2 if held else 1) and sent[-1].count("chmod ") == 2, "one hop, one chmod per mode"
+    assert not (run / ".incoming").exists()
+
+
+def test_a_relaunch_sets_the_bits_again_so_a_launch_that_stopped_before_them_is_put_right(tmp_path, monkeypatch):
+    from agent.skills import run_production as rp
+    pdir, rels = _a_pipeline_with_scripts(tmp_path)
+    run = tmp_path / "cluster" / "run1"
+    for rel in rels:                                   # as a first launch over such a wire left it
+        (run / rel).parent.mkdir(parents=True, exist_ok=True)
+        (run / rel).write_text((pdir / rel).read_text())
+        (run / rel).chmod(0o644)
+    sent = _through_bash(monkeypatch, tmp_path)
+    out = rp._materialize_remote(project_name="demo", env={"host": "hpc.example.invalid", "user": "u"}, env_name="hpc",
+                                 run_dir=str(run), pdir=pdir, rels=rels, reused=True, changed={}, refresh=[],
+                                 held=None, access_path=None, timeout=30)
+    assert out["reused"] is True and out["files_rewritten"] == []
+    assert _modes(run, rels)["bin/it's a script.py"] == 0o755 and _modes(run, rels)["main.nf"] == 0o644
+    assert len(sent) == 1, "nothing to rewrite: the one hop is the modes'"
+
+
+def test_bits_that_cannot_be_set_stop_the_launch_and_say_which(tmp_path, monkeypatch):
+    from agent.skills import run_production as rp
+    run = tmp_path / "run1"
+    (run / "bin").mkdir(parents=True)
+    (run / "launcher.sh").write_text("#!/bin/bash\n")
+    _through_bash(monkeypatch, tmp_path)
+    with pytest.raises(rp._Refusal) as stop:
+        rp._set_modes_remote({"host": "hpc.example.invalid", "user": "u"}, str(run),
+                             {"launcher.sh": 0o755, "bin/gone.py": 0o755}, timeout=30)
+    out = stop.value.result
+    assert out["outcome"] == "broke" and out["code"] == "run_production.modes_not_set"
+    assert "['bin/gone.py', 'launcher.sh']" in out["error"] and "gone.py" in out["error"].split("(rc=")[1]
+    assert out["remedy"].startswith("nothing was launched; launch again")
+    sent = _through_bash(monkeypatch, tmp_path)
+    rp._set_modes_remote({"host": "hpc.example.invalid", "user": "u"}, str(run), {}, timeout=30)
+    assert sent == [], "no script, no hop"
+
+
 def test_a_value_reaches_nextflow_as_written():
     """Nextflow's YAML reader takes `1e-5` as a float and would hand the command
     `1.0E-5`, and `yes` as a boolean: both are quoted; an integer stays a number."""

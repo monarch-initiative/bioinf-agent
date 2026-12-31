@@ -339,6 +339,7 @@ class FakeCluster:
         self.upload_outcome = "loop"
         self.moved = None       # (run_dir, names) a first launch into an existing directory moved into place
         self.move_error = ""
+        self.modes = None       # (run_dir, {rel: mode}) the scripts a launch gave their permission bits
         self.sbatch = None
         self.observed = {}
         self.listings = {}
@@ -397,6 +398,8 @@ class FakeCluster:
                     "run_production.place_failed", error=self.move_error, moved=[], remedy="x"))
             self.moved = (run_dir, list(names))
         monkeypatch.setattr(run_production, "_move_incoming_remote", move)
+        monkeypatch.setattr(run_production, "_set_modes_remote",
+                            lambda env, run_dir, modes, *, timeout: setattr(self, "modes", (run_dir, dict(modes))))
 
         def sbatch(env, workflow_dir, *, timeout=300, sbatch_args=(), launcher_args=()):
             self.sbatch = {"dir": workflow_dir, "sbatch_args": list(sbatch_args), "launcher_args": list(launcher_args)}
