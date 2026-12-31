@@ -26,9 +26,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import tempfile
+import secrets
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from agent.skills import store_lock as _store_lock
 
@@ -559,6 +559,51 @@ def freeze_record(
     return rec
 
 
+def write_whole(path: Path, text: str) -> None:
+    """Put `text` at `path` whole or not at all. It is written to a hidden file beside
+    `path`, flushed to disk, and renamed into place (atomic on POSIX), so a reader, or
+    the next run after a process that died part-way, finds the earlier file or the new
+    one and never a cut-short one."""
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    # opened as any new file is, so it gets the permissions the user's umask gives one
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def commit(cache: "EnvCache", key: str, record: dict, env_dir: Path,
+           files: Iterable[tuple[str, str, Callable[[], str]]]) -> dict[str, str]:
+    """Write a frozen env's files, then register its record: how every freeze ends.
+
+    `files` is (label, file name, render) for each file beside the record. The answer is
+    `{label: its path}`, with `(<label> render failed: …)` in place of a path that could
+    not be rendered or written: a page never blocks a freeze.
+
+    The cache entry is the commit, so it is written LAST. A process that dies part-way
+    (the server exits on a code change while auto-reload is on) leaves a request that is
+    not frozen yet, each file whole or absent, and the next freeze of it writes them all
+    again. An entry in the cache therefore has every file its freeze could render."""
+    paths: dict[str, str] = {}
+    for label, file_name, render in files:
+        try:
+            write_whole(env_dir / file_name, render())
+            paths[label] = str(env_dir / file_name)
+        except Exception as e:
+            paths[label] = f"({label} render failed: {e!r})"
+    cache.register(key, record)
+    return paths
+
+
 class EnvCache:
     """Persisted request_key → artifact-record map. The store that makes
     'solve once, pull by digest' real: a cache hit returns the content_digest +
@@ -608,28 +653,10 @@ class EnvCache:
         return data
 
     def _save(self, data: dict) -> None:
-        """Write the cache ATOMICALLY: a crash mid-write must never truncate the live
-        file. We write a sibling temp file, fsync it, then os.replace() into place —
-        an atomic rename on POSIX, so any reader (including a concurrent freeze) sees
-        either the whole old file or the whole new file, never a half-written one.
-        The plain write_text() this replaced could leave a truncated/corrupt file if
-        the process died between truncate and full write."""
+        """Write the cache whole (`write_whole`): any reader, a concurrent freeze
+        included, sees the whole old file or the whole new one."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(data, indent=2, sort_keys=True)
-        fd, tmp = tempfile.mkstemp(
-            dir=str(self.path.parent), prefix=self.path.name + ".", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w") as fh:
-                fh.write(payload)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, self.path)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+        write_whole(self.path, json.dumps(data, indent=2, sort_keys=True))
 
     def lookup(self, key: str) -> Optional[dict]:
         return self._load().get(key)

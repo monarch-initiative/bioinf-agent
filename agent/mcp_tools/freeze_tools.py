@@ -12,9 +12,12 @@ mcp_server.py (read via `_ms.X`) so this submodule stays purely a tool surface.
 """
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 from typing import Optional
+
+import yaml
 
 # IMPORT-BINDING: see workflow_tools.py — singletons go through `_ms.X`
 # so test monkeypatching on mcp_server reaches us.
@@ -378,7 +381,9 @@ def freeze(
          default registry is configured or a push_target is passed; a push
          failure falls back to the tarball and is reported in push_status.
          Gated images are NEVER pushed (I13 — tarball-only).
-      5. EnvCache.register(request_key → record).
+      5. The record's files are written (ENV report, attestation, recipe), then
+         EnvCache.register(request_key → record): the entry is what makes the
+         request frozen.
 
     `tools` are the PRIMARY requested tools (e.g. ['samtools=1.21',
     'bwa=0.7.17']) — what biocontainer/mulled adoption matches on, NOT the full
@@ -954,7 +959,28 @@ def freeze(
                        honesty_violations=contract.violations,
                        violation_count=len(contract.violations),
                        verifications=record.get("verifications"))
-    _ms._env_cache.register(rkey, record)
+    # The record's files, rendered PURELY from the verified record (they cannot be faked),
+    # then the registration: the ENV report, the in-toto/SLSA attestation and, for EVERY
+    # install path (build / adopt), the build recipe in both forms:
+    #   {name}.recipe.yaml  — machine-readable, self-contained; verify_env_recipe rebuilds it
+    #   {name}.recipe.md    — human-readable, the runnable command sequence for a hand rebuild
+    # A frozen env is only a "solved component" if anyone can reproduce it; the recipe is
+    # that guarantee, so it is never optional.
+    files = [
+        ("env_report", f"{name}.ENV.html", lambda: _ms._env_report_html.render_env_report_html(record)),
+        ("attestation", f"{name}.attestation.json",
+         lambda: json.dumps(_ms._attestation.build_attestation(
+             record, base_image=_ms._BASE_IMAGE if mode == "build" else ""), indent=2)),
+    ]
+    if env_recipe_dict:
+        from agent.skills import env_recipe_render as _err
+        files += [
+            ("recipe", f"{name}.recipe.yaml", lambda: yaml.safe_dump(env_recipe_dict, sort_keys=False)),
+            ("recipe_md", f"{name}.recipe.md", lambda: _err.render_recipe_markdown(env_recipe_dict, record)),
+        ]
+    written = _ms._freeze.commit(_ms._env_cache, rkey, record, _workspace.env_dir(name), files)
+    report_html_path, attestation_path = written["env_report"], written["attestation"]
+    recipe_path, recipe_md_path = written.get("recipe"), written.get("recipe_md")
     # Orientation pointer: tie this frozen env back to its draft
     # so current_state re-earns ENV_FROZEN. Best-effort; never fails a freeze.
     if pipeline_id:
@@ -962,50 +988,6 @@ def freeze(
             _ms._pipeline_state.set_frozen_pointer(pipeline_id, rkey)
         except Exception:
             pass
-
-    # Layer-1 deliverables, rendered PURELY from the verified record (can't be faked):
-    # the human env report (HTML headline + Markdown for diff/parse) + a standard
-    # in-toto/SLSA provenance attestation. Views — never block a good freeze on a
-    # render error.
-    # Two view artifacts: ENV.html (the canonical Layer-1 deliverable) +
-    # attestation.json.
-    report_html_path = attestation_path = None
-    reports_dir = _workspace.env_dir(name)
-    try:
-        (reports_dir / f"{name}.ENV.html").write_text(_ms._env_report_html.render_env_report_html(record))
-        report_html_path = str(reports_dir / f"{name}.ENV.html")
-    except Exception as e:
-        report_html_path = f"(html report render failed: {e!r})"
-    try:
-        import json as _json
-        att = _ms._attestation.build_attestation(record, base_image=_ms._BASE_IMAGE if mode == "build" else "")
-        (reports_dir / f"{name}.attestation.json").write_text(_json.dumps(att, indent=2))
-        attestation_path = str(reports_dir / f"{name}.attestation.json")
-    except Exception as e:
-        attestation_path = f"(attestation render failed: {e!r})"
-    # The build recipe — ALWAYS written, for EVERY install path (build / adopt), in
-    # BOTH forms rendered PURELY from the verified record:
-    #   {name}.recipe.yaml  — machine-readable, self-contained; verify_env_recipe rebuilds it
-    #   {name}.recipe.md    — human-readable, the runnable command sequence for a hand rebuild
-    # A frozen env is only a "solved component" if anyone can reproduce it; the recipe
-    # is that guarantee, so it is never optional. Views — a render error never blocks a
-    # good freeze.
-    recipe_path = recipe_md_path = None
-    if env_recipe_dict:
-        try:
-            import yaml as _yaml
-            (reports_dir / f"{name}.recipe.yaml").write_text(
-                _yaml.safe_dump(env_recipe_dict, sort_keys=False))
-            recipe_path = str(reports_dir / f"{name}.recipe.yaml")
-        except Exception as e:
-            recipe_path = f"(recipe render failed: {e!r})"
-        try:
-            from agent.skills import env_recipe_render as _err
-            (reports_dir / f"{name}.recipe.md").write_text(
-                _err.render_recipe_markdown(env_recipe_dict, record))
-            recipe_md_path = str(reports_dir / f"{name}.recipe.md")
-        except Exception as e:
-            recipe_md_path = f"(recipe.md render failed: {e!r})"
 
     # THE OUTCOME IS EARNED FROM THE REGISTERED RECORD, NOT FROM "WE GOT THIS FAR".
     # The contract already passed (we would have refused above), so this asks the second
