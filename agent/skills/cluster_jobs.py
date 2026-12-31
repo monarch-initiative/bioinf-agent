@@ -216,8 +216,11 @@ def cluster_job_status(project_name: str,
     than TASKS_LISTED tasks lists that many (`_listed`); the counts and the verdict
     are over all of them. The manager's own row is
     never reported as the work. A task that failed carries `log_end`, the end of
-    its own `.command.log` (the first few do): what it printed, and what the
-    scheduler said of it. The run goes on without it, so the verdict is `failed`
+    its own `.command.log` (the first few do): what it printed, and the scheduler's
+    line when it killed the task for memory; `scheduler_state` when the scheduler's
+    state for its job says more than the task could (OUT_OF_MEMORY, CANCELLED,
+    NODE_FAIL); and `exit_means` when its exit status is the time limit's. The run
+    goes on without it, so the verdict is `failed`
     once the run is over. When Nextflow reported an error that stopped the run,
     `nextflow_error` is its report, from the manager's log (`error_report`).
 
@@ -228,7 +231,7 @@ def cluster_job_status(project_name: str,
 
     Pure-read: each look runs, in a login shell, `sacct -j <id> -P --noheader -X -o
     <fields>` over ssh, and for a pipeline one more hop for its records and
-    one sacct call for its tasks in flight; returns a list of row-dicts (one
+    one sacct call for its tasks in flight and those that failed; returns a list of row-dicts (one
     per job, plus one per array-task for array jobs).
 
     Authorization: project must have a `compute_env_access` entry for
@@ -405,6 +408,14 @@ FAILED_LOGS, LOG_END_BYTES = 5, 2000
 #: How many tasks one answer lists. A run has a task per stage and sample, so past
 #: this the counts carry the answer and the list holds the tasks someone acts on.
 TASKS_LISTED = 50
+#: The exit status of a task stopped at its time limit, and what an answer says of it.
+#: Nextflow's SLURM job header has the scheduler signal the job 30 seconds before the
+#: limit (`--signal B:USR2@30`) and its wrapper ends the task on that signal (128 + 12),
+#: so the job is over before the scheduler would kill it: the scheduler calls it FAILED,
+#: never TIMEOUT, and the task's own log holds no word of it.
+TIME_LIMIT_EXIT = "140"
+TIME_LIMIT_MEANS = ("the task reached its time limit: exit 140 is how Nextflow ends a task the scheduler "
+                    "signals 30 seconds before the limit, so the stage's `time:` was too short for it")
 
 
 def _by_stage(tasks: list[dict]) -> dict[str, dict[str, int]]:
@@ -494,7 +505,7 @@ def _build_pipeline_run_cmd(run_dir: str, job_id: str) -> str:
               f"p{{e = e $0 \"\\n\"}} END{{printf \"%s\", e}}' \"$out\" "
               f"| head -c {_ERROR_BYTES}; echo; echo ERROR_END; "
               # the end of each failed task's own log, for the first few: what the task printed
-              # and what the scheduler said of it (out of memory, out of time) are there, and
+              # and the scheduler's line when it killed the task for memory are there, and
               # Nextflow's log gives a task it set aside one line. The trace's header names the
               # two columns, and a log is put on a task only by the work directory it names
               f"if [ -n \"$stamp\" ]; then awk -F '\\t' 'NR==1{{for(i=1;i<=NF;i++){{if($i==\"status\")s=i; "
@@ -515,32 +526,37 @@ _SUBMITTED_RE = re.compile(
     r"submitted process (?P<name>.+) > jobId: (?P<native_id>\d+); workDir: (?P<workdir>\S+)")
 
 
-def _in_flight(env: dict, submitted: list[str], finished: set, *,
-               timeout: int, deadline: Optional[float] = None) -> tuple[list[dict], str]:
+def _in_flight(env: dict, submitted: list[str], finished: set, failed: list[str], *,
+               timeout: int, deadline: Optional[float] = None) -> tuple[list[dict], dict[str, str], str]:
     """The tasks submitted and not in the trace yet (it lists a task once it
-    finishes), and why the scheduler could not be asked about them, if it could
-    not. A task is PENDING (with why) or RUNNING (where, how long) as the scheduler
-    says; otherwise SUBMITTED, Nextflow's word for a task it has handed over and
-    not yet collected, with the scheduler's own state beside it when it has one
-    (a job it reports over, before Nextflow has checked the task's outputs)."""
+    finishes), the scheduler's state for each job in `failed` (the job ids of tasks
+    the trace calls failed: the scheduler names a death the task could not report),
+    and why the scheduler could not be asked, if it could not: one sacct call for
+    both. A task in flight is PENDING (with why) or RUNNING (where, how long) as the
+    scheduler says; otherwise SUBMITTED, Nextflow's word for a task it has handed
+    over and not yet collected, with the scheduler's own state beside it when it has
+    one (a job it reports over, before Nextflow has checked the task's outputs, or
+    one it killed outright: Nextflow waits some minutes for an exit status first)."""
     live = {m["native_id"]: m.groupdict() for m in map(_SUBMITTED_RE.search, submitted)
             if m and m["native_id"] not in finished}
-    if not live:
-        return [], ""
+    asked = [*live, *(jid for jid in failed if jid not in live)]
+    if not asked:
+        return [], {}, ""
     rows: dict = {}
     unread = ""
     hop = _hop_s(timeout, deadline)
     try:
-        res = subprocess.run(_ssh_argv(env, _build_sacct_cmd(",".join(live))),
+        res = subprocess.run(_ssh_argv(env, _build_sacct_cmd(",".join(asked))),
                              capture_output=True, text=True, timeout=hop)
         if res.returncode == 0:
             rows = {r["job_id"]: r for r in _parse_sacct_output(res.stdout)}
         else:
-            unread = f"sacct for the tasks in flight failed (rc={res.returncode}): {(res.stderr or '').strip()[:200]}"
+            unread = f"sacct for the run's tasks failed (rc={res.returncode}): {(res.stderr or '').strip()[:200]}"
     except subprocess.TimeoutExpired:
         if hop < timeout:
             raise
-        unread = f"sacct for the tasks in flight timed out after {timeout}s"
+        unread = f"sacct for the run's tasks timed out after {timeout}s"
+    states = {jid: normalize_state(rows[jid].get("state")) for jid in failed if jid in rows}
     tasks = []
     for jid, task in live.items():
         row = rows.get(jid, {})
@@ -557,7 +573,7 @@ def _in_flight(env: dict, submitted: list[str], finished: set, *,
         if state == "PENDING" and row.get("reason"):
             view["reason"] = row["reason"]
         tasks.append(view)
-    return tasks, unread
+    return tasks, states, unread
 
 
 _TRACE_RECORD_RE = re.compile(r"^\d+\t")      # a record opens with its task_id
@@ -586,14 +602,23 @@ def _parse_trace(text: str) -> list[dict]:
     return rows
 
 
-def _task_view(row: dict, log_ends: Mapping[str, str]) -> dict:
+def _task_view(row: dict, log_ends: Mapping[str, str], states: Optional[Mapping[str, str]] = None) -> dict:
     """One task as the caller reads it: the work, never the manager. The work
     directory rides along only for a task that did not complete — that is where
-    `.command.log` and `.command.err` are — and, for a failed task whose log was
-    read, `log_end`: the end of that `.command.log`."""
+    `.command.log` and `.command.err` are — and, for a failed task, what says why
+    beyond its exit status: `scheduler_state`, the scheduler's state for its job
+    (`states`, by job id) when that is not the task's own status (a death the task
+    could not report: OUT_OF_MEMORY, CANCELLED, NODE_FAIL); `exit_means` for the
+    exit status that is the time limit's; and `log_end`, the end of that
+    `.command.log`, when it was read."""
     view = {k: row.get(k, "") for k in ("name", "native_id", "status", "exit", "realtime", "peak_rss")}
     if row.get("status") not in TASK_DONE:
         view["workdir"] = row.get("workdir", "")
+        state = (states or {}).get(view["native_id"], "")
+        if state and state != view["status"]:
+            view["scheduler_state"] = state
+        if view["status"] == TASK_FAILED and view["exit"] == TIME_LIMIT_EXIT:
+            view["exit_means"] = TIME_LIMIT_MEANS
         if view["workdir"] in log_ends:
             view["log_end"] = log_ends[view["workdir"]]
     return view
@@ -690,11 +715,14 @@ def _read_pipeline_run(env: dict, run_dir: str, job_id: str, manager_rows: list[
     stamp = next((ln.split("=", 1)[1] for ln in lines if ln.startswith("STAMP=")), "")
     out_log = next((ln.split("=", 1)[1] for ln in lines if ln.startswith("OUT=")), "")
     trace_rows = _parse_trace("\n".join(_block(lines, "TRACE")))
-    in_flight, unread = _in_flight(env, _block(lines, "SUBMITTED"),
-                                   {r.get("native_id") for r in trace_rows}, timeout=timeout,
-                                   deadline=deadline)
+    # the failed tasks an answer can list; a task that was never submitted has no job id
+    failed = [r["native_id"] for r in trace_rows if r.get("status") == TASK_FAILED
+              and _JOB_ID_RE.fullmatch(r.get("native_id") or "")][:TASKS_LISTED]
+    in_flight, states, unread = _in_flight(env, _block(lines, "SUBMITTED"),
+                                           {r.get("native_id") for r in trace_rows}, failed,
+                                           timeout=timeout, deadline=deadline)
     ends = _log_ends(lines)
-    tasks = [_task_view(r, ends) for r in trace_rows] + in_flight
+    tasks = [_task_view(r, ends, states) for r in trace_rows] + in_flight
     summary = dict(Counter(t.get("status", "") for t in tasks))
     said = error_report("\n".join(_block(lines, "ERROR")))
     # A manager that died with no failed task and no report from Nextflow has said why

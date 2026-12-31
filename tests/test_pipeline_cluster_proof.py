@@ -695,3 +695,48 @@ class TestTheTool:
         assert out["nextflow_error"] == "run records: runs/20261228_101500/"
         assert not (workspace.pipelines_dir() / "rnaseq_counts").exists()
         assert c.writes == {}, "a directory whose proof failed keeps the page it was launched with"
+
+    def _failing(self, monkeypatch, failed: tuple) -> _Proof:
+        """A cluster where the proof runs and the tasks named fail."""
+        c = self._cluster(monkeypatch)
+        record = _record()
+
+        class _Anywhere(dict):
+            def get(self, remote, default=None):
+                return ({"trace.txt": _trace(record, failed=failed),
+                         f"rnaseq_counts-{JOB}.out": b"run records: runs/20261228_101500/\n"}
+                        if remote.endswith("/" + RUN) else default)
+        c.files = _Anywhere()
+        return c
+
+    def test_a_task_that_failed_there_carries_what_a_look_at_the_run_says_of_it(self, description, detached,
+                                                                               monkeypatch, clock):
+        """The run's work directories and the scheduler are on the cluster. Seen there: a
+        task killed for memory and one stopped at its time limit came back from a failed
+        proof as `FAILED, exit -` and `FAILED, exit 140`, and nothing said why."""
+        killed, slow, plain = "HISAT2 (SRR1039508)", "HISAT2 (SRR1039509)", "HISAT2 (SRR1039512)"
+        c = self._failing(monkeypatch, (killed, slow, plain))
+        look = _status("FAILED", "1:0")
+        look["pipeline"]["tasks"] = [
+            {"name": killed, "status": "FAILED", "exit": "-", "scheduler_state": "OUT_OF_MEMORY",
+             "log_end": "error: Detected 1 oom_kill event", "workdir": "/scratch/w/1"},
+            {"name": slow, "status": "FAILED", "exit": "140", "exit_means": cluster_jobs.TIME_LIMIT_MEANS,
+             "workdir": "/scratch/w/2"},
+            {"name": plain, "status": "FAILED", "exit": "1", "workdir": "/scratch/w/3"}]
+        c.looks = [look]
+        out = self._build(description)
+        assert out["code"] == "pipeline.proof_failed", out
+        tasks = {t["name"]: t for t in out["tasks"]}
+        assert tasks[killed]["scheduler_state"] == "OUT_OF_MEMORY" and "oom_kill" in tasks[killed]["log_end"]
+        assert tasks[slow]["exit_means"] == cluster_jobs.TIME_LIMIT_MEANS and "log_end" not in tasks[slow]
+        assert not {"scheduler_state", "exit_means", "log_end", "workdir"} & set(tasks[plain])
+        assert c.asked[-1][:2] == (JOB, c.sbatch["dir"]) and c.asked[-1][2] == 0, "one more look, with no wait"
+        assert "`scheduler_state`" in out["remedy"] and "`exit_means`" in out["remedy"]
+
+    def test_a_failed_proofs_answer_does_not_depend_on_that_look(self, description, detached, monkeypatch, clock):
+        c = self._failing(monkeypatch, ("HISAT2 (SRR1039508)",))
+        c.looks = [_status("FAILED", "1:0"), {"outcome": "broke", "code": "cluster.status_timeout",
+                                              "error": "sacct timed out after 60s"}]
+        out = self._build(description)
+        assert out["code"] == "pipeline.proof_failed" and [t["name"] for t in out["tasks"]] == ["HISAT2 (SRR1039508)"]
+        assert set(out["tasks"][0]) == {"name", "status", "exit", "realtime", "peak_rss", "container"}

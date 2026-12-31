@@ -141,8 +141,9 @@ what is true today so a later block starts from it; where one is a ruling it say
   scheduler refused (the run ended in order, the scheduler's words in the answer), the
   same failing row among 25 (left out of one relaunch, put back corrected in the next:
   the 72 finished tasks were reused each time), and the results pulled back and
-  compared. Not yet run there: more than 25 rows, a
-  queue that makes a job wait, a task killed for memory or for time, a node failure, a
+  compared, and a task killed for memory and one stopped at its time limit (each was
+  reported failed with nothing saying why; each report now does). Not yet run there:
+  more than 25 rows, a queue that makes a job wait, a node failure, a
   GPU stage, an upload over 5 GiB, and the scp wire. The path was rehearsed first on a
   local stand-in (one container with a real SLURM and its accounting, Apptainer,
   Nextflow and Lmod, kept in no repository), which showed the refused task that left a
@@ -186,9 +187,20 @@ what is true today so a later block starts from it; where one is a ruling it say
   needs another partition (a high-memory one) is the same hand edit to `nextflow.config`.
 - **Why a task failed is read for the first five that failed, and on a cluster.**
   `cluster_job_status(…, run_dir=…)` carries the end of each one's own log (`log_end`,
-  2,000 bytes of `.command.log`); the rest are named with their work directories. A
-  failed proof on this machine carries the same. For a production run on this machine
+  2,000 bytes of `.command.log`); the rest are named with their work directories. The
+  scheduler's state for a failed task's job (`scheduler_state`, when it says more than
+  the task could: out of memory, cancelled, a node that failed) and what exit 140 means
+  (`exit_means`: the time limit) are carried for the first fifty. A failed proof carries
+  the same, on this machine the log only. For a production run on this machine
   the trace names each failed task's work directory and nothing reads the log.
+- **A task killed for memory is reported failed about seven minutes late.** The
+  scheduler kills the whole job, so the task leaves no exit status, and Nextflow waits
+  for one (its `exitReadTimeout`, there for a filesystem slow to show a file) before it
+  calls the task failed. Measured on a cluster: killed 4 seconds in, reported after
+  7 minutes. Meanwhile the status shows the task as SUBMITTED with the scheduler's
+  state (`OUT_OF_MEMORY`) beside it. A task stopped at its time limit is reported at
+  once. Nothing sizes a request from what a task used, and nothing asks for more after
+  a kill: raise the stage's `mem` or `time` and launch again.
 - **On a cluster a relaunch does not notice a data file replaced in place by one of the
   same size** (`cache = 'lenient'`: path and size, no date). It does notice an edit to
   the samplesheet or to a script (`checksum_of`).

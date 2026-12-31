@@ -609,11 +609,25 @@ def keep_run_records(proof: PipelineProof, proof_dir: Path, pipeline_dir: Path) 
     shutil.move(str(Path(proof_dir) / proof.run_record), str(dst))
 
 
+def cluster_task_notes(project_name: str, compute_env: str, proof: PipelineProof) -> dict[str, dict]:
+    """{task name: what a look at the run says of a task that failed, beyond its trace
+    line} for a proof that ran on the cluster: the end of its own log, the scheduler's
+    state for its job, what its exit status means (`cluster_jobs._task_view`). The run's
+    work directories and the scheduler are there, so this is one more look at a run
+    that is over; {} when the look could not be had."""
+    from agent.skills import cluster_jobs
+    status = cluster_jobs.cluster_job_status(project_name, compute_env, proof.job_id or "",
+                                             run_dir=proof.run_dir or "")
+    said = ("scheduler_state", "exit_means", "log_end")
+    return {str(t.get("name") or ""): {k: t[k] for k in said if k in t}
+            for t in (status.get("pipeline") or {}).get("tasks") or []}
+
+
 def failed_task_logs(records_dir: Path) -> dict[str, str]:
     """{task name: the end of its own log} for the tasks of a run that failed, the first
     few: `.command.log` in the work directory the trace names, which holds what the task
     printed. Read where this machine can read it: a run on the cluster has its work
-    directories there, and `cluster_job_status` with its `run_dir` reads the same thing."""
+    directories there, and `cluster_task_notes` reads the same thing there."""
     from agent.skills.cluster_jobs import FAILED_LOGS, LOG_END_BYTES, TASK_FAILED
     ends: dict[str, str] = {}
     trace = Path(records_dir) / "trace.txt"

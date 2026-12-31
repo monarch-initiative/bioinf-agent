@@ -438,7 +438,100 @@ def test_the_schedulers_word_is_kept_apart_from_nextflows(tmp_path, monkeypatch)
 
     monkeypatch.setattr(subprocess, "run", _Cluster([_DONE], [], inflight_rc=1))
     r = cj.cluster_job_status("demo", "hpc", "4242", run_dir="/w/run1", access_path=_access(tmp_path))
-    assert "sacct for the tasks in flight failed" in r["pipeline"]["scheduler_unread"]
+    assert "sacct for the run's tasks failed" in r["pipeline"]["scheduler_unread"]
+
+
+def _failed(n: int, name: str, exit_status: str, native_id: str = "") -> str:
+    """A trace row of a task that failed, its job id 1000 + n unless one is given."""
+    row = _row(n, name, "FAILED").replace("\tFAILED\t0\t", f"\tFAILED\t{exit_status}\t")
+    return row.replace(f"\t{1000 + n}\t", f"\t{native_id}\t") if native_id else row
+
+
+def test_a_task_the_scheduler_killed_says_so_beside_what_nextflow_recorded(tmp_path, monkeypatch):
+    """Killed for memory, a job is gone with its wrapper: Nextflow records a failed task
+    with no exit status, minutes later. Seen on a cluster: `FAILED, exit -` was the whole
+    answer. The scheduler knows what it did, and is asked about the tasks that failed."""
+    import subprocess
+    trace = [_DONE, _failed(2, "SORT (a)", "-"), _failed(3, "SORT (b)", "1"),
+             _failed(4, "SORT (c)", "1"), _failed(5, "SORT (d)", "-", native_id="-")]
+    cluster = _Cluster(trace, [("1002", "OUT_OF_MEMORY", "00:00:04", "0:125", "c1", "None", "-", "-"),
+                               ("1003", "FAILED", "00:00:09", "1:0", "c1", "None", "-", "-"),
+                               ("1004", "COMPLETED", "00:00:09", "0:0", "c1", "None", "-", "-"),
+                               ("502", "RUNNING", "00:10:00", "0:0", "c2", "None", "-", "-"),
+                               ("503", "CANCELLED by 1234", "00:00:00", "0:0", "None assigned", "None", "-", "-")],
+                       manager="RUNNING")
+    monkeypatch.setattr(subprocess, "run", cluster)
+    pipe = cj.cluster_job_status("demo", "hpc", "4242", run_dir="/w/run1", access_path=_access(tmp_path))["pipeline"]
+    tasks = {t["name"]: t for t in pipe["tasks"]}
+    assert tasks["SORT (a)"]["scheduler_state"] == "OUT_OF_MEMORY" and tasks["SORT (a)"]["exit"] == "-"
+    assert "scheduler_state" not in tasks["SORT (b)"], "the scheduler's FAILED says nothing the task's own does not"
+    assert tasks["SORT (c)"]["scheduler_state"] == "COMPLETED", "a job that ended clean under a task Nextflow failed"
+    assert "scheduler_state" not in tasks["SORT (d)"] and "scheduler_state" not in tasks["BUILD (a)"]
+    assert tasks["TRIALS (b)"]["scheduler_state"] == "CANCELLED", "a task in flight keeps the state it had before"
+    asked = cluster.calls[-1].split("sacct -j ", 1)[1].split()[0].split(",")
+    assert sorted(asked) == ["1002", "1003", "1004", "502", "503"], \
+        "one sacct call: the tasks in flight and those that failed; a task that never had a job is not asked about"
+    assert pipe["task_summary"] == {"COMPLETED": 1, "FAILED": 4, "RUNNING": 1, "SUBMITTED": 1}
+
+
+def test_a_run_that_is_over_asks_the_scheduler_about_its_failed_tasks_only(tmp_path, monkeypatch):
+    import subprocess
+    submitted_and_done = [_DONE, _row(2, "TRIALS (a)", "COMPLETED").replace("\t1002\t", "\t502\t"),
+                          _failed(3, "TRIALS (b)", "-", native_id="503")]
+    cluster = _Cluster(submitted_and_done, [("503", "NODE_FAIL", "00:20:00", "0:0", "c9", "None", "-", "-")],
+                       manager="FAILED")
+    monkeypatch.setattr(subprocess, "run", cluster)
+    pipe = cj.cluster_job_status("demo", "hpc", "4242", run_dir="/w/run1", access_path=_access(tmp_path))["pipeline"]
+    assert "sacct -j 503 " in cluster.calls[-1] and pipe["verdict"] == "failed"
+    assert [t.get("scheduler_state") for t in pipe["tasks"]] == [None, None, "NODE_FAIL"]
+
+    clean = _Cluster(submitted_and_done[:2] + [_row(3, "TRIALS (b)", "COMPLETED").replace("\t1003\t", "\t503\t")],
+                     [], manager="COMPLETED")
+    monkeypatch.setattr(subprocess, "run", clean)
+    cj.cluster_job_status("demo", "hpc", "4242", run_dir="/w/run1", access_path=_access(tmp_path))
+    assert not any("sacct -j" in c and "sacct -j 4242 " not in c for c in clean.calls), \
+        "a run with nothing in flight and nothing failed costs no second sacct call"
+
+
+def test_the_scheduler_is_asked_about_no_more_failed_tasks_than_an_answer_lists(tmp_path, monkeypatch):
+    import subprocess
+    names = tuple(f"ALIGN (S{n})" for n in range(1, 81))
+    cluster = _Cluster(_long_trace(failed=names), [], manager="FAILED")
+    monkeypatch.setattr(subprocess, "run", cluster)
+    cj.cluster_job_status("demo", "hpc", "4242", run_dir="/w/run1", access_path=_access(tmp_path))
+    asked = cluster.calls[-1].split("sacct -j ", 1)[1].split()[0].split(",")
+    assert asked == ["501", "502", "503", *(str(1000 + n) for n in range(1, cj.TASKS_LISTED + 1))], \
+        "the three in flight, then the first fifty that failed"
+
+
+def test_a_failed_task_the_scheduler_could_not_be_asked_about_is_still_reported(tmp_path, monkeypatch):
+    import subprocess
+    monkeypatch.setattr(subprocess, "run", _Cluster([_DONE, _failed(2, "SORT (a)", "-")], [], inflight_rc=1,
+                                                     manager="FAILED"))
+    pipe = cj.cluster_job_status("demo", "hpc", "4242", run_dir="/w/run1", access_path=_access(tmp_path))["pipeline"]
+    failed = next(t for t in pipe["tasks"] if t["name"] == "SORT (a)")
+    assert failed["status"] == "FAILED" and "scheduler_state" not in failed
+    assert "sacct for the run's tasks failed" in pipe["scheduler_unread"]
+
+
+def test_a_task_stopped_at_its_time_limit_says_what_its_exit_status_means(tmp_path, monkeypatch):
+    """Out of time, a task is ended by Nextflow's wrapper on the signal the scheduler
+    sends 30 seconds before the limit: exit 140, an empty log, and a job the scheduler
+    calls FAILED. Seen on a cluster: `FAILED, exit 140` was the whole answer."""
+    import subprocess
+    trace = [_failed(1, "SLOW (a)", "140"), _failed(2, "SLOW (b)", "1"),
+             _row(3, "SLOW (c)", "ABORTED").replace("\tABORTED\t0\t", "\tABORTED\t140\t")]
+    monkeypatch.setattr(subprocess, "run", _Cluster(trace, [("1001", "FAILED", "00:00:35", "140:0", "c1", "None", "-", "-"),
+                                                            ("1002", "FAILED", "00:00:02", "1:0", "c1", "None", "-", "-")],
+                                                     manager="FAILED"))
+    pipe = cj.cluster_job_status("demo", "hpc", "4242", run_dir="/w/run1", access_path=_access(tmp_path))["pipeline"]
+    tasks = {t["name"]: t for t in pipe["tasks"]}
+    assert tasks["SLOW (a)"]["exit_means"] == cj.TIME_LIMIT_MEANS and "time limit" in cj.TIME_LIMIT_MEANS
+    assert "`time:`" in cj.TIME_LIMIT_MEANS, "it names what to change"
+    assert "exit_means" not in tasks["SLOW (b)"] and "exit_means" not in tasks["SLOW (c)"]
+    assert "scheduler_state" not in tasks["SLOW (a)"], "the scheduler calls it FAILED: only the exit status says why"
+    done = cj._task_view({"name": "X", "status": "COMPLETED", "exit": "140"}, {})
+    assert "exit_means" not in done
 
 
 def test_a_trace_whose_first_column_is_not_task_id_still_reads_every_task():
@@ -634,7 +727,7 @@ def _wait(tmp_path, monkeypatch, cluster):
 def test_a_later_look_that_sees_a_task_fail_is_the_answer_though_one_of_its_reads_failed(tmp_path, monkeypatch):
     r = _wait(tmp_path, monkeypatch, _Phased())
     assert r["pipeline"]["verdict"] == "running" and r["pipeline"]["task_summary"]["FAILED"] == 1
-    assert "sacct for the tasks in flight failed" in r["pipeline"]["scheduler_unread"]
+    assert "sacct for the run's tasks failed" in r["pipeline"]["scheduler_unread"]
 
 
 def test_ssh_that_dies_mid_wait_is_the_answer_not_the_look_before_it(tmp_path, monkeypatch):

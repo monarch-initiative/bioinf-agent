@@ -401,8 +401,13 @@ def cluster_job_status(project_name: str,
     A task that fails stops only its own sample: every other sample runs to the
     end, so the verdict is `failed` once the run is over, and `task_summary` counts
     the failed tasks until then. Each failed task (the first five) carries
-    `log_end`, the end of its own log: what it printed, and what the scheduler
-    said of it (out of memory, out of time). `pipeline.nextflow_error` is
+    `log_end`, the end of its own log: what it printed, and the scheduler's line
+    when it killed the task for memory. A failed task also carries
+    `scheduler_state` when the scheduler's state for its job says more than the
+    task could (OUT_OF_MEMORY, CANCELLED, NODE_FAIL), and `exit_means` when it
+    was stopped at its time limit (exit 140, and nothing in its log). A task the
+    scheduler kills outright is reported failed some minutes later: until then
+    it reads SUBMITTED with `scheduler_state` beside it. `pipeline.nextflow_error` is
     Nextflow's own report when an error stopped the whole run (a file that is
     not there, a param with no value, a task that never started: the scheduler
     refused its job, and the report holds the scheduler's own words, so the

@@ -466,11 +466,14 @@ def _proof_failure(proof: PipelineProof, records: Path, out_dir: Path, compute_e
     """What to do about a proof that did not pass, naming where its run and its records are."""
     start = f"fix the description and build again (nothing was written under {out_dir}); run_command tries one stage's command on its own. "
     if proof.locus == "cluster":
-        return (start + f"The run is kept on {compute_env} at {proof.run_dir}: cluster_job_status({project_name!r}, "
-                        f"{compute_env!r}, {proof.job_id!r}, run_dir={proof.run_dir!r}) gives each task that failed "
-                        f"with the end of its own log (`log_end`); each task's own directory is under work/ there "
-                        f"(.command.log, .command.err), and snapshot_project(path=…) lists it. Its records, as far "
-                        f"as they could be pulled back, are at {records}")
+        return (start + f"A task that failed carries above what a look at the run says of it: the end of its own "
+                        f"log (`log_end`), the scheduler's state for its job when that says more "
+                        f"(`scheduler_state`), and what its exit status means when it is the time limit's "
+                        f"(`exit_means`). The run is kept on {compute_env} at {proof.run_dir}: "
+                        f"cluster_job_status({project_name!r}, {compute_env!r}, {proof.job_id!r}, "
+                        f"run_dir={proof.run_dir!r}) looks at it again; each task's own directory is under work/ "
+                        f"there (.command.log, .command.err), and snapshot_project(path=…) lists it. Its records, "
+                        f"as far as they could be pulled back, are at {records}")
     return (start + f"A task that failed carries the end of its own log above (`log_end`). The run is kept at "
                     f"{proof.run_dir}: {proof.run_record}/nextflow.log, and each task's own directory under work/")
 
@@ -566,7 +569,10 @@ def build_pipeline(description: dict[str, Any],
     call then waits for the manager job (``proof_timeout_s`` from submission, queue time
     included; the job is cancelled at the limit), pulls the run's records back and checks
     the published results by one listing: present and non-empty, sizes kept, nothing
-    hashed on the login node. It needs ``background=True``; while it waits,
+    hashed on the login node. A task that failed there also carries ``scheduler_state``
+    when the scheduler killed it (``OUT_OF_MEMORY``: the stage's ``mem`` is what to
+    change) and ``exit_means`` when it was stopped at its time limit (exit 140: the
+    stage's ``time``). It needs ``background=True``; while it waits,
     ``check_job``'s log tail shows the job id and each change of state.
     ``proof.results_dir`` is then a cluster path: ``snapshot_project(path=…)`` lists it,
     ``download`` fetches it. The directory that ran there is given the kept pipeline's
@@ -698,8 +704,10 @@ def build_pipeline(description: dict[str, Any],
         proof = pipeline_proof.run_proof(record, proof_dir, stamp, timeout_s=proof_timeout_s)
     records = Path(proof_dir) / proof.run_record
     if proof.verdict != "passed":
-        ends = pipeline_proof.failed_task_logs(records)
-        unclean = [{**t.model_dump(), **({"log_end": ends[t.name]} if t.name in ends else {})}
+        # what says why a task failed is where the run was: its log, and on a cluster the scheduler
+        notes = (pipeline_proof.cluster_task_notes(project_name, compute_env, proof) if proof.locus == "cluster"
+                 else {name: {"log_end": end} for name, end in pipeline_proof.failed_task_logs(records).items()})
+        unclean = [{**t.model_dump(), **notes.get(t.name, {})}
                    for t in proof.tasks if t.status != "COMPLETED" or t.exit != "0"]
         said = pipeline_proof.nextflow_error(records, report_only=bool(unclean))
         return broke(
