@@ -339,6 +339,10 @@ class EnvBuild:
                 return broke("env_build.freeze_failed", **{**fr, "success": False, "stage": "freeze"})
             digest = self.cb.image_digest(fr["image"])
             v = self.verify_in_image(fr["image"])
+            if "verifications" not in v:
+                # A check refused for its shape once the image could be read: nothing was
+                # run, so there is no verification to record. The refusal is the answer.
+                return {**v, "image": fr["image"]}
             # WHERE this build + its in-image validation ran. The VALIDATED_IN_IMAGE
             # pass/fail above is sound regardless (emulators are faithful), but I7
             # timings are authoritative only when native — so we stamp it, never
