@@ -1283,7 +1283,7 @@ def _zones_access(tmp_path: Path, directories: list[dict]) -> str:
            "apptainer_module": "apptainer/1.5.0", "nextflow_module": "nextflow/25.04.7",
            "container_upload_target": {"path": "/work/containers", "permissions": ["upload"]},
            "agent_scratch_target": {"path": "/work/scratch", "permissions": _FULL},
-           "agent_common_data_target": {"path": "/work/common", "permissions": _FULL},
+           "agent_common_data_target": {"path": "/work/common/", "permissions": _FULL},     # as a person writes one
            "agent_pipelines_target": {"path": "/work/pipelines", "permissions": _FULL}}
     return _write(tmp_path, {
         "compute_envs": [env],

@@ -479,7 +479,9 @@ def authorize_inputs(project: dict, env: dict, paths: Collection[str], prefixes:
              *((get(env) or {}).get("path") or "" for get in (compute_access.get_agent_common_data_target,
                                                                compute_access.get_agent_pipelines_target)),
              *(d.get("path") or "" for d in compute_access.get_project_directories(project, env_name))]
-    readable = [r for r in dict.fromkeys(roots) if r and may_read(project, env, r) is None]
+    # each as a folder's path, however the access file spells it (a zone's path often ends in `/`)
+    readable = [r for r in dict.fromkeys(root.rstrip("/") or root for root in roots)
+                if r and may_read(project, env, r) is None]
     first = next(iter(denied))
     raise _refuse("run_production.inputs_not_granted",
                   f"{len(denied)} path(s) the run would read lie outside what project {name!r} may read on "
