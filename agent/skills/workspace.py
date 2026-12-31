@@ -34,6 +34,7 @@ Unusable roots are diagnosed by ``scripts/doctor.py``, where a human can act.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 #: The artifact root's directory name under $HOME. A default CONVENTION, not a
@@ -137,11 +138,43 @@ def environments_dir() -> Path:
     return _zone(workspace_root() / ENVIRONMENTS)
 
 
+_FILE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+
+
+class NotAFileName(ValueError):
+    """A name that was about to become a file or directory name and cannot be one."""
+
+
+def not_a_file_name(name: str, what: str) -> str:
+    """Why `name` cannot be the name of ONE file or directory, or "" when it can: letters,
+    digits, `.`, `_` and `-`, beginning with a letter or digit, at most 128 characters.
+    `what` says what the name is for (`environment name`, `job_id`).
+
+    An environment, an install draft and a job are each kept under the name a caller typed.
+    A slash, a `..` or a leading dot in that name would place the file somewhere else, so a
+    tool that takes a new name refuses with this reason, and a lookup by such a name finds
+    nothing."""
+    if isinstance(name, str) and _FILE_NAME_RE.fullmatch(name):
+        return ""
+    return (f"{what} {name!r} cannot be a file name: use letters, digits, '.', '_' and '-', "
+            "beginning with a letter or digit (at most 128 characters)")
+
+
+def file_name(name: str, what: str) -> str:
+    """`name`, for the path being built from it; raises `NotAFileName` when it cannot be
+    one (`not_a_file_name`). Every path made from a caller's name is built through here,
+    so a door that forgot to refuse still writes nothing outside its folder."""
+    why = not_a_file_name(name, what)
+    if why:
+        raise NotAFileName(why)
+    return name
+
+
 def env_dir(name: str) -> Path:
     """One frozen environment's directory: ``<name>.tar`` once it ships, the ENV
     report, attestation and both recipe forms. Created on demand — the caller is
     about to write."""
-    return _zone(environments_dir() / name)
+    return _zone(environments_dir() / file_name(name, "environment name"))
 
 
 #: A frozen env's record: what it holds and how it was proven (the ENV report),
@@ -151,6 +184,8 @@ ENV_RECORD_SUFFIXES = (".ENV.html", ".attestation.json", ".recipe.yaml", ".recip
 
 def env_record_files(name: str) -> list[Path]:
     """The files of frozen env `name`'s record that exist in its directory."""
+    if not_a_file_name(name, "environment name"):
+        return []
     d = environments_dir() / name
     return [d / f"{name}{s}" for s in ENV_RECORD_SUFFIXES if (d / f"{name}{s}").is_file()]
 

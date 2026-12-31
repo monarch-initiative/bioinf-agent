@@ -41,6 +41,23 @@ def _image_build_preflight():
     return _ms._check_disk_failsafe() or _ms._check_docker_available()
 
 
+def _name_refusal(*names: str) -> Optional[dict]:
+    """The refusal for an environment name that cannot be a folder name, or None. The name
+    is the environment's directory and the stem of every file of its record."""
+    for name in names:
+        why = _workspace.not_a_file_name(name, "environment name")
+        if why:
+            return refused("freeze.name_not_a_file_name", success=False, stage="name", name=name, error=why)
+    return None
+
+
+def _named_build_preflight(args: dict):
+    """`_image_build_preflight`, after the names this call gives its environment, so a
+    name that cannot be used is refused before anything is detached."""
+    names = [args[key] for key in ("env_name", "pipeline_name", "name") if args.get(key)]
+    return _name_refusal(*names) or _image_build_preflight()
+
+
 def _validate_tools_in_image(image: str, platform: str, tools: list,
                              evidence: Optional[dict] = None) -> list[dict]:
     """Run each tool's evidence INSIDE `image` and return the verification rows
@@ -311,7 +328,7 @@ def _evidence_not_run(record: dict, evidence: Optional[dict]) -> dict:
 
 
 @mcp.tool()
-@backgroundable("pipeline_name", "env_name", preflight=_image_build_preflight)
+@backgroundable("pipeline_name", "env_name", preflight=_named_build_preflight)
 def freeze(
     env_name: str,
     tools: StrList,
@@ -384,6 +401,9 @@ def freeze(
     window, and the deliverables (ENV.html / attestation / recipe) are written by
     the detached run exactly as they would be in-process.
     """
+    _name_stop = _name_refusal(env_name, pipeline_name or env_name)
+    if _name_stop:
+        return _name_stop
     # Disk-space failsafe: pre-check before building. Parallel freezes
     # piled buildkit intermediates to 80 GB / 92% capacity → infinite retry loop.
     # Refuse here with a diagnostic that names the cleanup command, BEFORE any
@@ -1160,7 +1180,7 @@ def verify_env_recipe(recipe_path: str) -> dict:
 
 
 @mcp.tool()
-@backgroundable("name", preflight=_image_build_preflight)
+@backgroundable("name", preflight=_named_build_preflight)
 def freeze_from_image(
     image: str,
     tools: list,
@@ -1202,7 +1222,7 @@ def freeze_from_image(
     `inspect_image` to look further. Writes the four Layer-1 deliverables
     (ENV.html, attestation.json, recipe.yaml, recipe.md) rendered PURELY from the verified
     record. Docker required."""
-    _stop = _image_build_preflight()
+    _stop = _name_refusal(name) or _image_build_preflight()
     if _stop:
         return _stop
     from agent.skills import freeze_from_image as _ffi
@@ -1241,7 +1261,7 @@ def inspect_image(
 
 
 @mcp.tool()
-@backgroundable("name", preflight=_image_build_preflight)
+@backgroundable("name", preflight=_named_build_preflight)
 def build_env_from_authors_recipe(
     repo: str,
     tools: list,
@@ -1292,7 +1312,7 @@ def build_env_from_authors_recipe(
     for a remote repo) required."""
     # Guard BEFORE the git clone (which happens inside build_from_authors_recipe),
     # so a docker-down machine is told "docker unavailable", never "clone failed".
-    _stop = _image_build_preflight()
+    _stop = _name_refusal(name) or _image_build_preflight()
     if _stop:
         return _stop
     from agent.skills import freeze_from_image as _ffi

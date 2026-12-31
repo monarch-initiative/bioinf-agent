@@ -58,6 +58,10 @@ class PipelineState:
         a fresh empty draft, and persists it over a draft the first process has been
         filling. Everything already recorded — packages, install steps — gone, and
         reported as a clean new pipeline rather than as an error."""
+        why = workspace.not_a_file_name(pipeline_name, "pipeline_name")
+        if why:
+            return refused("pipeline_state.name_not_a_file_name", success=False,
+                           pipeline_name=pipeline_name, error=why)
         path = self._draft_path(pipeline_name)
         with _store_lock.locked(path):
             existing = self._read_draft_file(pipeline_name)
@@ -91,6 +95,8 @@ class PipelineState:
         """Delete a draft and clear in-memory state."""
         existed = pipeline_id in self._drafts
         self._drafts.pop(pipeline_id, None)
+        if not self._can_be_a_draft(pipeline_id):
+            return {"pipeline_id": pipeline_id, "existed": False}
         path = self._draft_path(pipeline_id)
         if path.exists():
             path.unlink()
@@ -132,6 +138,8 @@ class PipelineState:
         continue to persist a whole in-memory copy, so two processes MUTATING one draft
         still lose an update, and `start()` decides resume-vs-new from the map alone.
         Both need the exclusive lock, which is the write-side conversion."""
+        if not self._can_be_a_draft(pipeline_id):
+            return None
         path = self._draft_path(pipeline_id)
         # Only lock a draft that EXISTS. `locked()` creates its sentinel on acquire, so
         # locking unconditionally would litter drafts_dir with a .lock for every id ever
@@ -188,6 +196,8 @@ class PipelineState:
         Returns `(ok, result)`; `ok=False` when there is no draft to mutate, in which
         case `result` is `default` and nothing was written. A failed re-read refuses
         rather than falling back to the cached copy, which could be stale."""
+        if not self._can_be_a_draft(pipeline_id):
+            return False, default
         with _store_lock.locked(self._draft_path(pipeline_id)):
             draft = self._read_draft_file(pipeline_id)
             if draft is None:
@@ -225,6 +235,8 @@ class PipelineState:
         self.mutate_on_disk(pipeline_id, _set)
 
     def delete_draft_file(self, pipeline_id: str) -> None:
+        if not self._can_be_a_draft(pipeline_id):
+            return
         path = self._draft_path(pipeline_id)
         if path.exists():
             path.unlink()
@@ -440,8 +452,14 @@ class PipelineState:
     # Internals
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _can_be_a_draft(pipeline_id: str) -> bool:
+        """False for an id no draft can have (`start` refuses it): a lookup by one finds
+        nothing, without a path being built from it."""
+        return not workspace.not_a_file_name(pipeline_id, "pipeline_id")
+
     def _draft_path(self, pipeline_id: str) -> Path:
-        return self.drafts_dir / f"{pipeline_id}.draft.yaml"
+        return self.drafts_dir / f"{workspace.file_name(pipeline_id, 'pipeline_id')}.draft.yaml"
 
     def _write_draft_file(self, pipeline_id: str, draft: dict) -> None:
         """The atomic write itself — assumes the caller holds the lock."""
@@ -466,6 +484,8 @@ class PipelineState:
         real answer (the draft was discarded); unreadable returns None too so a writer
         falls back to its in-memory copy rather than destroying the file with a partial
         one — the pointer this serves is explicitly best-effort."""
+        if not self._can_be_a_draft(pipeline_id):
+            return None
         path = self._draft_path(pipeline_id)
         try:
             data = yaml.safe_load(path.read_text())

@@ -103,6 +103,9 @@ class JobManager:
                   out of the argv.
         """
         jid = job_id or self._auto_id()
+        why = workspace.not_a_file_name(jid, "job_id")
+        if why:
+            return refused("job_manager.job_id_not_a_file_name", error=why, job_id=jid)
         if self._is_active(jid):
             return refused("job_manager.already_running", error=f"job_id '{jid}' is already running", job_id=jid)
 
@@ -432,8 +435,13 @@ class JobManager:
         where = f"known jobs, newest first: {known}" if known else "no job has been started"
         return dict(error=f"unknown job_id: {job_id}; {where}", job_id=job_id, known_jobs=known)
 
+    def _file(self, job_id: str, suffix: str) -> Path:
+        """One of a job's files. The id is part of each file's name, so it must be able
+        to be one: `start` refuses an id that cannot, and a lookup by one finds no job."""
+        return self.jobs_dir / f"{workspace.file_name(job_id, 'job_id')}{suffix}"
+
     def _status_path(self, job_id: str) -> Path:
-        return self.jobs_dir / f"{job_id}.status.json"
+        return self._file(job_id, ".status.json")
 
     # --- the @backgroundable pair -------------------------------------------
     # A detached TOOL run (as opposed to a raw run_in_background shell command)
@@ -444,11 +452,11 @@ class JobManager:
     def args_path(self, job_id: str) -> Path:
         """The kwargs the parent wrote before spawning. Its EXISTENCE is also how
         `check` knows this job was a detached tool and therefore owes a result."""
-        return self.jobs_dir / f"{job_id}.args.json"
+        return self._file(job_id, ".args.json")
 
     def result_path(self, job_id: str) -> Path:
         """Where the detached tool's real return value lands."""
-        return self.jobs_dir / f"{job_id}.result.json"
+        return self._file(job_id, ".result.json")
 
     def done_path(self, job_id: str) -> Path:
         """The completion sentinel — an empty file that exists exactly when the
@@ -464,7 +472,7 @@ class JobManager:
         `returncode` remain the authoritative outcome, and for a detached tool the
         result is `check_job`'s inlined `result`. The right sequence is: wait on
         .done (cheap, no polling cost), then call check_job once."""
-        return self.jobs_dir / f"{job_id}.done"
+        return self._file(job_id, ".done")
 
     @staticmethod
     def _wait_out_teardown(proc: subprocess.Popen) -> int | None:
@@ -507,7 +515,7 @@ class JobManager:
         return f"trap {shlex.quote(touch)} EXIT"
 
     def _log_path(self, job_id: str) -> Path:
-        return self.jobs_dir / f"{job_id}.log"
+        return self._file(job_id, ".log")
 
     def _is_active(self, job_id: str) -> bool:
         s = self._read_status(job_id)
@@ -577,6 +585,8 @@ class JobManager:
         return os.waitstatus_to_exitcode(wstatus)
 
     def _read_status(self, job_id: str) -> Optional[dict]:
+        if workspace.not_a_file_name(job_id, "job_id"):
+            return None
         p = self._status_path(job_id)
         if not p.exists():
             return None
