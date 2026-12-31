@@ -38,8 +38,7 @@ re-clone, authored re-hash) collapse into THREE structural guarantees:
 gate, and lives in freeze.py — it answers "same request → same bytes?", a different
 question from "did we ship what we validated?".
 
-Pure: check_build(build_result: dict) -> list[violation]. Mirrors spec_writer's
-check_invariants shape so the mental model transfers and it's unit-testable with a
+Pure: check_build(build_result: dict) -> list[violation], unit-testable with a
 hand-built BuildResult (no container needed).
 """
 
@@ -164,7 +163,7 @@ def _references_tool(evidence: str, tool: str, aliases: Iterable[str] = ()) -> b
 #:          its jar, or loads it and then calls something.
 #:   found  everything else that passes the shape check: a PATH or package-metadata lookup, a
 #:          file read that names it, a load with nothing after it, a mention inside a string.
-#: "ran on data" is a sentence only a sealed workflow says; the ENV report says "ran".
+#: "ran on data" is a sentence only a proven pipeline says; the ENV report says "ran".
 EVIDENCE_RAN = "ran"
 EVIDENCE_FOUND = "found"
 EVIDENCE_KINDS = (EVIDENCE_RAN, EVIDENCE_FOUND)
@@ -199,7 +198,7 @@ _PYTHON_RE = re.compile(r"^python[\d.]*$")
 
 
 def _is_interpreter(base: str) -> bool:
-    return base in _INTERPRETERS or bool(_PYTHON_RE.match(base))
+    return base in _INTERPRETERS or bool(_PYTHON_RE.fullmatch(base))
 #: Code that looks a package UP (its metadata, its version attribute) rather than running it.
 _METADATA_LOOKUP = re.compile(
     r"installed\.packages\s*\(|importlib\.metadata|pkg_resources\.get_distribution|conda-meta|"
@@ -220,7 +219,7 @@ _SHELL_WRAP = re.compile(r"^\s*(?:bash|sh|zsh|dash)\s+(?:-[a-z]+\s+)*?-[a-z]*c\s
 
 def _unwrap_shell(ev: str) -> str:
     """The command inside a `bash -c "…"` wrapper, else `ev` itself."""
-    m = _SHELL_WRAP.match(ev.strip())
+    m = _SHELL_WRAP.fullmatch(ev.strip())
     return m.group(2) if m else ev
 
 
@@ -438,7 +437,7 @@ def evidence_shape_violation(evidence: str, tool: str = "",
     ex = _COMMENT.sub(" ", ev).strip()
     if not ex:
         return f"evidence {ev!r} is entirely a comment — the shell would run nothing"
-    if _CONST_TRUE.match(ex):
+    if _CONST_TRUE.fullmatch(ex):
         return f"evidence {ev!r} is a constant-true cheat — it passes without exercising the tool"
     if sc := _SHORT_CIRCUITED.match(ex):
         return (f"evidence {ev!r} begins with a constant-true short-circuit "
@@ -670,10 +669,7 @@ def coverage_disclosure(contract: BuildContract) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# POLICY (carried from spec_writer._check_accelerator / _check_license). These are
-# decoupled from spec_writer on purpose — env_honesty is the surviving contract; the
-# host moat is slated for teardown. Same invariant IDs + messages so they stay
-# recognizable.
+# POLICY — accelerator honesty (I12) and the license firewall (I13).
 #
 # Each clause returns (coverage, violations) from ONE walk. The coverage verdict is
 # decided at the SAME early-return that decides whether to check — deliberately, so
@@ -1247,12 +1243,13 @@ def evaluate_build(result: dict) -> BuildContract:
     coverage: list[ClauseCoverage] = []
 
     # -- WELL_FORMED -----------------------------------------------------
-    # Layer-1's shape-sanity clause — the analog of Layer-2's I0, and asserted here
-    # (the SERVING question) as well as at EnvCache.register (the WRITING question),
+    # Layer-1's shape-sanity clause, asserted here (the SERVING question) as well
+    # as at EnvCache.register (the WRITING question),
     # because a gate only at the producer leaves every record frozen before it
     # existed grandfathered in. A record whose sub-records don't
-    # conform cannot be READ, so it cannot be honestly rendered or served: freeze /
-    # run / stage / seal all refuse it and name this clause, and it is re-earned by a
+    # conform cannot be READ, so it cannot be honestly rendered or served: every
+    # consumer that asks EnvCache.lookup_verified (run_command, stage_apptainer_image,
+    # build_pipeline) refuses it and names this clause, and it is re-earned by a
     # re-freeze rather than a backfill ([[feedback-existing-installs-not-precious]]).
     for key, reader, model in (("shipped_binaries", _core_data.shipped_binaries, "ShippedBinary"),
                                ("tool_identities", _core_data.tool_identities, "ToolIdentity")):
@@ -1330,8 +1327,8 @@ def evaluate_build(result: dict) -> BuildContract:
     # `.Architecture` off the shipped image and writes `image_arch`; here we hold it
     # against `platform`. Those are two different fields — one an observation of the
     # artifact, one the request — so the comparison means something. (An anchor
-    # written at seal and compared against itself moments later proves nothing —
-    # the I5 rule.) Re-deriving the arch here would also put a `docker image
+    # written and compared against itself moments later proves nothing.)
+    # Re-deriving the arch here would also put a `docker image
     # inspect` per env inside `list_installed_pipelines`, which re-earns every
     # record's contract on every call.
     recorded_arch = _locus.target_arch(result.get("platform") or "")

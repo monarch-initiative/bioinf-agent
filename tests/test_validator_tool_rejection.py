@@ -99,8 +99,7 @@ def test_tool_absent_text_fallback_still_rejects_garbage(tmp_path, monkeypatch):
 # `picard FastqToSam` and `samtools import` produce an UNALIGNED bam, which by
 # definition declares no @SQ targets. quickcheck scores that 8 and exits
 # nonzero, so the clause above rejected every uBAM ever produced — a real,
-# validated, 20k-record file recorded as `passed: False`, which I3 then refuses
-# to seal. Found by running picard on a cluster; uBAM is the raw-read format
+# validated, 20k-record file recorded as `passed: False`. Found by running picard on a cluster; uBAM is the raw-read format
 # GATK best practices are built on, so this was not an exotic corner.
 #
 # The bits COMPOSE, and that is what makes accepting 8 safe: a truncated uBAM

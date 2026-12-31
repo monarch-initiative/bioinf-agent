@@ -3,7 +3,7 @@ N7 (batch-3 Apollo3 stress): when a step's `watch_dir` is a system-shared
 location like /tmp, the snapshot must filter to files that resolve UNDER
 project_root. Otherwise foreign files (the Claude harness's own subagent
 transcripts under ~/.claude/projects/, other processes' tmpfiles) get
-recorded as step outputs and trip I8 at seal time.
+recorded as step outputs.
 
 The filter only fires when watch_dir is OUTSIDE project_root — a watch
 INSIDE project_root needs no filter (every produced file is project-

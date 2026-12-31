@@ -3,7 +3,7 @@
 # by the outcome-tag ratchet (tests/test_outcome_tags.py: every terminal in the swept
 # primitive modules is classified, re-derived by an AST sweep of the source on a machine
 # the agent does not run on) plus every Layer-1 / Layer-2 invariant test
-# (env_honesty.check_build, check_workflow_invariants, the seam-reader tests, ...).
+# (env_honesty.check_build, pipeline_description.check, the seam-reader tests, ...).
 #
 # WHAT IT DOES NOT CLAIM. This file lives IN the repo, so it is itself within the agent's
 # edit reach. CI relocates EXECUTION onto neutral infra and makes any weakening of the gate

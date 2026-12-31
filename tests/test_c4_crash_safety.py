@@ -99,8 +99,8 @@ def _sandbox(monkeypatch, tmp_path):
 def _battery():
     from agent.mcp_tools import (bridge_tools as B, data_tools as D, env_tools as E,
                                  freeze_tools as F, intent_tools as I, jobs_tools as J,
-                                 observability_tools as O, plan_tools as P, run_tools as R,
-                                 pipeline_tools as PL, sealed_tools as ST, service_tools as S,
+                                 observability_tools as O, run_tools as R,
+                                 pipeline_tools as PL, service_tools as S,
                                  workflow_tools as W)
     return [
         # -- bridge (auth must refuse before any ssh) -----------------------
@@ -124,11 +124,6 @@ def _battery():
               run_dir="/wf"), True),
         ("stage_apptainer_image", B.stage_apptainer_image,
          dict(project_name=BAD_PROJ, compute_env_name=BAD_ENV, freeze_request_key=BAD_KEY), True),
-        ("run_step_on_cluster", B.run_step_on_cluster,
-         dict(pipeline_id=BAD_PID, freeze_request_key=BAD_KEY, project_name=BAD_PROJ,
-              compute_env_name=BAD_ENV, workflow_name="wf", tool_name="t", command="c",
-              inputs={}, outputs={}, download_local_dir="/tmp", apptainer_module="m",
-              nextflow_module="n", slurm={}), True),
         # -- data -----------------------------------------------------------
         ("download_reference_database", D.download_reference_database,
          dict(name="", url="", local_path=""), True),
@@ -139,9 +134,6 @@ def _battery():
         ("add_core_pod5_data", D.add_core_pod5_data, dict(accession="", sample="", source_url=""), True),
         ("add_phenopacket", D.add_phenopacket, dict(source_url="not://a-url"), True),
         ("phenopacket_to_vcf", D.phenopacket_to_vcf, dict(phenopacket_id=BAD_PID, output_vcf=BAD_PATH), True),
-        # select_test_data is a QUERY: a no-match returns available alternatives +
-        # score (interpretable), not a gated action, so no outcome tag is required.
-        ("select_test_data", D.select_test_data, dict(assay_type="nonexistent_assay_zzz"), False),
         # install_pipeline_brief is PURE INFO (returns the protocol brief) — no
         # hostile input, just must not crash.
         ("install_pipeline_brief", D.install_pipeline_brief, dict(name=""), False),
@@ -151,24 +143,11 @@ def _battery():
         # no side effects. Its verdicts (decline/ask/investigate/proceed) are a DIFFERENT
         # axis from the outcome-tag vocabulary, so no tag is required. Like resolve_tool.
         ("interpret_request", I.interpret_request, dict(intent_json="not valid json{{"), False),
-        # -- plan (the composition front door) ------------------------------
-        # plan_request is a pure validation/gating QUERY, exactly like interpret_request:
-        # malformed JSON (or an invalid plan) comes back as a refused {ok: False, error: …} —
-        # interpretable, no crash, no side effects. Its verdict (plan_ready) is a
-        # DIFFERENT axis from the outcome-tag vocabulary, so no tag is required. It
-        # dispatches NOTHING, so there is no action to gate.
-        ("plan_request", P.plan_request, dict(plan_json="not valid json{{"), False),
-        # -- sealed-step reader (RUN_STEP-of-a-sealed-workflow) --------------
-        # describe_sealed_step is a pure typed-read QUERY, the third advisory reader
-        # (sibling of interpret_request/plan_request): a missing workflow / bad step
-        # comes back as a refused {ok: False, error, available_*} — interpretable, no crash, no
-        # side effects, dispatches nothing. Its facts are off the outcome-tag axis, so no tag
-        # is required.
-        ("describe_sealed_step", ST.describe_sealed_step,
-         dict(workflow_name="no_such_workflow_zzz", step=1), False),
-        # -- the pipeline layer (a sealed workflow rendered as a directory) --
-        ("render_pipeline", PL.render_pipeline,
-         dict(sealed_workflow="no_such_workflow_zzz"), True),
+        # -- the pipeline layer ---------------------------------------------
+        # run_command: an env that was never frozen refuses before any image is touched.
+        ("run_command", PL.run_command, dict(env=BAD_ENV, command="echo hi"), True),
+        # build_pipeline: a description that is not one refuses before anything is written.
+        ("build_pipeline", PL.build_pipeline, dict(description={}), True),
         # -- env / install (missing env must refuse before subprocess) ------
         # search_package / resolve_tool are QUERIES: an unknown package returns a
         # not-found / no-decision dict (interpretable), tag optional.
@@ -214,15 +193,9 @@ def _battery():
         ("snapshot_project", O.snapshot_project, dict(project_name=BAD_PROJ), True),
         ("agent_status", O.agent_status, dict(), False),
         # -- run ------------------------------------------------------------
-        ("run_pipeline_step", R.run_pipeline_step, dict(env_name=BAD_ENV, command="c", pipeline_id=BAD_PID), True),
-        ("run_step_in_container", R.run_step_in_container,
-         dict(freeze_request_key=BAD_KEY, command="c", pipeline_id=BAD_PID), True),
         ("verify_installation", R.verify_installation,
          dict(env_name=BAD_ENV, package_name="p", check_command="p --version"), True),
         ("run_in_env", R.run_in_env, dict(env_name=BAD_ENV, command="echo hi"), True),
-        ("validate_output", R.validate_output, dict(file_path=BAD_PATH, expected_type="bam"), True),
-        # malformed BATCH entry (None in files[]) must not crash the batch.
-        ("validate_output_malformed", R.validate_output, dict(files=[None, {}]), False),
         # -- service (missing env must refuse before spawning) --------------
         ("start_service", S.start_service,
          dict(env_name=BAD_ENV, service_name="svc", start_command="start", health_check_command="hc"), True),
@@ -231,10 +204,7 @@ def _battery():
         # …} status (interpretable), not gated actions — must not crash, tag optional.
         ("check_gpu", S.check_gpu, dict(), False),
         ("check_service_health", S.check_service_health, dict(env_name=BAD_ENV, health_check_command="hc"), False),
-        ("verify_service_dependency", S.verify_service_dependency,
-         dict(pipeline_id=BAD_PID, service_name="svc", env_name=BAD_ENV), True),
         # -- workflow -------------------------------------------------------
-        ("seal_workflow", W.seal_workflow, dict(pipeline_id=BAD_PID, freeze_request_key=BAD_KEY), True),
         ("list_installed_pipelines", W.list_installed_pipelines, dict(), False),
         ("fetch_r_package_deps", W.fetch_r_package_deps, dict(github_repo="not/a/real/repo"), True),
         ("start_pipeline", W.start_pipeline, dict(pipeline_name="", description=""), False),
@@ -243,12 +213,6 @@ def _battery():
         ("discard_pipeline_draft", W.discard_pipeline_draft, dict(pipeline_id=BAD_PID), False),
         ("show_pipeline_draft", W.show_pipeline_draft, dict(pipeline_id=BAD_PID), True),
         ("patch_pipeline", W.patch_pipeline, dict(pipeline_id=BAD_PID, patches={"notes": "x"}), True),
-        ("stage_authored_artifact", W.stage_authored_artifact,
-         dict(pipeline_id=BAD_PID, path=BAD_PATH, role="r", description="d"), True),
-        ("mark_step_validated", W.mark_step_validated, dict(pipeline_id=BAD_PID, step=1), True),
-        # stringly-typed step must refuse, not TypeError on the range comparison.
-        ("mark_step_validated_badstep", W.mark_step_validated,
-         dict(pipeline_id=BAD_PID, step="notanint"), True),
     ]
 
 

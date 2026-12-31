@@ -4,10 +4,11 @@ env's SLURM policy into a job's header, `sbatch --parsable` it over ssh and pars
 job_id, and write the local submission manifest a user (or a later agent invocation)
 finds the job by.
 
-Used by `run_production_pipeline` (a rendered pipeline's launcher.sh), `run_step_on_cluster`
-(the validation/seal run in the agent's scratch sandbox) and the reference-data download
-job (`acquire_data`). None of them polls: a cluster job may outlive the agent, so
+Used by `run_production_pipeline` (a rendered pipeline's launcher.sh) and the
+reference-data download job (`acquire_data`). Neither polls: a cluster job may outlive the agent, so
 `cluster_job_status` reads the state later and `transfer.download` fetches the outputs.
+The one caller that waits is a pipeline's proof on the cluster (`pipeline_proof`), and
+`scancel_via_ssh` is how it stops the job it submitted when its time limit passes.
 
 Submission manifest
 -------------------
@@ -32,7 +33,7 @@ from pathlib import Path
 from typing import Mapping, Optional
 
 from agent.skills import compute_access, transfer, workflow_render
-from agent.skills.outcomes import broke
+from agent.skills.outcomes import broke, refused
 from agent.skills.snapshot import _SEEN_FN, _login_shell, _ssh_argv, _ssh_failure_hint
 
 
@@ -93,10 +94,7 @@ def _parse_sbatch_parsable(stdout: str) -> Optional[str]:
     if not head:
         return None
     token = head.split(";", 1)[0].strip()
-    return token if _JOB_ID_RE.match(token) else None
-
-
-_RENDERED_FILES = ("main.nf", "nextflow.config", "launcher.sh")
+    return token if _JOB_ID_RE.fullmatch(token) else None
 
 
 def resolve_gpu_placement(per_job_slurm: Mapping, env: Mapping) -> dict:
@@ -182,49 +180,6 @@ def _resolve_slurm_and_email(per_job_slurm: Mapping,
     return merged, (env.get("email") or ""), placement
 
 
-def render_workflow_files(*, tool_name: str, command: str,
-                          inputs: Mapping[str, str],
-                          outputs: Mapping[str, str],
-                          apptainer_sif: str,
-                          apptainer_module: str,
-                          nextflow_module: str,
-                          slurm: Mapping,
-                          workflow_name: str,
-                          env: Optional[Mapping] = None) -> dict:
-    """Render the three workflow files, merging the env's slurm policy + email
-    into the per-job `slurm` request first (see _resolve_slurm_and_email).
-
-    Centralizes the render call so run_step_on_cluster and the download job
-    (each of which authorizes a DIFFERENT workflow_dir family — directories[] vs
-    scratch) share the same render+merge shape without sharing the upload/auth
-    logic. `env` is optional for back-compat: when None, the per-job slurm renders
-    as-is with no email.
-
-    The returned dict carries `gpu_placement` alongside the file strings — the
-    stated record of which GPU partition/qos resolved and from where, so the
-    caller can put it in its own record. A relaxed gate that reported nothing
-    would just be a deleted gate."""
-    if env is not None:
-        slurm, email, placement = _resolve_slurm_and_email(slurm, env)
-    else:
-        email = ""
-        placement = resolve_gpu_placement(slurm, {})
-    rendered = workflow_render.render_workflow(
-        tool_name=tool_name,
-        command=command,
-        inputs=inputs,
-        outputs=outputs,
-        apptainer_sif=apptainer_sif,
-        apptainer_module=apptainer_module,
-        nextflow_module=nextflow_module,
-        slurm=slurm,
-        workflow_name=workflow_name,
-        email=email,
-    )
-    rendered["gpu_placement"] = placement
-    return rendered
-
-
 def sbatch_via_ssh(env: dict, workflow_dir: str, *,
                    timeout: int = 300,
                    sbatch_args: tuple[str, ...] | list[str] = (),
@@ -237,8 +192,8 @@ def sbatch_via_ssh(env: dict, workflow_dir: str, *,
 
     Auth-agnostic: callers MUST have already authorized `workflow_dir`
     for the operation they're performing. run_production_pipeline authorizes
-    via `directories[]`; run_step_on_cluster authorizes via the env's
-    scratch target. This helper only does the ssh-sbatch step.
+    via `directories[]`; acquire_data keeps its directory inside the env's
+    common_data zone. This helper only does the ssh-sbatch step.
 
     Returns {"job_id": "<digits>", "launcher": "<abs path>"} on
     success; {"error": "...", ...} on failure (the launcher key is
@@ -283,6 +238,35 @@ def sbatch_via_ssh(env: dict, workflow_dir: str, *,
 
     return {"job_id": job_id, "launcher": launcher,
             "sbatch_command": sbatch_cmd}
+
+
+def scancel_via_ssh(env: dict, job_id: str, *, timeout: int = 60) -> dict:
+    """ssh into `env` and `scancel <job_id>`: the one cancellation this system makes, of
+    a job it submitted itself and has stopped waiting for (a pipeline's proof on the
+    cluster, at its time limit). The id must be the digits `sbatch --parsable` printed;
+    anything else is refused before any ssh.
+
+    Auth-agnostic, as `sbatch_via_ssh` is: the caller MUST have authorized the project
+    to run in the job's directory on `env` (`pipeline_proof.authorized`) just before.
+
+    Returns {"cancelled": "<id>"} when scancel exited 0, an outcome with `error`
+    otherwise. scancel answers for the job named: the tasks a Nextflow manager had
+    submitted are the manager's to cancel as it stops, and `squeue -u $USER` says what
+    is left."""
+    if not isinstance(job_id, str) or not _JOB_ID_RE.fullmatch(job_id):
+        return refused("submit.scancel_bad_job_id",
+                       error=f"job id {job_id!r} is not the digits sbatch returns (refused before any ssh)")
+    argv = _ssh_argv(env, _login_shell(f"scancel {shlex.quote(job_id)}"))
+    try:
+        res = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        return broke("submit.scancel_timeout", error=f"scancel {job_id} timed out after {e.timeout}s")
+    if res.returncode != 0:
+        hint = _ssh_failure_hint(res.stderr or "", env.get("host", "?"))
+        return broke("submit.scancel_failed",
+                     error=f"scancel {job_id} failed (rc={res.returncode}): {(res.stderr or '').strip()[:300]}",
+                     **({"hint": hint} if hint else {}))
+    return {"cancelled": job_id}
 
 
 def _write_submission_manifest(*, project_name: str, workflow_name: str,

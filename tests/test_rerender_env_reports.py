@@ -12,9 +12,7 @@ trying to correct.
 
 Measured when this landed: the ENV report had just been taught to draw
 `BuildContract.violations`, and **18 of 18 pages in the real corpus were stale**. Without
-this script that fix reached zero readers, which is the same as not making it — the exact
-argument `rerender_run_dashboards.py` makes for Layer 2, where a renderer fix reached 4 of
-5 dashboards too late.
+this script that fix reached zero readers, which is the same as not making it.
 """
 from __future__ import annotations
 

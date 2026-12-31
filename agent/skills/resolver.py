@@ -546,7 +546,7 @@ def probe_package_family(tool: str, timeout: int = 12) -> dict[str, Any]:
     Absent is not unchecked: a failed search returns `{"probe_error": ...}` rather than an
     empty family, so "this tool has no siblings" is never inferred from a probe that did not
     run."""
-    base = re.match(r"^(.*?)\d*$", tool.strip().lower()).group(1)
+    base = re.fullmatch(r"^(.*?)\d*$", tool.strip().lower()).group(1)
     if not base:
         return {}
     data, err = _fetch_json(
@@ -563,7 +563,7 @@ def probe_package_family(tool: str, timeout: int = 12) -> dict[str, Any]:
     for pkg in data:
         if pkg.get("owner") not in ("bioconda", "conda-forge"):
             continue
-        if not pat.match(str(pkg.get("name") or "")):
+        if not pat.fullmatch(str(pkg.get("name") or "")):
             continue
         m = _GH_REPO_RE.search(str(pkg.get("dev_url") or pkg.get("home") or ""))
         members.append({
@@ -582,7 +582,7 @@ def probe_package_family(tool: str, timeout: int = 12) -> dict[str, Any]:
     # `bowtie` is bowtie1 — so "highest numeric suffix" is "newest lineage", which is the one
     # ordering claim this function makes and the only one the names actually support.
     def _suffix(n: str) -> int:
-        m = re.match(rf"^{re.escape(base)}(\d*)$", n)
+        m = re.fullmatch(rf"^{re.escape(base)}(\d*)$", n)
         return int(m.group(1)) if m and m.group(1) else 0
 
     asked = tool.strip().lower()
@@ -1097,7 +1097,7 @@ def _tag_matches(requested: str, tag: str, tool: str = "") -> bool:
     rk, nk = _version_key(req), _version_key(norm)
     if rk is not None and nk is not None and rk == nk:
         return True
-    m = _TAG_BUILDHASH_RE.match(norm)
+    m = _TAG_BUILDHASH_RE.fullmatch(norm)
     if m and m.group(1) == req:
         return True
     # Rule 5 is the LAST resort and only for the genuinely un-PEP440-parseable build-hash
@@ -1905,7 +1905,7 @@ def _install_call(tier: str, tool: str, version: str, detail: dict, github_repo:
                 f'synth_build(env, "{url}", "{tool}", commit, commands=[...], evidence="...")')
     if tier == "source":
         return f'install_git_repo(env, "https://github.com/{github_repo}", "{tool}", ref="<tag/commit>")'
-    return "# no automatable tier — author a manual path (and stage_authored_artifact for any scripts)"
+    return "# no automatable tier — author a manual path"
 
 
 def pullable_image(availability: dict[str, dict], tool: str,
@@ -2865,8 +2865,8 @@ def resolve(
         _user_word = ""     # handled; do not also run the word-vs-word comparison below
     if _user_word and _user_word != tool.strip().lower():
         decision["normalized_from"] = user_said
-        _base = re.match(r"^(.*?)\d*$", _user_word).group(1)
-        _tbase = re.match(r"^(.*?)\d*$", tool.strip().lower()).group(1)
+        _base = re.fullmatch(r"^(.*?)\d*$", _user_word).group(1)
+        _tbase = re.fullmatch(r"^(.*?)\d*$", tool.strip().lower()).group(1)
         # `r-{name}` / `bioconductor-{name}` are this module's OWN channel conventions, not
         # a rename by the ride — strip them before comparing, or every language='r' call
         # would read as a cross-family substitution.
@@ -3023,8 +3023,8 @@ def resolve(
     #   2. that the ENGINE is the installable part, and resolves cleanly today;
     #   3. why we do not just freeze the engine and call the pipeline validated. `nextflow
     #      run` spawns a container PER PROCESS, none of which this system froze, pinned or
-    #      validated. Sealing that would set `validated_in_shipped_image` on the launcher
-    #      while STAR and salmon ran in images nobody here ever looked at — green about the
+    #      validated. Freezing the engine would certify the launcher while STAR and
+    #      salmon ran in images nobody here ever looked at — green about the
     #      thing that did no work, silent about everything that did. That is precisely the
     #      false green the two-layer contract exists to prevent, so the honest landing is to
     #      name the shape of the gap rather than paper it.
@@ -3070,9 +3070,8 @@ def resolve(
                   + (f", which this pipeline pins at '{_needs}'" if _needs else "")
                   + ". Note what that does NOT buy you: the engine runs each step in its OWN "
                     "environment, none of which this system freezes, pins or validates, so "
-                    "freezing the engine and sealing the run would mark the launcher "
-                    "validated-in-shipped-image while every tool that did the work ran "
-                    "somewhere we never looked.",
+                    "a frozen engine would be a record of the launcher while every tool "
+                    "that did the work ran somewhere we never looked.",
                   "no install_call is emitted for a pipeline — the engine is the tool")
 
     # A BROKEN RELIABILITY GATE MUST REACH THE CALLER, not sit in `probed`.

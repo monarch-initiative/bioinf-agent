@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import agent.mcp_server as ms
 from agent.mcp_tools import env_tools
-from agent.skills import workspace
 
 
 def _no_envs(monkeypatch, tmp_path):
@@ -87,9 +86,9 @@ def test_running_in_a_missing_env_is_refused_with_the_create_call(monkeypatch, t
     assert r["existing_envs"] == ["have_this"] and "create_conda_env(env_name='no_such_env')" in r["remedy"]
 
 
-def test_a_host_step_against_a_frozen_only_env_names_the_container_tool_and_records_nothing(monkeypatch, tmp_path):
-    """The name is a frozen image with no host env: the remedy is run_step_in_container
-    with its request key, and no failed step enters the draft for a command that never ran."""
+def test_a_host_run_against_a_frozen_only_env_names_run_command_and_records_nothing(monkeypatch, tmp_path):
+    """The name is a frozen image with no host env: the remedy is run_command with that
+    name, and no failed step enters the draft for a command that never ran."""
     from agent.mcp_tools import run_tools as R
     monkeypatch.setattr(ms._env_mgr, "envs_dir", tmp_path / "envs")
     (tmp_path / "envs").mkdir()
@@ -97,8 +96,21 @@ def test_a_host_step_against_a_frozen_only_env_names_the_container_tool_and_reco
                         lambda: {"seqkit=2.8.2|linux/amd64|none": {"name": "seqkit", "image": "x"}})
     recorded = []
     monkeypatch.setattr(ms._pipeline_state, "add_step", lambda *a, **k: recorded.append(a) or 1)
-    r = R.run_pipeline_step(env_name="seqkit", command="seqkit stats x.fq", pipeline_id="p")
+    r = R.run_in_env(env_name="seqkit", command="seqkit stats x.fq", pipeline_id="p")
     assert r["outcome"] == "refused" and r["code"] == "env_manager.run_env_missing"
-    assert "run_step_in_container(freeze_request_key='seqkit=2.8.2|linux/amd64|none'" in r["remedy"]
+    assert r["remedy"] == ("'seqkit' is a frozen image with no host env: run the command inside it with "
+                           "run_command(env='seqkit', command=…)")
     assert r["frozen_as"] == ["seqkit=2.8.2|linux/amd64|none"]
-    assert recorded == [], "a command that never ran is not a step"
+    assert recorded == [] and "pipeline_merge" not in r, "a command that never ran is not a step"
+
+
+def test_a_host_run_in_an_env_that_is_nowhere_records_nothing(monkeypatch, tmp_path):
+    from agent.mcp_tools import run_tools as R
+    monkeypatch.setattr(ms._env_mgr, "envs_dir", tmp_path / "envs")
+    (tmp_path / "envs").mkdir()
+    monkeypatch.setattr(ms._env_cache, "all", lambda: {})
+    recorded = []
+    monkeypatch.setattr(ms._pipeline_state, "add_step", lambda *a, **k: recorded.append(a) or 1)
+    r = R.run_in_env(env_name="nowhere", command="true", pipeline_id="p")
+    assert r["code"] == "env_manager.run_env_missing" and "create_conda_env(env_name='nowhere')" in r["remedy"]
+    assert recorded == [] and "frozen_as" not in r

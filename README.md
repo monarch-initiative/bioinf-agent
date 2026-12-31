@@ -6,7 +6,7 @@ An AI-driven bioinformatics assistant primarily designed to perform the followin
 - build containerized environments
 - bridge data and environments between local and external compute (HPC for now)
 - validate the containers / installs worked by running test (or real) data through them
-- creates installation reports, environment build recipes, workflow run reports, how-to guides
+- creates installation reports, environment build recipes, and for every pipeline a page saying what it does, how to run it and what its test run produced
 - create data processing pipelines that leverage the previously installed and validated environments
 - intended to scale up bioinformatics workflows reliably via on rails agentic capabilities
 - work on your local machine should perform without issue, however only certain HPC features are supported. See below
@@ -17,7 +17,7 @@ An AI-driven bioinformatics assistant primarily designed to perform the followin
     - nextflow module (will run nextflow through a slurm script, as nextflow itself is a management process)
 
 This repo acts as an MCP server for agentic orchestration of bioinformatics on your local and HPC systems. We've tried to 
-limit the agent's capacity to perform unintended behavior by leveraging a `projects_access.yaml` file that declares where and how the agent is allowed to do its work, editable in a gui based menu system. Full agent contract found in [CLAUDE.md](CLAUDE.md). The idea is you create an ssh profile and login to the system yourself (if connecting to an HPC). Then the agent can piggy back, run jobs on your behalf using the declared settings / locations from the projects_access.yaml, and experiment in its own scratch space to ensure things actually work before launching larger scale production level jobs (or simply just generating those jobs scripts for you for review). Once you close the connection the agent no longer has access. Installation and setup of environments directly on the HPC can be cumbersome or impossible without the appropriate permissions. Our system by default builds and runs every environment locally as a docker image, and ships to external compute resources as an apptainer `.sif` file to get around these install limitations. 
+limit the agent's capacity to perform unintended behavior by leveraging a `projects_access.yaml` file that declares where and how the agent is allowed to do its work, editable in a gui based menu system. Full agent contract found in [CLAUDE.md](CLAUDE.md). The idea is you create an ssh profile and login to the system yourself (if connecting to an HPC). Then the agent can piggy back, run jobs on your behalf using the declared settings / locations from the projects_access.yaml, after proving a pipeline on your own machine with test data first, before launching larger scale production level jobs (or simply just generating those jobs scripts for you for review). Once you close the connection the agent no longer has access. Installation and setup of environments directly on the HPC can be cumbersome or impossible without the appropriate permissions. Our system by default builds and runs every environment locally as a docker image, and ships to external compute resources as an apptainer `.sif` file to get around these install limitations. 
 
 ---
 
@@ -53,7 +53,7 @@ everything else **into the repo directory**, untracked. This produces a core set
 Re-runs will skip what already exists and never delete anything that already exists.
 
 What the agent **produces** — environments with their reports and recipes,
-rendered pipelines — lands *outside* the repo, in `~/bioinf_workspace` by default.
+built pipelines — lands *outside* the repo, in `~/bioinf_workspace` by default.
 
 ## Step 2 — declare your compute: `config.sh`
 
@@ -84,7 +84,7 @@ comments) — the previous version is kept with an extra extension of `.bak`.
 - **Compute environments** — the machines the agent may use: `local` (this
   machine) and/or `ssh` (an HPC cluster / external compute resource). Each env
   also names the agent's own working zones on that machine — scratch space,
-  shared reference data, environments (staged images, each with its record beside it), and pipelines (rendered pipelines copied there to run). All four directories are required for each compute env, with defaults provided. This system was developed around apptainer and nextflow for scaling up bioinformatic workflows. If your system uses an Lmod system for module management, we recommend setting the apptainer and nextflow modules within the configuration menu. These are the module paths you would normally load with a `module load your/module/path/here` command, so the agent knows to use them to run your data.
+  shared reference data, environments (staged images, each with its record beside it), and pipelines (built pipelines copied there to run). All four directories are required for each compute env, with defaults provided. This system was developed around apptainer and nextflow for scaling up bioinformatic workflows. If your system uses an Lmod system for module management, we recommend setting the apptainer and nextflow modules within the configuration menu. These are the module paths you would normally load with a `module load your/module/path/here` command, so the agent knows to use them to run your data.
 
 #### How to leverage an HPC (recommended)
 If you want to leverage an HPC to run your bioinformatic workflows, we recommend setting up an ssh profile. To do so, paste the following template into your home `~/.ssh/config` file and change the `HostName` and `User` fields to match your HPC information instead.
@@ -124,6 +124,11 @@ Then in the `./scripts/config.sh --web` menu set an ssh compute env with `hpc-ag
   imply each other: `file_name_only` (list what's there), `upload` (put new
   files in), `download` (fetch files out), `exec` (run jobs there). Anything
   not granted is denied, and there is no delete/overwrite grant at all.
+- **Where a pipeline run reads** — only the project's own part of the agent's
+  scratch, the common-data and pipelines zones, and the directories the project
+  grants with `exec`. A samplesheet or a parameter that names a file anywhere
+  else is refused before the launch, on a cluster and on this machine alike: to
+  run on data in another folder, add that folder to the project.
 
 **Before work can be done on your HPC system:** open `ssh hpc-agent` in a separate terminal and login to your external compute resource and leave
 it open. Every bridge call uses that ControlMaster socket in BatchMode. To confirm a
@@ -133,7 +138,7 @@ live session exists run `ssh -O check hpc-agent` or simply ask the agent if runn
 
 ## Running the system
 
-This repo is an **MCP server**: a local program that holds the agent's tools (install, freeze, run, seal, …),
+This repo is an **MCP server**: a local program that holds the agent's tools (install, freeze, try a command, build a pipeline, …),
 and waits to be asked to run them. It has no chat interface and no AI of its own, it simply waits for requests from a client. 
 The AI lives in an **MCP client**, which hosts the conversation, decides which tool each request needs, and calls it. We developed against [Claude Code](https://claude.com/claude-code), but the tool surface is plain MCP, meaning any MCP client could drive it in theory.
 
@@ -150,7 +155,7 @@ Three ways to use the system (all use the same engine under the hood):
 - **The VS Code extension** (recommended) — open the `bioinf-agent` folder and start a
   Claude Code session there. Identical to the terminal underneath; the IDE is just a
   window onto it.
-- **Headless, for scripting** — `claude -p "install samtools 1.21 and freeze it"
+- **Headless, for scripting** — `claude -p "install samtools 1.21 in a container I can take to our cluster"
   --allowedTools "mcp__bioinf__*"` runs one request with no interactive session; the
   tool grant flag is required or every call is denied. `scripts/experiments.py` runs such
   sessions from cold, in bulk, and measures them (see its docstring and `experiments/`).
@@ -181,8 +186,8 @@ flowchart TB
     end
 
     subgraph store[" YOUR ARTIFACTS · ~/bioinf_workspace "]
-        reports("environments/&lt;env&gt;/<br/>the image · env report · build recipe<br/>sealed workflows · run dashboards")
-        containers("pipelines/&lt;name&gt;/<br/>rendered pipelines, ready to copy next to the data")
+        reports("environments/&lt;env&gt;/<br/>the record of each frozen environment:<br/>env report · build recipe (the image itself is in Docker)")
+        containers("pipelines/&lt;name&gt;/<br/>built and proven pipelines, ready to copy next to the data")
     end
 
     subgraph hpc[" EXTERNAL COMPUTE · your HPC cluster "]
@@ -191,8 +196,8 @@ flowchart TB
 
     you -->|plain-language requests| agent
     access -. gates every remote call .-> agent
-    agent -->|install · validate · freeze · seal| reports
-    agent -->|render over a samplesheet| containers
+    agent -->|install · validate · freeze| reports
+    agent -->|build from a description · prove by running it| containers
     reports -->|staged up as .sif| jobs
     agent -->|submit · status · fetch| jobs
 
@@ -230,15 +235,15 @@ otherwise. (The last six rows need an external compute env defined in the config
 | *"Install somalier 0.9.99."* — a version that was never released | Refused, and the refusal says where it looked. The system never swaps in a different version just to make the request succeed. |
 | *"Install cellranger."* — a name that several unrelated tools share | The name alone can't say which one you mean, and the system says so: its suggestion arrives flagged with every project that owns the name (10X Genomics' single-cell pipeline; an R spreadsheet utility) and with how to pin the right one — the wrong tool can never go in silently. |
 | *"Install fastp, HISAT2, samtools, and htseq-count."* | All four go into one conda environment — they come from the same packaging world, so they can be installed and run together. Each tool is still validated individually. |
-| *"Install HISAT2, htseq-count, and DESeq2."* | HISAT2 and htseq-count share one environment; DESeq2, an R package, gets its own. Each packaging world gets its own environment — mixing a full R stack into a command-line environment makes installs fragile — and the final record states which step ran in which. |
+| *"Install HISAT2, htseq-count, and DESeq2."* | HISAT2 and htseq-count share one environment; DESeq2, an R package, gets its own. Each packaging world gets its own environment — mixing a full R stack into a command-line environment makes installs fragile — and a pipeline's page states which stage runs in which. |
 | *"Install this tool from GitHub — it isn't packaged anywhere."* | Built from the authors' own repository, pinned to an exact commit — and every build command is recorded as either lifted verbatim from a named file of theirs or authored by the agent, so the recipe carries its own audit trail. |
 | *"Download the human reference genome"* | There is only so much the agent can infer, but will likely result in the latest release of the human genome (hg38.fa) from UCSC or Ensembl being downloaded to the common resources directory with a verifiable URL and traceable provenance. Alt contigs may or may not be included. More specific user supplied context and specification will allow the agent to make the proper decisions for your needs. | 
-| *"Install STAR and check that it actually works."* | The latest version will be installed and test read data run through it: a matching test dataset is picked from the bundled corpus and every input is checksummed. "Works" means every output exists, is non-empty, and the run exited cleanly — plus format-specific checks (BAM, VCF, …) where the format is known. |
+| *"Install STAR and check that it actually works."* | The latest version will be installed and test read data run through it, inside the image that ships: a matching test dataset is picked from the bundled corpus. "Works" means the command exited cleanly and wrote its files; what is in them is for the agent to read and report, the system checks that they exist and are not empty. |
 | *"Download the human reference genome onto the cluster."* | The agent keeps the download off the login node: it runs as a job submitted to the scheduler (SLURM), so a compute node pulls the data straight onto the cluster and records its checksum. |
-| *"Upload these fastq files to the cluster."* | Copied up, then checksum-verified on the far side before the transfer is called done. Plain scp by default; if you configured Globus, every transfer uses it instead — and a really big one hands back a task id to check on later rather than blocking for hours. This is a generic request, but the more context here the better so the agent knows exactly what you need. |
-| *"Make sure this pipeline works on the cluster."* | The pipeline runs in the agent's own scratch area on the cluster — then the outputs are pulled back, validated, and the cluster-side proof goes on the record in the environment's directory. |
-| *"Run the pipeline over the data in my project directory."* | It writes a readable workflow plus a SLURM launcher, submits the job, saves a record of the submission, and gets out of the way. Ask later *"how's the job doing?"* for status, and *"grab the results"* to fetch the outputs back, verified. |
-| *"Submit the job."* — with no account, partition, or memory given | The cluster's declared defaults fill in what you left out; anything still unknown is written on the record as unspecified rather than guessed. It can also read the available partitions and QoS off the live cluster for you. |
+| *"Upload these fastq files to the cluster."* | Copied up, then checksum-verified on the far side before the transfer is called done. Plain scp by default, which carries at most 5 GiB in one upload (a file or a whole directory) so the cluster's shared login node is not loaded. If you configured Globus, every transfer uses it instead and size is no limit: a large upload runs in the background and is checked when it lands, and a transfer that outlasts one wait (about nine minutes) hands back a task id to check on later. Data that has a URL can also be fetched straight onto the cluster by a compute node. This is a generic request, but the more context here the better so the agent knows exactly what you need. |
+| *"Make sure this pipeline works on the cluster."* | The pipeline's own test run happens on the cluster: the images are staged, the generated directory is launched there over a few example samples exactly as a real run is (`sbatch launcher.sh`), the job is waited for, and the pipeline is kept only if every stage finished and every result is there. Its page then says where it was tested, with each task's time and peak memory as measured on the cluster. Your own run is the same directory with your `samples.csv`. |
+| *"Run the pipeline over the data in my project directory."* | The built pipeline (a readable workflow plus a SLURM launcher) is copied into the run directory with your samplesheet, the images and every input path are checked on the cluster, the job is submitted, a record of the submission is saved, and it gets out of the way. Ask later *"how's the job doing?"* for status, and *"grab the results"* to fetch the outputs back, verified. |
+| *"Submit the job."* — with no account, partition, or memory given | The account and partition you declared for the cluster fill in what you left out. A pipeline stage with no stated size gets a small default request (1 CPU, 8 GB, 4 hours), marked in the generated config as not sized for your data. It can also read the available partitions and QoS off the live cluster for you. |
 | *"Write the outputs to my colleague's directory."* — one you never granted | Refused, before anything touches the cluster. And there is no delete permission to grant at all, while uploads only ever write *new* files — the transfer surface cannot overwrite anything, anywhere. |
 
 ### Simple example — install a single tool
@@ -268,100 +273,182 @@ Docker daemon**, registered by digest. Its paper trail lands in `~/bioinf_worksp
 |----------|-----------|
 | the env image — in your local Docker daemon | for a clean conda tool like samtools, this is the community's pre-built BioContainer, adopted and pinned by content digest (`docker image ls` shows it) — the thing that actually runs; no image file is written anywhere |
 | its registry entry — `~/bioinf_workspace/environments/_env_cache.json` | maps your request to that digest, with the full package list and where validation ran — this entry is how the same ask next month comes back by hash instead of re-installing |
-| `environments/{name}/{name}.tar` — only once it ships | a registry-free `docker save` of the image, staged beside its record. The Apptainer conversion happens **on your machine** (apptainer running inside a pinned Linux container, so it works even on a Mac) and only the finished `.sif` is uploaded; until you ship somewhere, none of this exists |
+| `environments/{name}/{name}.tar` — only for an image built here | a registry-free `docker save` of the image, written beside its record when the environment is frozen. An adopted image like this one has none: it is pulled again by its digest |
+| the `.sif` — only once it ships | the Apptainer conversion happens **on your machine** (apptainer running inside a pinned Linux container, so it works even on a Mac) and the finished `.sif` is what is uploaded, with the environment's report and recipe beside it; until you ship somewhere, it does not exist |
 
-### More complicated example — a full RNA-seq pipeline, local first, then the cluster
+<!-- example:mapped_reads:begin · generated by scripts/readme_example.py from examples/mapped_reads/ · edit the script or the description, never this section -->
+### A worked example, captured from a real run
 
-> *"Create an mRNA-seq analysis pipeline that takes fastqs to gene-level count tables
-> ready for differential expression: fastp for trimming, HISAT2 2.2.1 for alignment,
-> htseq-count for counting, DESeq2 for the DE step. Make it work locally first, then
-> ship it to the cluster and prove it works there too. Use the genome and annotation
-> files in our RNA-seq-project directory for alignment and counting — and if I deleted those,
-> re-download them so we can run."*
+> *"Map my paired-end reads to chr22 and count the confidently mapped reads per sample, as one table for the batch. I will re-run it on more samples later, on my laptop or on our cluster."*
 
-One request, but it exercises most of the system. What happens, in order:
+This section is written by [scripts/readme_example.py](scripts/readme_example.py), not by hand: the script makes the calls an agent makes for this request, in an empty workspace, on the test data `setup.sh` fetched, and pastes in what the server answered, the directory it left and the table it produced (`<resources>` is the checkout's `resources/`, `<workspace>` is `~/bioinf_workspace`; the one-line notes beside the directory's entries are the script's own). Run the script again and the section is rewritten; a test fails when the two disagree.
 
-**It plans before it builds.**
-- Checks what is already solved on this machine — an identical env frozen last month
-  comes back by digest instead of being rebuilt, and existing test data is reused
-  rather than re-downloaded.
-- Turns the request into a typed plan and checks it *before* anything runs: every
-  step's input must trace to a previous step's output or a declared data source. 
-  This plugs holes in the chain of logic now rather than later.
+**The agent writes the pipeline down.** This is the whole of it ([examples/mapped_reads/description.yaml](examples/mapped_reads/description.yaml)): the samples to prove it on, the shared inputs, each stage as one command line in a named environment, and the results to publish.
 
-**It builds two environments.**
-- The one-env-per-ecosystem default from the table above, applied: `fastp` +
-  `HISAT2` + `samtools` + `htseq-count` share one conda env; `DESeq2` gets its own
-  R env, validated by actually running it, not just importing it.
-- Each env is **frozen**: installed and validated inside the container image that
-  ships, registered by digest, with a build recipe that rebuilds it with no agent
-  involved. So this is a *multi-env pipeline* — the chain crosses container
-  boundaries, and the record says exactly which step ran in which image.
+```yaml
+# The pipeline description the README's example builds. <resources> stands for the
+# checkout's resources/ directory (scripts/readme_example.py fills it in).
+name: mapped_reads
+about: Map paired reads to chr22 and count the confidently mapped ones, per sample and as one table.
+samples:
+  columns: {r1: file, r2: file, assay: value}
+  rows:
+    - sample: HG00096
+      r1: <resources>/core_test_data_hg38/short_read/paired_end/exome/HG00096_SRR1517830_10K_R1.fastq.gz
+      r2: <resources>/core_test_data_hg38/short_read/paired_end/exome/HG00096_SRR1517830_10K_R2.fastq.gz
+      assay: exome
+    - sample: NA12878
+      r1: <resources>/core_test_data_hg38/short_read/paired_end/wgs/NA12878_ERR001268_10K_R1.fastq.gz
+      r2: <resources>/core_test_data_hg38/short_read/paired_end/wgs/NA12878_ERR001268_10K_R2.fastq.gz
+      assay: wgs
+params:
+  index: {prefix: <resources>/core_test_data_hg38/genome/chr22.fa}
+  min_mapq: {value: "10"}
+  combine_script:
+    script:
+      name: combine.sh
+      text: |
+        #!/usr/bin/env bash
+        # combine.sh <directory holding every sample's .mapped.txt> <samples.csv>
+        set -euo pipefail
+        printf 'sample\tassay\tmapped_reads\n'
+        tail -n +2 "$2" | while IFS=, read -r sample r1 r2 assay; do
+          printf '%s\t%s\t%s\n' "$sample" "$assay" "$(cat "$1/$sample.mapped.txt")"
+        done
+stages:
+  align:
+    env: bwa
+    cpus: 2
+    run: bwa mem -t {cpus} {index} {r1} {r2} > {sample}.sam
+    out: {sam: "{sample}.sam"}
+  sort:
+    env: samtools
+    run: samtools sort -o {sample}.bam {align.sam} && samtools index {sample}.bam
+    out: {bam: ["{sample}.bam", "{sample}.bam.bai"]}
+  count:
+    env: samtools
+    run: samtools view -c -q {min_mapq} {sort.bam} > {sample}.mapped.txt
+    out: {mapped: "{sample}.mapped.txt"}
+  table:
+    per: cohort
+    env: samtools
+    run: bash {combine_script} {count.mapped} {samplesheet} > mapped_reads.tsv
+    out: {table: mapped_reads.tsv}
+results: [sort.bam, count.mapped, table.table]
+```
 
-**It validates the whole chain locally, on bundled test data.**
-- Runs fastq → trim → align → sort/index → count → DE over the chr22 test corpus
-  from `./resources/`, with every step executing *inside* its frozen image — the
-  bytes validated are the bytes that ship.
-- Every output is validated, every input is sha256-anchored to its source, and
-  wall time / peak memory are recorded per step.
+**The calls, and what the server answered.** Each tool is frozen into an image and proven to run there; one stage's command is tried on real reads; then the description is checked, the pipeline directory generated from it, and that directory run over the description's rows. It is kept only because that run passed.
 
-**It seals the validated run.**
-- The run becomes a machine-verified workflow spec plus a human-readable run
-  dashboard. Sealing *refuses* if any step's evidence doesn't hold — an output that
-  failed validation cannot be talked into the record.
+```text
+freeze(
+    env_name="bwa",
+    tools=["bwa=0.7.18"],
+    evidence={"bwa": "bwa > /tmp/bwa.txt 2>&1; rc=$?; test $rc -eq 1 && grep -q 'Version: 0.7.18' /tmp/bwa.txt"})
+  -> proven · freeze.built
+     report   <workspace>/environments/bwa/bwa.ENV.html
 
-**Then it goes to the cluster.**
-- Ships each frozen image up as an Apptainer `.sif` (checksummed, idempotent —
-  already-staged images are skipped).
-- Looks in your RNA-seq-project's granted directories for the genome + annotation.
-  Gone? It re-downloads them **directly onto the cluster** (no laptop round-trip)
-  and records their checksums — sealing re-verifies them, so a reference that
-  changed underneath you fails loudly.
-- Re-runs the validation chain in its own scratch sandbox *on the cluster*, so the
-  record carries cluster-side proof, not just local proof.
+freeze(
+    env_name="samtools",
+    tools=["samtools=1.21"],
+    evidence={"samtools": "samtools --version"})
+  -> proven · freeze.built
+     report   <workspace>/environments/samtools/samtools.ENV.html
 
-**Then production, over your real data.**
-- Renders a human-readable workflow + SLURM launcher (you can open `main.nf` and
-  copy-paste any step's literal command), submits, and records a submission
-  manifest — it does not babysit day-long jobs. Ask later: *"how's the RNA-seq run
-  doing?"* → scheduler-backed status; *"grab the results"* → outputs fetched back
-  checksum-verified.
-- Every path it touches must fall inside a directory your step-2 config granted,
-  with the right permission — anything else is refused before a single ssh happens.
+run_command(
+    env="bwa",
+    command="bwa mem -t {cpus} {index} {r1} {r2} > {sample}.sam",
+    values={
+        "cpus": 2,
+        "index": "<resources>/core_test_data_hg38/genome/chr22.fa",
+        "r1": "<resources>/core_test_data_hg38/short_read/paired_end/exome/HG00096_SRR1517830_10K_R1.fastq.gz",
+        "r2": "<resources>/core_test_data_hg38/short_read/paired_end/exome/HG00096_SRR1517830_10K_R2.fastq.gz",
+        "sample": "HG00096"})
+  -> proven · command.ran
+     wrote    HG00096.sam
 
-What you end up with, in `~/bioinf_workspace/environments/{env}/` (each env's directory holds its own record and the workflow sealed on it):
+build_pipeline(
+    description=<the description, examples/mapped_reads/description.yaml>)
+  -> proven · pipeline.built
+     dir      <workspace>/pipelines/mapped_reads
+     proof    passed: every one of the 7 task(s) completed with exit 0, and each of the 7 published result(s) is there and holds something
+     results  HG00096/HG00096.bam          1041338 bytes  sha256 bc82c42d1c98…
+              NA12878/NA12878.bam           887909 bytes  sha256 23e5cde14157…
+              HG00096/HG00096.bam.bai        29336 bytes  sha256 2e42e9a4fe43…
+              NA12878/NA12878.bam.bai        44536 bytes  sha256 aa6f614d2eb5…
+              HG00096/HG00096.mapped.txt         4 bytes  sha256 0f3d5add13e3…
+              NA12878/NA12878.mapped.txt         4 bytes  sha256 1ec71794be7b…
+              mapped_reads.tsv                  60 bytes  sha256 ebfb6f8b8d07…
+     run      laptop: cd <a copy of <workspace>/pipelines/mapped_reads> && source <checkout>/scripts/activate.sh && nextflow run main.nf -profile local -params-file params.yaml -resume
+              cluster: cd <a copy of it on the cluster> && sbatch launcher.sh
+              with_the_agent: run_production_pipeline(project, env, pipeline, run_dir, samplesheet=<your csv>)
+```
 
-| Artifact reports | Description |
-|----------|-----------|
-| `{env}.ENV.html` — one per env, so two | the env reports — requested vs installed, evidence, validation locus |
-| `{env}.recipe.md` / `.recipe.yaml` — one per env | the build recipes — rebuild either image with no agent involved |
-| `{env}.attestation.json` — one per env | in-toto/SLSA provenance |
-| `{name}.workflow.yaml` | **the sealed workflow spec** — the machine-verified record of the run: every step, every input traced to its source, both env digests pinned. Self-contained: it re-checks its own invariants without this repo in the loop |
-| `{name}.RUN.html` | **the run dashboard** — what ran, on which data, in which image, with the evidence per compute locus (local and cluster) and the proven how-to commands |
-| `scratch/job_submissions/{project}/{name}_{job_id}.submission.json` | one manifest per cluster submission — everything a future session needs to find and follow up on that job |
+**What is on disk** under `<workspace>/pipelines/mapped_reads/`, readable and runnable without the agent (the generated workflow: [examples/mapped_reads/captured/main.nf](examples/mapped_reads/captured/main.nf)):
 
-And the environments themselves:
+```text
+main.nf          the workflow: every stage's command as the description states it
+nextflow.config  where each stage runs: its image by digest under docker, the staged .sif on a cluster
+params.yaml      everything a person changes, each value the one the pipeline was proven with
+samples.csv      one row per sample: the rows it was proven on, to be replaced by yours
+launcher.sh      the cluster launch, `sbatch launcher.sh`
+pipeline.html    the page: what it does, how to run it, every stage, the proof
+bin/             the script a stage calls, carried with the pipeline (combine.sh)
+.pipeline/       the description as written, the record generated from it, the proof, a checksum of every file (MANIFEST.sha256, pipeline.yaml)
+runs/<stamp>/    the proof run's own records (nextflow.log, params.json, proof.stderr, proof.stdout, report.html, samples.csv, timeline.html, trace.txt)
+```
 
-| Artifact environments | Description |
-|----------|-----------|
-| two env images — in your local Docker daemon | the CLI env (fastp + HISAT2 + samtools + htseq-count) and the R env (DESeq2), each a Docker image content-addressed by digest and registered in the env registry |
-| `environments/{env}/{env}.tar` — one per env | registry-free `docker save` tarballs of those images, staged beside their records for shipping |
-| two `.sif` images — on the cluster | built **on your machine** (apptainer-in-docker; the cluster never builds or pulls anything) and uploaded as finished files to the cluster's declared container zone, named `{env}_{digest}.sif` — content-digest names, so a re-freeze never clobbers the old one |
+**The result the proof run published**, `mapped_reads.tsv`:
 
-Plus **your count tables and DE results in your project directory** — and asking
-for this pipeline again returns its frozen envs **by hash**: it is now a reusable,
-provable component.
+```text
+sample	assay	mapped_reads
+HG00096	exome	299
+NA12878	wgs	916
+```
+<!-- example:mapped_reads:end -->
+
+**Then the cluster.** Ask for it to run on your cluster and the same directory goes there:
+each stage's image is converted to a `.sif` on your machine and uploaded, the pipeline is
+built once more with the cluster's settings (`launcher.sh` carries your SLURM account and
+modules, `nextflow.config` the `.sif` paths), your samplesheet's paths are checked on the
+cluster, and one job is submitted that starts one SLURM job per task. The cluster run is
+the same directory with the same images, by digest. Ask later *"how's the run doing?"*
+for scheduler-backed status and *"grab the results"* to fetch the outputs back, verified.
+
+**Or test it on the cluster first.** Ask for the tools to be installed, the data fetched
+and the pipeline tested on your cluster, and the proof itself runs there, in the same
+session: the images are staged, the data is downloaded or built on the cluster, and the
+generated directory is launched over its example rows the way a real run is, waited for,
+and kept only if every stage finished and every result is there. This is also the way for
+a pipeline too big for a laptop. What comes back is the same directory, its page saying
+the proof ran on the cluster, with each task's time and peak memory as measured there;
+your own run is that directory with your `samples.csv`. While it waits, your machine has
+to stay awake with the ssh session open.
+Every path it touches must fall inside a directory your step-2 config granted, with the
+right permission; anything else is refused before a single ssh happens.
+
+**Your own samples, and when one fails.** A real run is the same directory with your
+`samples.csv`: one row per sample, with the columns of the one the pipeline was built
+with. It leaves `results/` (what the pipeline publishes), `work/` (each task's own
+directory) and `runs/<stamp>/` (the samplesheet as read, Nextflow's log, and a trace,
+report and timeline with every task's time and peak memory). A sample that fails stops
+only itself: every other sample runs to the end, and the run is then reported as failed.
+On a cluster, asking how the run is doing lists each failed task, the first few with the
+end of what they printed. Fix that sample's row, or leave it out, and launch again into
+the same directory: only the failed sample's tasks run, plus any stage that combines
+every sample, which waits until all the rows of the sheet are through. Nothing is retried
+on its own, and no job's memory or time request grows by itself.
 
 ### One environment, three forms
 
 The canonical form of every environment is a **Docker image, addressed by content
 digest** — everything builds, validates, and runs locally in that form, and no
 Apptainer is involved in local work at all. When an env ships to a cluster it is
-repackaged, not rebuilt: a `docker save` tarball for transport, converted **on your
-machine** to a `.sif` (the container format HPC clusters allow), still named by the
-same digest. Those two derived forms don't exist until you ship. Same bytes, two
-runtimes — a pipeline proven locally and one running on the cluster execute the
-identical environment.
+repackaged, not rebuilt: converted **on your machine** to a `.sif` (the container
+format HPC clusters allow), still named by the same digest, and the `.sif` is what is
+uploaded. The third form is a `docker save` tarball, kept beside the record of an image
+that was built here (an adopted image is pulled again by its digest instead). Same
+bytes, two runtimes — a pipeline proven locally and one running on the cluster execute
+the identical environment.
 
 ### When the agent asks something of you
 
@@ -373,12 +460,32 @@ identical environment.
   license-gated, so the record carries `redistributable: false` and the image is
   delivered tarball-only.
 
-A client isn't even required — `python -m agent` runs the server directly. And the
-sealed artifacts (`workflow.yaml` + `recipe.yaml` + image digest) are designed to be
-self-contained — the spec re-checks its own invariants standalone — so another agent
-or system can consume them without this repo in the loop.
+A client isn't even required — `python -m agent` runs the server directly. And what
+it leaves is self-contained: a pipeline directory runs with Nextflow alone, and an
+environment rebuilds from its recipe, so another agent or system can use them without
+this repo in the loop.
 
 ---
+
+## Where it stands
+
+Checked by real runs on a laptop and on one real cluster (SLURM, Lmod, Apptainer,
+transfers over Globus): installing and freezing tools, trying a command, building a
+pipeline from a description and proving it, a production run, and a rerun after one
+sample failed. On the cluster that was the whole path: the images staged, a reference
+fetched and indexed by a compute node, the pipeline tested there, a production run with
+a failing sample, the corrected rerun, and the results fetched back. What is not yet
+shown:
+
+- **Size.** The largest runs are 40 samples on a laptop and 25 on the cluster. A run on
+  a cluster keeps at most 500 jobs queued or running at once, a default the generated
+  `nextflow.config` says how to change; nothing that large has been run.
+- **On a cluster:** a queue that makes a job wait, a node that fails, a GPU stage, an
+  upload over 5 GiB, and transfers by scp where Globus is not configured.
+
+The known limits of a run (what a rerun notices, what is recorded but not enforced, what
+a description cannot say yet) are listed in [docs/ROADMAP.md](docs/ROADMAP.md), under
+"The written pipeline".
 
 ## Tests
 
@@ -393,8 +500,9 @@ pytest lives in the runtime env, so run it on that interpreter:
 ## Docs
 
 - [CLAUDE.md](CLAUDE.md) — the full honesty contract, every primitive, and the protocol.
-- [docs/](docs/) — the roadmap (what is deferred, and why) and the intent grid.
+- [docs/](docs/) — the roadmap (what is deferred and why, and the known limits of a pipeline run) and the intent grid.
 - [docs/data_sources.md](docs/data_sources.md) — every dataset setup fetches, its licence, and who to credit.
+- [examples/mapped_reads/](examples/mapped_reads/) — the worked example above: its description, and what a real run of it printed.
 
 ## License
 

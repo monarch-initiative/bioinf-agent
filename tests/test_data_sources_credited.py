@@ -4,7 +4,7 @@ and must have a row in docs/data_sources.md.
 
 The repo redistributes none of the corpus — each user downloads it at setup — but
 several sources (ENCODE, 1000 Genomes, GIAB, HPRC, the CC BY nanopore set) ask to
-be cited or acknowledged, and a user publishing from a sealed artifact needs to
+be cited or acknowledged, and a user publishing from what this system built needs to
 know which. A dataset added to config/core_datasets.yaml without a `license` and
 `citation`, or without a row in the human table, fails here rather than shipping
 uncredited.

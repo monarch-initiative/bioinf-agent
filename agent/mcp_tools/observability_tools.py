@@ -31,8 +31,10 @@ def snapshot_project(project_name: str, path: Optional[str] = None,
     `max_entries` caps ONE CALL's output (default 20000) and is raisable
     without ceiling — a truncated result says `truncated: true` and names
     the remedy, so a complete sweep is always reachable and never silently
-    short. Building a sample sheet: deep-list with a glob, raise the cap if
-    `truncated`, then write the CSV from `entries[].path`.
+    short. A walk still running after 8 minutes is stopped where it runs and
+    the listing says so (`truncated`, `errors`): list a deeper path. Building
+    a sample sheet: deep-list with a glob, raise the cap if `truncated`, then
+    write the CSV from `entries[].path`.
 
     SUMMARY (`path=` and `summary=True`): no entries; instead `children` —
     {compute_env, name, files, bytes} per child of `path` (`.` for the files
@@ -42,8 +44,7 @@ def snapshot_project(project_name: str, path: Optional[str] = None,
     or ran out of time. Size a pull-down with it before listing or downloading.
 
     This is the read-only INSPECTION primitive for a user's compute env —
-    `upload` / `download` / `run_production_pipeline` / `run_step_on_cluster` are
-    the actuators. The shell that runs here is fixed: `find` with a pinned
+    `upload` / `download` / `run_production_pipeline` are the actuators. The shell that runs here is fixed: `find` with a pinned
     printf template (plus `-name <glob> | head -n <cap>` in deep mode, or a
     fixed `awk` that adds sizes up in summary mode) over ssh; local envs use no
     subprocess at all. No file contents are read; no other commands are
@@ -73,14 +74,14 @@ def snapshot_project(project_name: str, path: Optional[str] = None,
 
 @mcp.tool()
 def agent_status() -> dict:
-    """Where am I in this workflow? A pure-read snapshot of every subsystem
-    the agent maintains state in — pipeline drafts in flight, frozen envs +
-    deliverables, sealed workflows, core test data counts, compute-env
-    bridge _ms.config + ssh tunnel state, background jobs, repo state.
+    """Where am I? A pure-read snapshot of every subsystem the agent maintains
+    state in — install drafts in flight, frozen envs, built pipelines, core test
+    data counts, compute-env bridge config + ssh tunnel state, background jobs,
+    repo state.
 
     Use this when:
       - you (or the user) ask "what state am I in?"
-      - the user mentions a primitive but it's not clear if Layer 0/1/2 ran
+      - it is not clear whether an env is frozen or a pipeline is built yet
       - debugging why a pipeline isn't finding test data / a frozen env
       - checking if the cluster ssh tunnel is still alive before a snapshot
 

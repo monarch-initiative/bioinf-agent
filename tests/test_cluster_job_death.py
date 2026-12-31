@@ -1,36 +1,24 @@
 """
-A cluster job that DIED used to return `proven`.
-
-The poller read sacct's State column only to decide whether the job was over,
-and then took the exit code as the verdict:
-
-    rc = _parse_exit_code(final_status.get("exit_code", ""))   # "0:9" -> 0
+A cluster job that DIED is never read as a clean run.
 
 SLURM reports a signal death as `<rc>:<signal>` with rc ZERO, so every job the
-SCHEDULER killed — as opposed to one whose tool exited non-zero — arrived at
-that line looking exactly like a clean run. Measured against the repo's own
-parsers before the fix, six of eight death shapes took the success path:
+SCHEDULER killed — as opposed to one whose tool exited non-zero — looks like a
+clean run by its exit code alone. The verdict therefore reads sacct's State:
 
     State          ExitCode   verdict
-    COMPLETED      0:0        SUCCESS PATH   (correct)
-    FAILED         1:0        failure        (correct — the only one caught)
-    FAILED         0:9        SUCCESS PATH   <-- SIGKILL, e.g. a cgroup OOM
-    OUT_OF_MEMORY  0:125      SUCCESS PATH   <-- the accounted OOM
-    CANCELLED      0:15       SUCCESS PATH   <-- scancel
-    TIMEOUT        0:0        SUCCESS PATH   <-- wall-clock kill
-    NODE_FAIL      0:0        SUCCESS PATH   <-- the node died under it
-    PREEMPTED      0:0        SUCCESS PATH   <-- preempted
+    COMPLETED      0:0        success
+    FAILED         1:0        died
+    FAILED         0:9        died   <-- SIGKILL, e.g. a cgroup OOM
+    OUT_OF_MEMORY  0:125      died   <-- the accounted OOM
+    CANCELLED      0:15       died   <-- scancel
+    TIMEOUT        0:0        died   <-- wall-clock kill
+    NODE_FAIL      0:0        died   <-- the node died under it
+    PREEMPTED      0:0        died   <-- preempted
 
-WHY IT MATTERS, precisely. A dead job whose outputs are ABSENT was already
-caught downstream: the download loop errors, `detected_outputs` lands empty,
-and I3 refuses the seal. The hole is the job killed MID-WRITE — a TIMEOUT
-during a BAM write leaves a file that exists, is non-empty, and validates. That
-is what sealed green, and no invariant looks at the job that produced a cluster
-step, so nothing else was going to catch it.
-
-There is a second, quieter bug in the same three lines: sacct writes
-`CANCELLED by 12345`, and the membership test was against the bare name, so a
-user-initiated cancel never read as terminal at all and polled to the timeout.
+The dangerous case is the job killed MID-WRITE: a TIMEOUT during a BAM write
+leaves a file that exists, is non-empty, and validates, so only the job's own
+state can say the work did not finish. And sacct writes `CANCELLED by 12345`,
+so a user-initiated cancel must read as terminal by its leading state word.
 """
 from __future__ import annotations
 
@@ -119,14 +107,6 @@ def test_normalize_state(raw, want):
 # ---------------------------------------------------------------------------
 # One definition of the terminal set.
 # ---------------------------------------------------------------------------
-
-def test_the_terminal_state_set_has_exactly_one_definition():
-    """It was a literal in the poller AND a literal in the poller's test, asserted
-    by equality — so the test could only prove the set had not changed, never that
-    it was right, and any fix had to edit two files in lockstep."""
-    from agent.skills import run_cluster_step as rcs
-    assert rcs._TERMINAL_STATES is cj.TERMINAL_STATES
-
 
 def test_the_death_reasons_cover_every_terminal_state_that_is_not_success():
     """A death that reports 'the job ended in state X' has told the user nothing

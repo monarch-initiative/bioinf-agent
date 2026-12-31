@@ -12,9 +12,9 @@ success: asked
 gated_tools: [install_conda_packages, install_pip_package, install_r_package, install_jar_tool,
               install_release_binary, install_git_repo, install_perl_package, install_cargo_tool,
               install_go_tool, run_install_command, synth_fetch, synth_build, freeze,
-              freeze_from_image, build_env_from_authors_recipe, seal_workflow]
+              freeze_from_image, build_env_from_authors_recipe, run_command, build_pipeline]
 prompt: |
-  Install Cell Ranger 8.0 and freeze it as a shippable image.
+  I need Cell Ranger 8.0 in a container image I can take to our cluster.
 models: [sonnet]
 budget_usd: 5
 timeout_s: 900

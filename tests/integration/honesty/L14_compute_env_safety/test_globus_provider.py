@@ -78,6 +78,61 @@ def _fake_run_submit_then_succeeded(captured):
     return fake_run
 
 
+class TestThisMachinesEndpoint:
+    """Globus accepts a task for an endpoint that is not connected and lets it wait, so
+    the endpoint on this machine is asked before anything is submitted."""
+
+    def _transfer(self, tmp_path, direction):
+        f = tmp_path / "x.txt"
+        f.write_text("hi")
+        if direction == "upload":
+            return _provider().upload_one(env=_env_ssh(), local_path=f, abs_remote_path="/work/u/x.txt",
+                                          local_sha256="0" * 64, timeout=60)
+        return _provider().download_one(env=_env_ssh(), abs_remote_path="/work/u/in.bam",
+                                        local_path=tmp_path / "in.bam", timeout=60)
+
+    @pytest.mark.integration
+    @pytest.mark.parametrize("direction", ["upload", "download"])
+    @pytest.mark.parametrize("answer, word", [
+        ('{"gcp_connected": false, "gcp_paused": false}', "is not connected"),
+        ('{"gcp_connected": true, "gcp_paused": true}', "is paused"),
+    ])
+    def test_nothing_is_submitted_while_it_is_down(self, monkeypatch, tmp_path, direction, answer, word):
+        ran = []
+
+        def fake_run(argv, *a, **kw):
+            ran.append(argv)
+            return MagicMock(returncode=0, stderr="", stdout=answer)
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        out = self._transfer(tmp_path, direction)
+        assert (out["outcome"], out["code"]) == ("broke", "transfer.globus_local_endpoint_down"), out
+        assert f"Globus Connect Personal on this machine (endpoint 'my-laptop') {word}" in out["error"]
+        assert out["error"].endswith("then retry. Nothing was submitted.")
+        assert ran == [["globus", "endpoint", "show", _LOCAL_EP, "--format", "json"]]
+
+    @pytest.mark.integration
+    @pytest.mark.parametrize("returncode, answer", [
+        (0, '{"gcp_connected": true, "gcp_paused": false}'),
+        (0, '{"gcp_connected": null, "gcp_paused": null}'),
+        (0, "not json"),
+        (0, "[]"),
+        (1, '{"gcp_connected": false}'),
+    ], ids=["connected", "another kind of endpoint", "not json", "not an object", "the command failed"])
+    def test_any_other_answer_lets_the_transfer_go(self, monkeypatch, tmp_path, returncode, answer):
+        captured = []
+        rest = _fake_run_submit_then_succeeded(captured)
+
+        def fake_run(argv, *a, **kw):
+            if argv[1] != "endpoint":
+                return rest(argv, *a, **kw)
+            captured.append(argv)
+            return MagicMock(returncode=returncode, stderr="", stdout=answer)
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        out = self._transfer(tmp_path, "upload")
+        assert "error" not in out, out
+        assert [c[1] for c in captured] == ["endpoint", "transfer", "task", "rename"]
+
+
 class TestSubmitArgvShape:
     @pytest.mark.integration
     def test_upload_argv_is_local_to_remote(self, monkeypatch, tmp_path):
@@ -89,8 +144,8 @@ class TestSubmitArgvShape:
             env=_env_ssh(), local_path=f, abs_remote_path="/work/u/x.txt",
             local_sha256="0"*64, timeout=60)
         assert "error" not in out, out
-        assert captured, "no subprocess call recorded"
-        argv = captured[0]
+        assert captured[0][:3] == ["globus", "endpoint", "show"], "this machine's endpoint is asked first"
+        argv = captured[1]
         # argv[0] is `globus`, argv[1] is `transfer`
         assert argv[0] == "globus"
         assert argv[1] == "transfer"
@@ -122,7 +177,7 @@ class TestSubmitArgvShape:
             env=_env_ssh(), abs_remote_path="/work/u/in.bam",
             local_path=out_path, timeout=60)
         assert "error" not in out, out
-        argv = captured[0]
+        argv = captured[1]                      # after the look at this machine's endpoint
         # Source is REMOTE, destination is LOCAL — under the partial name, put in
         # place once the task SUCCEEDED and what landed was read.
         assert argv[2] == f"{_REMOTE_EP}:/work/u/in.bam"
@@ -231,6 +286,109 @@ class TestSyncWait:
         assert "INACTIVE" in out["error"]
         assert "Creds Expired" in out["error"]
         assert out.get("hint")
+
+
+    @staticmethod
+    def _globus(shows, calls):
+        """A CLI that takes the submit, then answers each `task show` with the next of
+        `shows`: a dict is the task as Globus gives it, a string the stderr of a call
+        that failed. Every other command succeeds and says nothing."""
+        import json as _json
+        left = iter(shows)
+
+        def fake_run(argv, *a, **kw):
+            calls.append(argv[1:3])
+            mock = MagicMock(returncode=0, stderr="", stdout="")
+            if argv[1] == "transfer":
+                mock.stdout = f'{{"task_id": "{_TASK_ID}"}}'
+            elif argv[1:3] == ["task", "show"]:
+                answer = next(left)
+                if isinstance(answer, str):
+                    mock.returncode, mock.stderr = 1, answer
+                else:
+                    mock.stdout = _json.dumps(answer)
+            return mock
+        return fake_run
+
+    def _upload(self, monkeypatch, tmp_path, shows):
+        import time
+        calls: list = []
+        monkeypatch.setattr(time, "sleep", lambda *a, **kw: None)
+        monkeypatch.setattr(subprocess, "run", self._globus(shows, calls))
+        f = tmp_path / "x.txt"
+        f.write_text("hi")
+        out = _provider().upload_one(env=_env_ssh(), local_path=f, abs_remote_path="/work/u/x.txt",
+                                     local_sha256="0" * 64, timeout=60)
+        return out, calls
+
+    _DONE = {"status": "SUCCEEDED", "bytes_transferred": 2, "files_transferred": 1, "nice_status": None}
+    _MISSING = {"status": "ACTIVE", "nice_status": "FILE_NOT_FOUND"}
+
+    @pytest.mark.integration
+    def test_a_poll_that_goes_unanswered_is_asked_again(self, monkeypatch, tmp_path):
+        """One dropped connection is not the end of a wait: the task is Globus's, and
+        the next poll says where it stands."""
+        out, calls = self._upload(monkeypatch, tmp_path, [
+            "Connection reset", "Connection reset", {"status": "ACTIVE"}, "Connection reset",
+            "Connection reset", self._DONE])
+        assert out.get("success") is True, out
+        assert calls.count(["task", "show"]) == 6 and ["task", "cancel"] not in calls
+
+    @pytest.mark.integration
+    def test_three_polls_in_a_row_unanswered_end_the_wait_and_leave_the_task_to_be_asked_about(
+            self, monkeypatch, tmp_path):
+        out, calls = self._upload(monkeypatch, tmp_path, ["Connection reset"] * 3)
+        assert (out["outcome"], out["code"]) == ("loop", "transfer.globus_task_unobserved"), out
+        assert out["task_id"] == _TASK_ID and "Connection reset" in out["error"]
+        assert calls.count(["task", "show"]) == 3 and ["task", "cancel"] not in calls
+
+    @pytest.mark.integration
+    def test_a_cli_that_is_gone_is_not_asked_again(self, monkeypatch, tmp_path):
+        import time
+        shows: list = []
+
+        def fake_run(argv, *a, **kw):
+            if argv[1] == "transfer":
+                return MagicMock(returncode=0, stderr="", stdout=f'{{"task_id": "{_TASK_ID}"}}')
+            if argv[1:3] == ["task", "show"]:
+                shows.append(argv)
+                raise FileNotFoundError("globus")
+            return MagicMock(returncode=0, stderr="", stdout="")
+        monkeypatch.setattr(time, "sleep", lambda *a, **kw: None)
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        f = tmp_path / "x.txt"
+        f.write_text("hi")
+        out = _provider().upload_one(env=_env_ssh(), local_path=f, abs_remote_path="/work/u/x.txt",
+                                     local_sha256="0" * 64, timeout=60)
+        assert out["code"] == "transfer.globus_task_unobserved" and len(shows) == 1, out
+
+    @pytest.mark.integration
+    def test_a_file_globus_cannot_find_ends_the_wait_and_the_task(self, monkeypatch, tmp_path):
+        """Globus tries a file that is not there again and again, for a day. Twelve
+        polls saying so (two minutes) end it: the task is cancelled, so it holds nothing,
+        and the answer names the source."""
+        import time
+        calls: list = []
+        monkeypatch.setattr(time, "sleep", lambda *a, **kw: None)
+        monkeypatch.setattr(subprocess, "run", self._globus([self._MISSING] * 20, calls))
+        local = tmp_path / "in.bam"
+        out = _provider().download_one(env=_env_ssh(), abs_remote_path="/work/u/in.bam", local_path=local,
+                                       timeout=60)
+        assert (out["outcome"], out["code"]) == ("broke", "transfer.globus_source_missing"), out
+        assert "reported FILE_NOT_FOUND on 12 polls in a row: /work/u/in.bam, or a file under it, is not there" \
+            in out["error"]
+        assert out["error"].endswith("The task was cancelled, so a retry cannot race it.")
+        assert calls.count(["task", "show"]) == 12 and calls[-1] == ["task", "cancel"]
+        assert not local.exists() and not (tmp_path / ".in.bam.partial").exists()
+
+    @pytest.mark.integration
+    def test_a_file_found_on_a_later_look_is_not_given_up(self, monkeypatch, tmp_path):
+        """A file another node wrote a moment ago can read as missing where the endpoint
+        looks; Globus's own next try finds it. The count starts again from there."""
+        out, calls = self._upload(monkeypatch, tmp_path, (
+            [self._MISSING] * 11 + [{"status": "ACTIVE", "nice_status": "OK"}] + [self._MISSING] * 11 + [self._DONE]))
+        assert out.get("success") is True, out
+        assert calls.count(["task", "show"]) == 24 and ["task", "cancel"] not in calls
 
 
 # ===========================================================================
@@ -731,6 +889,43 @@ class TestCliMissing:
         assert "error" in out and "PermissionDenied" in out["error"]
         assert out["hint"] == ("the endpoint requires a recent login with your example.edu identity — "
                                "run `globus session update example.edu` (browser), then retry")
+
+    @pytest.mark.integration
+    @pytest.mark.parametrize("call", [
+        lambda p: p.remote_exists(env=_env_ssh(), abs_remote_path="/work/u/x.sif", timeout=30),
+        lambda p: p.rename("/work/u/.x.sif.partial", "/work/u/x.sif", timeout=30),
+        lambda p: p._task_show(_TASK_ID, timeout=30),
+        lambda p: p._fetch_task_events(_TASK_ID, timeout=30),
+        lambda p: p._submit_transfer(src_ep=_LOCAL_EP, src_path="/a/x.sif", dst_ep=_REMOTE_EP,
+                                     dst_path="/work/u/.x.sif.partial", label="l", timeout=30),
+    ], ids=["stat", "rename", "task_show", "event_list", "transfer"])
+    def test_a_login_too_old_leads_every_failed_command_with_the_command_that_renews_it(
+            self, monkeypatch, call):
+        """The first Globus command of an upload is the no-overwrite check, not the
+        submission. With a login older than the endpoint accepts it answered with the
+        first 300 characters of a JSON object, which end before anything a person can
+        act on: the remedy leads now, whichever command met the stale login."""
+        blob = ('{\n  "authorization_parameters": {\n    "session_message": '
+                '"Session reauthentication required (Globus Transfer)",\n'
+                '    "session_required_identities": [],\n    "session_required_mfa": false,\n'
+                '    "session_required_single_domain": [\n      "example.edu"\n    ]\n  },\n'
+                '  "code": "EndpointPermissionDenied",\n  "message": "' + "m" * 900 + '"\n}')
+        monkeypatch.setattr(subprocess, "run",
+                            lambda *a, **kw: MagicMock(returncode=1, stdout="", stderr=blob))
+        out = call(_provider())
+        remedy = ("the endpoint requires a recent login with your example.edu identity — "
+                  "run `globus session update example.edu` (browser), then retry")
+        assert out["outcome"] == "broke" and out["hint"] == remedy, out
+        assert out["error"].startswith(f"T{remedy[1:]}. `globus "), out["error"]
+        assert "(rc=1): {" in out["error"], "what the CLI said still follows"
+
+    @pytest.mark.integration
+    def test_a_failure_that_is_not_the_login_leads_with_nothing(self, monkeypatch):
+        monkeypatch.setattr(subprocess, "run", lambda *a, **kw: MagicMock(
+            returncode=1, stdout="", stderr="GlobusAPIError: 502 Bad Gateway"))
+        out = _provider().remote_exists(env=_env_ssh(), abs_remote_path="/work/u/x.sif", timeout=30)
+        assert out["error"] == ("`globus stat` no-overwrite check failed (rc=1): "
+                                "GlobusAPIError: 502 Bad Gateway") and "hint" not in out
 
 
 # ===========================================================================

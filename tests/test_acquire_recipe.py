@@ -12,7 +12,6 @@ so the tmux-mask + provenance sweep are proven, not just asserted structurally.
 """
 import os
 import subprocess
-from pathlib import Path
 
 import pytest
 
@@ -111,7 +110,7 @@ def test_masked_tool_is_hidden_and_files_get_hashed(tmp_path):
 def test_acquire_via_recipe_rejects_missing_recipe_file(tmp_path):
     out = ad.acquire_via_recipe(
         name="talos_large_files", recipe_local_path=str(tmp_path / "nope.sh"),
-        compute_env="whatever", _pipeline_state=object())
+        compute_env="whatever")
     assert out.get("outcome") == "refused"
     assert out.get("code") == "acquire.recipe_missing"
 
@@ -121,6 +120,6 @@ def test_acquire_via_recipe_rejects_bad_name(tmp_path):
     recipe.write_text("echo hi\n")
     out = ad.acquire_via_recipe(
         name="bad name!", recipe_local_path=str(recipe),
-        compute_env="whatever", _pipeline_state=object())
+        compute_env="whatever")
     assert out.get("outcome") == "refused"
     assert out.get("code") == "acquire.bad_name"

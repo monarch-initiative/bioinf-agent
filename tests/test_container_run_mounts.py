@@ -1,37 +1,33 @@
-"""A container step sees what the call declared: every declared input's directory and
-the watch_dir are mounted at their own host paths, without an `extra_mounts` for each.
+"""`run_command` mounts what its values name: every absolute path value is visible inside
+the image at the path the command names, without a mount argument for each.
 
-A cohort run declared its authored R script and its counts directory as inputs — both
-under the workspace, outside data_dir — and the container answered "cannot open file".
-The caller had said exactly where the files were; the run had only to look.
+Pinned: a file is mounted by its directory, a directory by itself, an index prefix by
+the directory its family sits in, and the working directory at its own path; a path
+already under a mount adds no second one; a value that is not a path is no mount; a
+path that is not here is refused, not mounted. A file reached through a symlinked
+directory is seen at the path as written, the directory's real place mounted there;
+a file that is itself a link also gets the directory its target is in, so the link
+resolves inside the image.
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
+from pipeline_fixtures import ENV_NAME, frozen_envs
 
 from agent import mcp_server as m
-from agent.mcp_tools import run_tools as R
+from agent.mcp_tools import pipeline_tools as PT
 
 
 @pytest.fixture
-def _container_run(monkeypatch, tmp_path):
-    """run_step_in_container with the daemon, the image checks and the validator stubbed;
-    the mount computation, the step record and the draft are real. Returns a callable
-    (inputs, watch_dir, data_dir, extra_mounts) → (result, mounts the container got)."""
-    pid = "p_mounts"
-    m._pipeline_state.discard(pid)
-    m._pipeline_state.start(pid, "mount test")
-    rec = {"image": "img:1", "platform": "linux/amd64", "image_digest": "sha256:" + "a" * 64}
-    monkeypatch.setattr(m._env_cache, "lookup_verified", lambda key: (rec, []))
+def run(monkeypatch, tmp_path):
+    """run_command with the daemon stood in for; the mount computation is real. Returns
+    a callable (command, values) -> (answer, mounts the container got), the working
+    directory `tmp_path/work`."""
+    frozen_envs(monkeypatch)
     monkeypatch.setattr(m, "_check_docker_available", lambda: None)
-    monkeypatch.setattr(m._locus, "daemon_is_remote", lambda: False)
-    monkeypatch.setattr(m._docker, "_run", lambda *a, **k: {"returncode": 0, "stdout": "", "stderr": ""})
-    monkeypatch.setattr(m._docker, "image_digest", lambda image: rec["image_digest"])
-    monkeypatch.setattr(m._validator, "validate",
-                        lambda path, etype, env_name="": {"passed": True, "expected_type": etype, "path": path})
-    monkeypatch.setattr(m._env_mgr, "hash_outputs", lambda paths: {})
     seen: dict = {}
 
     def _fake_run(image, command, mounts=None, workdir=None, platform=None, timeout=None, **kw):
@@ -40,76 +36,104 @@ def _container_run(monkeypatch, tmp_path):
                 "resource_usage": {"wall_seconds": 0.01, "peak_rss_mb": 1.0, "max_cpu_percent": 1.0}}
     monkeypatch.setattr(m._docker, "run_in_container", _fake_run)
 
-    def _run(inputs, watch_dir, data_dir="", extra_mounts=(), command="tool", bindings=None, formats=None):
-        out = R.run_step_in_container(pipeline_id=pid, freeze_request_key="k", command=command,
-                                      inputs=list(inputs), watch_dir=str(watch_dir), data_dir=data_dir,
-                                      extra_mounts=list(extra_mounts), bindings=dict(bindings or {}),
-                                      formats=dict(formats or {}))
+    def _run(command: str, values: dict):
+        out = PT.run_command(ENV_NAME, command, values=values, out_dir=str(tmp_path / "work"))
         return out, seen.get("mounts", [])
     return _run
 
 
-def test_a_declared_inputs_directory_and_the_watch_dir_are_mounted(_container_run, tmp_path):
-    script_dir = tmp_path / "scratch" / "deseq2_cohort"
-    script_dir.mkdir(parents=True)
+def _work(tmp_path) -> tuple[str, str]:
+    w = str((tmp_path / "work").resolve())
+    return (w, w)
+
+
+def test_a_files_directory_a_directory_and_the_working_directory_are_mounted(run, tmp_path):
+    script_dir = tmp_path / "scripts"
+    script_dir.mkdir()
     (script_dir / "run_deseq2.R").write_text("cat(1)")
     counts = tmp_path / "common_data" / "counts"
     counts.mkdir(parents=True)
-    results = tmp_path / "results"
-    out, mounts = _container_run([str(script_dir / "run_deseq2.R"), {"path": str(counts)}], results,
-                                 data_dir=str(tmp_path / "data"))
-    assert out["code"] == "run_container.step_ran", out
-    host_sides = [Path(h) for h, _ in mounts]
-    assert all(h == c for h, c in mounts), "every mount is same-path, so host paths work verbatim"
-    assert script_dir.resolve() in host_sides, mounts     # the script's directory
-    assert counts.resolve() in host_sides, mounts         # the input directory itself
-    assert results.resolve() in host_sides, mounts        # the watch_dir, created for the run
+    out, mounts = run("Rscript {script} {counts} > table.tsv",
+                      {"script": str(script_dir / "run_deseq2.R"), "counts": str(counts)})
+    assert out["code"] == "command.ran", out
+    assert mounts == [(str(script_dir.resolve()), str(script_dir)), (str(counts.resolve()), str(counts)),
+                      _work(tmp_path)]
 
 
-def test_a_path_already_under_a_mount_adds_no_second_mount(_container_run, tmp_path):
+def test_a_path_already_under_a_mount_adds_no_second_mount(run, tmp_path):
     data = tmp_path / "data"
     (data / "reads").mkdir(parents=True)
     (data / "reads" / "r1.fq").write_text("@r")
-    out, mounts = _container_run([str(data / "reads" / "r1.fq")], data / "out", data_dir=str(data))
-    assert out["code"] == "run_container.step_ran", out
-    assert [Path(h) for h, _ in mounts] == [data.resolve()], mounts
+    out, mounts = run("tool --root {data} {r1}", {"data": str(data), "r1": str(data / "reads" / "r1.fq")})
+    assert out["code"] == "command.ran", out
+    assert mounts == [(str(data.resolve()), str(data)), _work(tmp_path)]
 
 
-def test_an_index_prefix_binding_mounts_the_familys_directory(_container_run, tmp_path):
-    """c3: `hisat2 -x {INDEX}` bound to `…/hisat2_chr22_index/chr22`, a prefix of
-    `chr22.1.ht2` …; nothing exists at the value, so its directory was never mounted and
-    hisat2 reported the index missing inside the container."""
+def test_an_index_prefix_mounts_the_familys_directory(run, tmp_path):
+    """`hisat2 -x {index}` names `…/hisat2_chr22_index/chr22`, a prefix of `chr22.1.ht2` …;
+    nothing exists at the value itself, and the directory the family sits in is mounted."""
     idx = tmp_path / "common_data" / "hisat2_chr22_index"
     idx.mkdir(parents=True)
     for i in range(1, 9):
         (idx / f"chr22.{i}.ht2").write_text("x")
-    out, mounts = _container_run([], tmp_path / "crun_A", data_dir=str(tmp_path / "data"),
-                                 command="hisat2 -x {INDEX} -S {OUTPUT_DIR}/a.sam", bindings={"INDEX": f"{idx}/chr22"})
-    assert out["code"] == "run_container.step_ran", out
-    assert idx.resolve() in [Path(h) for h, _ in mounts], mounts
+    out, mounts = run("hisat2 -x {index} -U {reads} -S a.sam", {"index": f"{idx}/chr22", "reads": "a.fq"})
+    assert out["code"] == "command.ran", out
+    assert mounts == [(str(idx.resolve()), str(idx)), _work(tmp_path)]
 
 
-def test_a_missing_input_is_not_a_mount_to_invent(tmp_path):
-    assert R._declared_dirs([str(tmp_path / "nowhere" / "x.txt"), "relative/x", 3]) == []
+def test_a_value_that_is_not_an_absolute_path_is_no_mount(run, tmp_path):
+    out, mounts = run("tool -s {stranded} {reads}", {"stranded": "reverse", "reads": "relative/a.fq"})
+    assert out["code"] == "command.ran", out
+    assert mounts == [_work(tmp_path)]
+
+
+def test_a_missing_path_is_refused_not_a_mount_to_invent(run, tmp_path):
     (tmp_path / "d").mkdir()
-    assert R._declared_dirs([str(tmp_path / "d" / "f.txt"), str(tmp_path / "d")]) == [(tmp_path / "d").resolve()]
+    out, mounts = run("tool {a} {b}", {"a": str(tmp_path / "nowhere" / "x.txt"), "b": str(tmp_path / "d" / "absent.txt")})
+    assert out["code"] == "command.path_missing", out
+    assert out["error"] == ("value(s) name a path that is not on this machine: "
+                            f"['a={tmp_path / 'nowhere' / 'x.txt'}', 'b={tmp_path / 'd' / 'absent.txt'}']")
+    assert mounts == []
 
 
-def test_a_move_of_a_mounted_directory_input_is_explained_and_the_failed_step_is_actionable(
-        _container_run, tmp_path, monkeypatch):
-    """A directory input is a bind mount point inside the container; `mv` on it fails
-    "Device or resource busy", which reads as the tool's own failure."""
-    from agent import mcp_server as m
-    moved = tmp_path / "release"
-    moved.mkdir()
-    (moved / "x.tsv").write_text("x")
+def test_a_file_reached_through_a_symlinked_directory_is_seen_at_the_path_as_written(run, tmp_path):
+    real = tmp_path / "store" / "reads"
+    real.mkdir(parents=True)
+    (real / "r1.fq").write_text("@r")
+    link = tmp_path / "project" / "reads"
+    link.parent.mkdir()
+    link.symlink_to(real, target_is_directory=True)
+    out, mounts = run("tool {reads}", {"reads": str(link / "r1.fq")})
+    assert out["code"] == "command.ran", out
+    assert out["command"] == f"tool {link / 'r1.fq'}"
+    assert mounts == [(str(real.resolve()), str(link)), _work(tmp_path)]
 
-    def _busy(image, command, mounts=None, workdir=None, platform=None, timeout=None, **kw):
-        return {"returncode": 1, "stdout": "",
-                "stderr": f"mv: cannot move '{moved}' to '{tmp_path}/out/release': Device or resource busy",
-                "resource_usage": {"wall_seconds": 0.01, "peak_rss_mb": 1.0, "max_cpu_percent": 1.0}}
-    monkeypatch.setattr(m._docker, "run_in_container", _busy)
-    out, _mounts = _container_run([{"path": str(moved)}], tmp_path / "out")
-    assert out["code"] == "run_container.step_failed"
-    assert "bind mount point" in out["hint"] and str(moved) in out["hint"]
-    assert "step=" in out["retry"] and "discard_pipeline_draft(" in out["retry"]
+
+def test_a_file_that_is_itself_a_link_also_gets_its_targets_directory(run, tmp_path):
+    store = tmp_path / "store"
+    store.mkdir()
+    (store / "r1.fq").write_text("@r")
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "r1.fq").symlink_to(store / "r1.fq")
+    out, mounts = run("tool {reads}", {"reads": str(data / "r1.fq")})
+    assert out["code"] == "command.ran", out
+    assert mounts == [(str(data.resolve()), str(data)), (str(store.resolve()), str(store.resolve())), _work(tmp_path)]
+
+
+def test_a_link_whose_target_is_written_through_a_symlinked_directory_resolves_inside_the_image(run, tmp_path):
+    """The link's own text names `alias/r1.fq`, `alias` a link to `store`: inside the image
+    the link is followed by that text, so the directory it names must be there at that path."""
+    store = tmp_path / "store"
+    store.mkdir()
+    (store / "r1.fq").write_text("@r")
+    alias = tmp_path / "alias"
+    alias.symlink_to(store, target_is_directory=True)
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "r1.fq").symlink_to(alias / "r1.fq")
+    out, mounts = run("tool {reads}", {"reads": str(data / "r1.fq")})
+    assert out["code"] == "command.ran", out
+    seen_at = {c for _, c in mounts}
+    target = Path(os.readlink(data / "r1.fq"))
+    assert any(target.parent == Path(c) or Path(c) in target.parents for c in seen_at), (target, mounts)

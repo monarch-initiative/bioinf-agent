@@ -562,6 +562,15 @@ class GlobusProvider(TransferProvider):
     # it we return globus_sync_wait_exceeded WITH the task_id; the transfer is
     # still running server-side and globus_task_status resolves it.
     _SYNC_WAIT_S_DEFAULT = 540
+    #: Polls in a row that may go unanswered (the CLI timed out, the connection dropped)
+    #: before a wait gives its task up as unobserved.
+    _POLL_MISSES = 3
+    #: Polls in a row that may report a file of the task as not found before the wait
+    #: cancels it: two minutes. Globus tries such a file again for a day (measured: after
+    #: 3 s, 36 s, 85 s, then minutes apart), and a file another node wrote a moment ago
+    #: can read as missing for a minute where the endpoint looks, so the first reports
+    #: are not yet the answer.
+    _MISSING_POLLS = 12
 
     def __init__(self, globus_block: dict):
         # Validated at config-load time, so these four keys are guaranteed
@@ -655,11 +664,8 @@ class GlobusProvider(TransferProvider):
                 f"{e.timeout}s",
                 provider=self.name)
         if res.returncode != 0:
-            return broke("transfer.globus_ls_failed", error=
-                f"`globus stat` no-overwrite check failed "
-                f"(rc={res.returncode}): "
-                f"{(res.stderr or '').strip()[:300]}",
-                provider=self.name)
+            return self._cli_failed("transfer.globus_ls_failed",
+                                    "`globus stat` no-overwrite check failed", res)
         try:
             payload = _json.loads(res.stdout or "{}")
         except _json.JSONDecodeError as e:
@@ -697,9 +703,8 @@ class GlobusProvider(TransferProvider):
                          error=f"`globus rename` to {dst} did not answer within {timeout}s; "
                                f"it may have been made")
         if res.returncode != 0:
-            return broke("transfer.globus_rename_failed", provider=self.name, partial_path=src,
-                         error=f"`globus rename` to {dst} failed (rc={res.returncode}): "
-                               f"{(res.stderr or '').strip()[:300]}")
+            return self._cli_failed("transfer.globus_rename_failed", f"`globus rename` to {dst} failed",
+                                    res, partial_path=src)
         return {"renamed_to": dst}
 
     def _stopped(self, out: dict, task_id: str) -> dict:
@@ -732,6 +737,12 @@ class GlobusProvider(TransferProvider):
                       on_task: Optional[Callable[[str], None]] = None) -> dict:
         started = time.perf_counter()
 
+        # 0) This machine's endpoint. Globus accepts a task for an endpoint that is not
+        # connected and then lets it wait, which reads as a slow transfer.
+        down = self._local_endpoint_down(timeout=self._SUBMIT_TIMEOUT_S)
+        if down is not None:
+            return down
+
         # 1) Submit.
         sub = self._submit_transfer(
             src_ep=src_ep, src_path=src_path,
@@ -752,14 +763,21 @@ class GlobusProvider(TransferProvider):
         wait_cap = timeout if detached() else min(timeout, self._SYNC_WAIT_S_DEFAULT)
         wait_started = time.perf_counter()
         last_status = None
+        unanswered = missing = 0
         while True:
             status = self._task_show(task_id, timeout=self._SUBMIT_TIMEOUT_S)
             if "error" in status:
+                unanswered += 1
+                if (unanswered < self._POLL_MISSES and status.get("code") != "transfer.globus_show_cli_missing"
+                        and (time.perf_counter() - wait_started) <= wait_cap):
+                    time.sleep(self._POLL_INTERVAL_S)
+                    continue
                 fields = {k: v for k, v in status.items() if k not in ("outcome", "code", "error")}
                 return loop("transfer.globus_task_unobserved", **fields, task_id=task_id, error=(
                     f"{status['error']}. Globus task {task_id} was submitted and its end was "
                     f"not observed: globus_task_status with task_id '{task_id}' says how it "
                     f"ended; do not re-run the transfer before it does."))
+            unanswered = 0
             last_status = status
             # PERMISSION_DENIED while ACTIVE — task will hang indefinitely
             # (Globus keeps retrying the doomed operation). Classify the
@@ -783,11 +801,26 @@ class GlobusProvider(TransferProvider):
                     task_id= task_id,
                     hint=    "globus credential / activation expired",
                 ), task_id)
+            nice = str(status.get("nice_status") or "").upper()
+            # A file of the task that is not there: Globus would try it again for a day.
+            missing = missing + 1 if nice == "FILE_NOT_FOUND" else 0
+            if missing >= self._MISSING_POLLS:
+                return self._stopped(broke("transfer.globus_source_missing",
+                    error=(f"Globus task {task_id} reported FILE_NOT_FOUND on {missing} polls in a row: "
+                           f"{src_path}, or a file under it, is not there (or went away while the task "
+                           f"ran), and Globus would go on trying it for a day."),
+                    provider=self.name, task_id=task_id,
+                    hint="the source is not there: check the path"), task_id)
             if (time.perf_counter() - wait_started) > wait_cap:
+                waiting_on = (f"Globus reports this machine's endpoint as {nice}: the task moves again "
+                              f"once Globus Connect Personal is running here. "
+                              if nice in ("GC_NOT_CONNECTED", "GC_PAUSED") else
+                              f"Globus reports the task's state as {nice}: it may not move until that is "
+                              f"put right. " if nice not in ("", "OK", "QUEUED") else "")
                 return loop("transfer.globus_sync_wait_exceeded",
                     error=
                         f"Globus task {task_id} did not reach a terminal "
-                        f"state within the {wait_cap}s sync-wait cap. The "
+                        f"state within the {wait_cap}s sync-wait cap. {waiting_on}The "
                         f"task is still {status.get('status')!r} — WE stopped "
                         f"waiting; Globus did NOT stop transferring. It keeps "
                         f"running server-side, so the bytes may well land. "
@@ -882,6 +915,31 @@ class GlobusProvider(TransferProvider):
             result["local_sha256"] = out_sha
         return proven("transfer.globus_transferred", **result)
 
+    def _local_endpoint_down(self, *, timeout: int) -> Optional[dict]:
+        """The error for a transfer this machine's endpoint cannot carry, because Globus
+        Connect Personal is not running or is paused; None when Globus says neither. An
+        answer that cannot be read stops nothing: the submission that follows reports
+        its own failure."""
+        import json as _json
+        try:
+            res = subprocess.run(["globus", "endpoint", "show", self._local_ep, "--format", "json"],
+                                 capture_output=True, text=True, timeout=timeout)
+            ep = _json.loads(res.stdout) if res.returncode == 0 else {}
+        except (FileNotFoundError, subprocess.TimeoutExpired, ValueError, TypeError):
+            return None
+        if not isinstance(ep, dict):
+            return None
+        if ep.get("gcp_connected") is False:
+            state, remedy = "is not connected", ("open the Globus Connect Personal app (on Linux, "
+                                                 "`globusconnectpersonal -start &`)")
+        elif ep.get("gcp_paused") is True:
+            state, remedy = "is paused", "resume it in the Globus Connect Personal app"
+        else:
+            return None
+        return broke("transfer.globus_local_endpoint_down", provider=self.name, hint=remedy,
+                     error=(f"Globus Connect Personal on this machine (endpoint {self._local_name!r}) {state}, "
+                            f"so no transfer can start: {remedy}, then retry. Nothing was submitted."))
+
     def _submit_transfer(self, *, src_ep: str, src_path: str,
                          dst_ep: str, dst_path: str, label: str,
                          timeout: int, mirror: bool = False) -> dict:
@@ -918,13 +976,8 @@ class GlobusProvider(TransferProvider):
                 provider=self.name)
 
         if res.returncode != 0:
-            return broke("transfer.globus_submit_failed",
-                error=
-                    f"`globus transfer` exited {res.returncode}: "
-                    f"{(res.stderr or '').strip()[:500]}",
-                provider=self.name,
-                hint=    self._submit_hint(res),
-            )
+            return self._cli_failed("transfer.globus_submit_failed", "`globus transfer` failed", res,
+                                    hint=self._path_hint(res))
 
         try:
             payload = _json.loads(res.stdout or "{}")
@@ -964,12 +1017,7 @@ class GlobusProvider(TransferProvider):
                 f"`globus task show {task_id}` timed out after {e.timeout}s",
                 provider=self.name)
         if res.returncode != 0:
-            return broke("transfer.globus_show_failed",
-                error=
-                    f"`globus task show {task_id}` exited {res.returncode}: "
-                    f"{(res.stderr or '').strip()[:500]}",
-                provider=self.name,
-            )
+            return self._cli_failed("transfer.globus_show_failed", f"`globus task show {task_id}` failed", res)
         try:
             return _json.loads(res.stdout or "{}")
         except _json.JSONDecodeError as e:
@@ -1012,9 +1060,8 @@ class GlobusProvider(TransferProvider):
                 f"`globus task event-list {task_id}` timed out after "
                 f"{e.timeout}s")
         if res.returncode != 0:
-            return broke("transfer.globus_events_failed", error=
-                f"`globus task event-list {task_id}` exited "
-                f"{res.returncode}: {(res.stderr or '').strip()[:300]}")
+            return self._cli_failed("transfer.globus_events_failed",
+                                    f"`globus task event-list {task_id}` failed", res)
         try:
             payload = _json.loads(res.stdout or "{}")
         except _json.JSONDecodeError as e:
@@ -1246,9 +1293,32 @@ class GlobusProvider(TransferProvider):
             "hint": "PERMISSION_DENIED (unclassified — see event-list)",
         })
 
+    def _cli_failed(self, code: str, what: str, res: subprocess.CompletedProcess, *,
+                    hint: Optional[str] = None, **fields) -> dict:
+        """A `globus` command that exited non-zero, as an answer. The CLI says why in a
+        JSON object, kept here only in part. When it says the user's own login stands
+        in the way, the command that puts that right LEADS the error, so every caller
+        that hands the error on hands the remedy on with it."""
+        login = self._login_hint(res)
+        lead = f"{login[:1].upper()}{login[1:]}. " if login else ""
+        return broke(code, provider=self.name, **_hint(login or hint), **fields,
+                     error=f"{lead}{what} (rc={res.returncode}): {(res.stderr or '').strip()[:500]}")
+
     @staticmethod
-    def _submit_hint(res: subprocess.CompletedProcess) -> Optional[str]:
-        """Translate common globus-cli error patterns to actionable hints."""
+    def _path_hint(res: subprocess.CompletedProcess) -> Optional[str]:
+        """What to check when a submission names a path the service cannot reach."""
+        msg_l = ((res.stderr or "") + " " + (res.stdout or "")).lower()
+        if "no such file or directory" in msg_l or "not found" in msg_l:
+            return ("source path or destination is unreachable — check "
+                    "the path is correct + (for local endpoints) inside "
+                    "the folder Globus Connect Personal serves")
+        return None
+
+    @staticmethod
+    def _login_hint(res: subprocess.CompletedProcess) -> Optional[str]:
+        """The command that puts the user's Globus login right, when a failed command's
+        own words say the login is the cause: a session too old for the endpoint, no
+        login at all, an endpoint to activate, a consent to give."""
         msg = (res.stderr or "") + " " + (res.stdout or "")
         msg_l = msg.lower()
         # A collection that requires a recent login with a given identity answers with
@@ -1273,10 +1343,6 @@ class GlobusProvider(TransferProvider):
         if "consent required" in msg_l:
             return ("missing OAuth consent — run "
                     "`globus session consent <scope>`")
-        if "no such file or directory" in msg_l or "not found" in msg_l:
-            return ("source path or destination is unreachable — check "
-                    "the path is correct + (for local endpoints) inside "
-                    "the folder Globus Connect Personal serves")
         return None
 
 

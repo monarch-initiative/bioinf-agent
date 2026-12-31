@@ -1,123 +1,47 @@
 """
-L14 — workflow_render's refuse-to-emit + correctness surface.
-
-workflow_render is the per-project Nextflow renderer (per
-project-nextflow-module-principles + project-per-project-pipelines):
-strings in, strings out. main.nf / nextflow.config / launcher.sh.
+L14 — the SLURM header and the token checks every rendered launcher and cluster
+acquisition job is built from (`workflow_render`, `submit_workflow`).
 
 These tests pin:
-  - placeholder-cross-check: every `${X}` in `command` MUST be declared
-    in inputs or outputs; every declared key MUST be referenced.
-  - safe-token discipline on tool_name, workflow_name, slurm.partition,
-    slurm.account, output filenames — refuses shell metacharacters.
-  - absolute-path discipline on inputs, apptainer_sif — refuses `..`,
-    relative paths.
-  - module-token discipline on apptainer_module + nextflow_module.
-  - slurm closed-key block: typos like `mem_gb` (instead of `mem`)
-    raise.
-  - main.nf has the literal command in `script:` with substituted
-    `${params.X}` references (the human-readable-and-runnable test).
-  - launcher.sh's SBATCH directives are emitted in the canonical order.
-  - the Nextflow-quote helper refuses single quotes / newlines that
-    would break out of the params block.
+  - safe-token discipline on values that reach a shell line (job names, slurm
+    qos/account) and module-token discipline on Lmod module strings: shell
+    metacharacters refuse.
+  - the slurm closed-key block: typos like `mem_gb` (instead of `mem`) raise, and
+    time / mem / cpus are typed.
+  - the #SBATCH header: the canonical directive set, optional lines emitted only
+    on presence, mail lines only with a valid email, the GPU placement stated.
+  - the env's slurm policy merge into the per-job request.
+  - the Nextflow-quote helper refuses single quotes / newlines that would break
+    out of a quoted value.
 """
 from __future__ import annotations
 
 import pytest
 
 from agent.skills import workflow_render
-from agent.skills.workflow_render import render_workflow
+from agent.skills.workflow_render import _check_email, _check_slurm, _render_sbatch_header
 
-
-# ===========================================================================
-# Happy path — the canonical samtools-view-on-a-BAM demo
-# ===========================================================================
-
-_DEMO_INPUTS = {
-    "input_bam": "/work/users/u/s/user1/CLAUDE_TEST_PROJECTS/"
-                 "phase_b_samtools_demo/inputs/test.bam",
-}
-_DEMO_OUTPUTS = {
-    "output_bam": "filtered.bam",
-}
-_DEMO_COMMAND = "samtools view -b -h -F 4 ${input_bam} > ${output_bam}"
 _DEMO_SLURM = {
     "time":  "00:30:00",
     "mem":   "4G",
     "cpus":  2,
-    # no partition (a common CPU convention); cpus/ntasks default when omitted
+    # no partition (a common CPU convention); ntasks defaults when omitted
 }
-_DEMO_SIF = "/work/users/u/s/user1/CLAUDE_GENOMES/samtools/samtools_1.21.sif"
 
 
-def _demo_render() -> dict:
-    return render_workflow(
-        tool_name="samtools",
-        command=_DEMO_COMMAND,
-        inputs=_DEMO_INPUTS,
-        outputs=_DEMO_OUTPUTS,
-        apptainer_sif=_DEMO_SIF,
-        apptainer_module="apptainer/1.4.1",
-        nextflow_module="nextflow/25.04.7",
-        slurm=_DEMO_SLURM,
-        workflow_name="phase_b_samtools_demo",
-    )
+def _render(slurm, workflow_name="job", email=None):
+    """The #SBATCH block as a launcher carries it: the request checked, then rendered."""
+    return _render_sbatch_header(workflow_name, _check_slurm(slurm), _check_email(email or ""))
 
 
-class TestHappyPath:
+# ===========================================================================
+# The #SBATCH header — the canonical directive set
+# ===========================================================================
+
+class TestSbatchHeader:
     @pytest.mark.integration
-    def test_emits_three_files(self):
-        out = _demo_render()
-        assert set(out.keys()) >= {"main.nf", "nextflow.config", "launcher.sh"}
-        assert all(isinstance(out[k], str) and out[k].strip()
-                   for k in ("main.nf", "nextflow.config", "launcher.sh"))
-
-    @pytest.mark.integration
-    def test_main_nf_has_params_block_with_every_io(self):
-        # Dot notation (params.x = 'y') — Groovy parses `params { ... }`
-        # as a method call, which Nextflow rejects ("Unknown method
-        # invocation `params`"). Pinned to dot notation per
-        # Nextflow DSL2 conventions.
-        out = _demo_render()
-        nf = out["main.nf"]
-        assert ("params.input_bam = '/work/users/u/s/user1/"
-                "CLAUDE_TEST_PROJECTS/") in nf
-        assert "params.output_bam = 'filtered.bam'" in nf
-        assert f"params.apptainer_sif = '{_DEMO_SIF}'" in nf
-        # Block syntax is explicitly NOT used — would be a regression.
-        assert "params {" not in nf
-
-    @pytest.mark.integration
-    def test_main_nf_script_block_has_literal_command_with_substituted_params(self):
-        # The script: block must be re-runnable by a human reading main.nf
-        # and copy-pasting the line with the params filled in. We assert
-        # the substituted form is present verbatim.
-        out = _demo_render()
-        nf = out["main.nf"]
-        assert ("samtools view -b -h -F 4 ${params.input_bam} > "
-                "${params.output_bam}") in nf
-
-    @pytest.mark.integration
-    def test_main_nf_runs_through_apptainer_exec(self):
-        out = _demo_render()
-        nf = out["main.nf"]
-        assert "apptainer exec" in nf
-        assert "${params.apptainer_sif}" in nf
-        # The bind dir is the parent of the input BAM.
-        assert ("--bind /work/users/u/s/user1/CLAUDE_TEST_PROJECTS/"
-                "phase_b_samtools_demo/inputs") in nf
-
-    @pytest.mark.integration
-    def test_process_name_derived_from_tool(self):
-        out = _demo_render()
-        assert out["process_name"] == "run_samtools"
-        assert "process run_samtools" in out["main.nf"]
-
-    @pytest.mark.integration
-    def test_launcher_has_all_sbatch_directives(self):
-        out = _demo_render()
-        sh = out["launcher.sh"]
-        assert sh.startswith("#!/usr/bin/env bash\n")
+    def test_header_has_all_sbatch_directives(self):
+        sh = _render(_DEMO_SLURM, workflow_name="phase_b_samtools_demo")
         # The SBATCH block is the canonical set, no missing directives. Logs use
         # SLURM's %x (job-name) + %j (job-id) directives so they self-name.
         for line in [
@@ -129,6 +53,7 @@ class TestHappyPath:
                 "#SBATCH --cpus-per-task=2",
                 "#SBATCH --output=%x-%j.out",
                 "#SBATCH --error=%x-%j.err",
+                "#SBATCH --no-requeue",
         ]:
             assert line in sh, f"missing SBATCH directive: {line!r}"
         # No --partition for a CPU job (the cluster default), no --account unless set.
@@ -136,165 +61,36 @@ class TestHappyPath:
         assert "#SBATCH --account=" not in sh
 
     @pytest.mark.integration
-    def test_launcher_loads_required_modules_and_runs_nextflow(self):
-        out = _demo_render()
-        sh = out["launcher.sh"]
-        assert "module purge" in sh
-        assert "module load apptainer/1.4.1" in sh
-        assert "module load nextflow/25.04.7" in sh
-        assert "nextflow run main.nf -c nextflow.config" in sh
-
-    @pytest.mark.integration
     def test_account_directive_only_emitted_when_supplied(self):
-        out_no_acct = _demo_render()
-        assert "--account" not in out_no_acct["launcher.sh"]
-        out_with_acct = render_workflow(
-            tool_name="samtools", command=_DEMO_COMMAND,
-            inputs=_DEMO_INPUTS, outputs=_DEMO_OUTPUTS,
-            apptainer_sif=_DEMO_SIF,
-            apptainer_module="apptainer/1.4.1",
-            nextflow_module="nextflow/25.04.7",
-            slurm={**_DEMO_SLURM, "account": "user1_lab"},
-            workflow_name="phase_b_samtools_demo")
-        assert "#SBATCH --account=user1_lab" in out_with_acct["launcher.sh"]
-
-    @pytest.mark.integration
-    def test_param_keys_returned_for_caller(self):
-        # The caller (run_step_on_cluster) needs the param list to
-        # decide what to upload, etc.
-        out = _demo_render()
-        assert set(out["param_keys"]) == {
-            "input_bam", "output_bam", "apptainer_sif"}
+        assert "--account" not in _render(_DEMO_SLURM)
+        assert "#SBATCH --account=user1_lab" in _render({**_DEMO_SLURM, "account": "user1_lab"})
 
 
 # ===========================================================================
-# Placeholder cross-check — the strict contract per principles
-# ===========================================================================
-
-class TestPlaceholderCrossCheck:
-    @pytest.mark.integration
-    def test_undeclared_placeholder_refused(self):
-        with pytest.raises(ValueError) as exc:
-            render_workflow(
-                tool_name="samtools",
-                command="samtools view ${input_bam} > ${undeclared}",
-                inputs=_DEMO_INPUTS, outputs=_DEMO_OUTPUTS,
-                apptainer_sif=_DEMO_SIF,
-                apptainer_module="apptainer/1.4.1",
-                nextflow_module="nextflow/25.04.7",
-                slurm=_DEMO_SLURM,
-                workflow_name="x")
-        assert "undeclared" in str(exc.value)
-
-    @pytest.mark.integration
-    def test_unreferenced_declaration_refused(self):
-        with pytest.raises(ValueError) as exc:
-            render_workflow(
-                tool_name="samtools",
-                command="samtools view ${input_bam} > ${output_bam}",
-                inputs={**_DEMO_INPUTS,
-                        "stray": "/work/users/u/s/user1/x.txt"},
-                outputs=_DEMO_OUTPUTS,
-                apptainer_sif=_DEMO_SIF,
-                apptainer_module="apptainer/1.4.1",
-                nextflow_module="nextflow/25.04.7",
-                slurm=_DEMO_SLURM,
-                workflow_name="x")
-        assert "not referenced" in str(exc.value)
-
-    @pytest.mark.integration
-    def test_input_and_output_overlap_refused(self):
-        with pytest.raises(ValueError) as exc:
-            render_workflow(
-                tool_name="samtools",
-                command="samtools view ${shared} > ${output_bam}",
-                inputs={"shared": "/work/users/u/s/user1/x.bam"},
-                outputs={"shared": "out.bam", "output_bam": "y.bam"},
-                apptainer_sif=_DEMO_SIF,
-                apptainer_module="apptainer/1.4.1",
-                nextflow_module="nextflow/25.04.7",
-                slurm=_DEMO_SLURM,
-                workflow_name="x")
-        assert "BOTH" in str(exc.value)
-
-
-# ===========================================================================
-# Safe-token discipline — anywhere a string ends up in a shell line
+# Safe-token discipline — refuses shell metacharacters
 # ===========================================================================
 
 class TestSafeTokenDiscipline:
     @pytest.mark.integration
-    @pytest.mark.parametrize("field,kwarg", [
-        ("tool_name",     {"tool_name": "samtools; rm -rf /"}),
-        ("workflow_name", {"workflow_name": "demo && curl evil.com"}),
+    @pytest.mark.parametrize("name,value", [
+        ("tool_name",     "samtools; rm -rf /"),
+        ("workflow_name", "demo && curl evil.com"),
+        ("slurm.account", "lab1 $(id)"),
     ])
-    def test_refuses_shell_metachars_in_top_level_strings(self, field, kwarg):
-        kwargs = dict(
-            tool_name="samtools", command=_DEMO_COMMAND,
-            inputs=_DEMO_INPUTS, outputs=_DEMO_OUTPUTS,
-            apptainer_sif=_DEMO_SIF,
-            apptainer_module="apptainer/1.4.1",
-            nextflow_module="nextflow/25.04.7",
-            slurm=_DEMO_SLURM,
-            workflow_name="demo")
-        kwargs.update(kwarg)
+    def test_refuses_shell_metachars(self, name, value):
         with pytest.raises(ValueError) as exc:
-            render_workflow(**kwargs)
+            workflow_render._check_safe_token(name, value)
         assert "alnum" in str(exc.value)
 
     @pytest.mark.integration
-    def test_refuses_path_separator_in_output_filename(self):
-        with pytest.raises(ValueError) as exc:
-            render_workflow(
-                tool_name="samtools", command=_DEMO_COMMAND,
-                inputs=_DEMO_INPUTS,
-                outputs={"output_bam": "subdir/out.bam"},
-                apptainer_sif=_DEMO_SIF,
-                apptainer_module="apptainer/1.4.1",
-                nextflow_module="nextflow/25.04.7",
-                slurm=_DEMO_SLURM,
-                workflow_name="x")
-        assert "bare filename" in str(exc.value)
-
-    @pytest.mark.integration
-    def test_refuses_relative_path_in_inputs(self):
-        with pytest.raises(ValueError) as exc:
-            render_workflow(
-                tool_name="samtools", command=_DEMO_COMMAND,
-                inputs={"input_bam": "relative/path.bam"},
-                outputs=_DEMO_OUTPUTS,
-                apptainer_sif=_DEMO_SIF,
-                apptainer_module="apptainer/1.4.1",
-                nextflow_module="nextflow/25.04.7",
-                slurm=_DEMO_SLURM,
-                workflow_name="x")
-        assert "absolute POSIX" in str(exc.value)
-
-    @pytest.mark.integration
-    def test_refuses_dotdot_in_inputs(self):
-        with pytest.raises(ValueError) as exc:
-            render_workflow(
-                tool_name="samtools", command=_DEMO_COMMAND,
-                inputs={"input_bam": "/work/../etc/shadow"},
-                outputs=_DEMO_OUTPUTS,
-                apptainer_sif=_DEMO_SIF,
-                apptainer_module="apptainer/1.4.1",
-                nextflow_module="nextflow/25.04.7",
-                slurm=_DEMO_SLURM,
-                workflow_name="x")
-        assert ".." in str(exc.value)
+    def test_accepts_an_ordinary_token(self):
+        workflow_render._check_safe_token("workflow_name", "phase_b_samtools-demo.1")
 
     @pytest.mark.integration
     def test_refuses_bad_module_token(self):
         with pytest.raises(ValueError):
-            render_workflow(
-                tool_name="samtools", command=_DEMO_COMMAND,
-                inputs=_DEMO_INPUTS, outputs=_DEMO_OUTPUTS,
-                apptainer_sif=_DEMO_SIF,
-                apptainer_module="apptainer; evil",
-                nextflow_module="nextflow/25.04.7",
-                slurm=_DEMO_SLURM,
-                workflow_name="x")
+            workflow_render._check_module("apptainer_module", "apptainer; evil")
+        workflow_render._check_module("apptainer_module", "apptainer/1.4.1")
 
 
 # ===========================================================================
@@ -305,28 +101,14 @@ class TestSlurmClosedKey:
     @pytest.mark.integration
     def test_unknown_key_refused(self):
         with pytest.raises(ValueError) as exc:
-            render_workflow(
-                tool_name="samtools", command=_DEMO_COMMAND,
-                inputs=_DEMO_INPUTS, outputs=_DEMO_OUTPUTS,
-                apptainer_sif=_DEMO_SIF,
-                apptainer_module="apptainer/1.4.1",
-                nextflow_module="nextflow/25.04.7",
-                slurm={**_DEMO_SLURM, "mem_gb": 4},
-                workflow_name="x")
+            _check_slurm({**_DEMO_SLURM, "mem_gb": 4})
         assert "unknown keys" in str(exc.value)
         assert "mem_gb" in str(exc.value)
 
     @pytest.mark.integration
     def test_missing_required_key_refused(self):
         with pytest.raises(ValueError) as exc:
-            render_workflow(
-                tool_name="samtools", command=_DEMO_COMMAND,
-                inputs=_DEMO_INPUTS, outputs=_DEMO_OUTPUTS,
-                apptainer_sif=_DEMO_SIF,
-                apptainer_module="apptainer/1.4.1",
-                nextflow_module="nextflow/25.04.7",
-                slurm={k: v for k, v in _DEMO_SLURM.items() if k != "mem"},
-                workflow_name="x")
+            _check_slurm({k: v for k, v in _DEMO_SLURM.items() if k != "mem"})
         assert "missing required" in str(exc.value)
         assert "mem" in str(exc.value)
 
@@ -336,45 +118,24 @@ class TestSlurmClosedKey:
     ])
     def test_refuses_malformed_time(self, bad_time):
         with pytest.raises(ValueError) as exc:
-            render_workflow(
-                tool_name="samtools", command=_DEMO_COMMAND,
-                inputs=_DEMO_INPUTS, outputs=_DEMO_OUTPUTS,
-                apptainer_sif=_DEMO_SIF,
-                apptainer_module="apptainer/1.4.1",
-                nextflow_module="nextflow/25.04.7",
-                slurm={**_DEMO_SLURM, "time": bad_time},
-                workflow_name="x")
+            _check_slurm({**_DEMO_SLURM, "time": bad_time})
         assert "slurm.time" in str(exc.value)
 
     @pytest.mark.integration
     @pytest.mark.parametrize("bad_mem", ["4", "4GB", "fast"])   # "4g" IS valid (some sites use lowercase)
     def test_refuses_malformed_mem(self, bad_mem):
         with pytest.raises(ValueError):
-            render_workflow(
-                tool_name="samtools", command=_DEMO_COMMAND,
-                inputs=_DEMO_INPUTS, outputs=_DEMO_OUTPUTS,
-                apptainer_sif=_DEMO_SIF,
-                apptainer_module="apptainer/1.4.1",
-                nextflow_module="nextflow/25.04.7",
-                slurm={**_DEMO_SLURM, "mem": bad_mem},
-                workflow_name="x")
+            _check_slurm({**_DEMO_SLURM, "mem": bad_mem})
 
     @pytest.mark.integration
     @pytest.mark.parametrize("bad_cpus", [0, -1, 257, "2"])
     def test_refuses_bad_cpus(self, bad_cpus):
         with pytest.raises(ValueError):
-            render_workflow(
-                tool_name="samtools", command=_DEMO_COMMAND,
-                inputs=_DEMO_INPUTS, outputs=_DEMO_OUTPUTS,
-                apptainer_sif=_DEMO_SIF,
-                apptainer_module="apptainer/1.4.1",
-                nextflow_module="nextflow/25.04.7",
-                slurm={**_DEMO_SLURM, "cpus": bad_cpus},
-                workflow_name="x")
+            _check_slurm({**_DEMO_SLURM, "cpus": bad_cpus})
 
 
 # ===========================================================================
-# Nextflow-quote helper — last-mile defense for the params block
+# Nextflow-quote helper — last-mile defense for a quoted value
 # ===========================================================================
 
 class TestNfQuote:
@@ -402,153 +163,9 @@ class TestNfQuote:
 
 
 # ===========================================================================
-# Command-line discipline
-# ===========================================================================
-
-class TestCommandLine:
-    @pytest.mark.integration
-    def test_refuses_multiline_command(self):
-        with pytest.raises(ValueError) as exc:
-            render_workflow(
-                tool_name="samtools",
-                command="samtools view ${input_bam}\n> ${output_bam}",
-                inputs=_DEMO_INPUTS, outputs=_DEMO_OUTPUTS,
-                apptainer_sif=_DEMO_SIF,
-                apptainer_module="apptainer/1.4.1",
-                nextflow_module="nextflow/25.04.7",
-                slurm=_DEMO_SLURM,
-                workflow_name="x")
-        assert "single line" in str(exc.value)
-
-    @pytest.mark.integration
-    def test_refuses_empty_command(self):
-        with pytest.raises(ValueError):
-            render_workflow(
-                tool_name="samtools", command="",
-                inputs=_DEMO_INPUTS, outputs=_DEMO_OUTPUTS,
-                apptainer_sif=_DEMO_SIF,
-                apptainer_module="apptainer/1.4.1",
-                nextflow_module="nextflow/25.04.7",
-                slurm=_DEMO_SLURM,
-                workflow_name="x")
-
-
-# ===========================================================================
-# What renders MUST be what was authored
-#
-# main.nf puts the command inside a Groovy triple-double-quoted string and then
-# inside a shell-quoted `bash -c` argument. The shell layer carries a single
-# quote faithfully; the Groovy layer rewrites backslashes, bare `$` and `"""`.
-# Before these tests those cases rendered SILENTLY: the workflow looked
-# well-formed, the upload and the sbatch both succeeded, and the compute node
-# ran a different command (or failed to parse main.nf) hours later.
-# ===========================================================================
-
-def _render_command(command: str, **over):
-    kwargs = dict(
-        tool_name="samtools", command=command,
-        inputs=_DEMO_INPUTS, outputs=_DEMO_OUTPUTS, apptainer_sif=_DEMO_SIF,
-        apptainer_module="apptainer/1.4.1", nextflow_module="nextflow/25.04.7",
-        slurm=_DEMO_SLURM, workflow_name="fidelity")
-    kwargs.update(over)
-    return render_workflow(**kwargs)
-
-
-def _script_body(main_nf: str) -> str:
-    """The single line inside main.nf's `script:` block."""
-    return main_nf.split('    """\n')[1].split('\n    """')[0].strip()
-
-
-class TestCommandFidelity:
-    @pytest.mark.integration
-    def test_rendered_line_is_the_authored_command_verbatim(self):
-        """The renderer's whole reason to exist: a human reads main.nf, fills in
-        the params and re-runs the line from a terminal. That holds only if the
-        line IS the authored command with `${k}` → `${params.k}` and nothing
-        else. This test is deliberately verbatim — if a future change starts
-        escaping the command, this fails, and it SHOULD: an escaped line is no
-        longer copy-pasteable and the contract has changed."""
-        body = _script_body(_render_command(_DEMO_COMMAND)["main.nf"])
-        expected = (_DEMO_COMMAND
-                    .replace("${input_bam}", "${params.input_bam}")
-                    .replace("${output_bam}", "${params.output_bam}"))
-        assert body.endswith(f"bash -c '{expected}'")
-
-    @pytest.mark.integration
-    def test_single_quote_is_carried_faithfully(self):
-        """`awk '{print}'` / `tr -d "'"` — single quotes are the most common shell
-        idiom in bioinformatics one-liners. The body is shell-quoted as the one
-        `bash -c` argument, so bash reassembles exactly the authored command."""
-        import shlex
-        command = ("samtools view ${input_bam} | awk '{print}' "
-                   "| tr -d \"'\" > ${output_bam}")
-        body = _script_body(_render_command(command)["main.nf"])
-        argv = shlex.split(body.split(" bash -c ", 1)[1])
-        assert argv == [command.replace("${input_bam}", "${params.input_bam}")
-                               .replace("${output_bam}", "${params.output_bam}")]
-
-    @pytest.mark.integration
-    def test_refuses_backslash_in_command(self):
-        """Groovy processes escapes inside the script block, so `\\n` became a
-        REAL newline that split the command in two. The only one of the four
-        that can yield a plausible wrong answer instead of an error."""
-        with pytest.raises(ValueError) as exc:
-            _render_command(
-                'printf "a\\tb\\n" && samtools view ${input_bam} > ${output_bam}')
-        assert "backslash" in str(exc.value)
-
-    @pytest.mark.integration
-    @pytest.mark.parametrize("bad", [
-        "echo $PWD && samtools view ${input_bam} > ${output_bam}",   # runtime blowup
-        "samtools view ${input_bam} | cut -f $1 > ${output_bam}",    # main.nf won't parse
-        "samtools view ${input_bam} > ${output_bam} # cost $5",      # bare $ anywhere
-    ])
-    def test_refuses_dollar_that_is_not_a_declared_placeholder(self, bad):
-        with pytest.raises(ValueError) as exc:
-            _render_command(bad)
-        assert "does not open a declared placeholder" in str(exc.value)
-
-    @pytest.mark.integration
-    def test_refuses_triple_quote_in_command(self):
-        with pytest.raises(ValueError) as exc:
-            _render_command(
-                'echo """ && samtools view ${input_bam} > ${output_bam}')
-        assert "script block" in str(exc.value)
-
-    @pytest.mark.integration
-    def test_double_quotes_still_allowed(self):
-        """Double quotes pass through the shell-quoted body unchanged."""
-        body = _script_body(_render_command(
-            'samtools view ${input_bam} | grep -v "^@" > ${output_bam}'
-        )["main.nf"])
-        assert 'grep -v "^@"' in body
-
-    @pytest.mark.integration
-    def test_undeclared_placeholder_reported_before_the_character_rules(self):
-        """A command that trips both should name the more basic problem. The
-        fidelity check runs last for exactly this reason."""
-        with pytest.raises(ValueError) as exc:
-            _render_command(
-                "samtools view ${input_bam} ${sample}' > ${output_bam}")
-        assert "undeclared placeholders" in str(exc.value)
-
-
-# ===========================================================================
 # The controlled SLURM convention: directives, defaults, email, GPU, and the
-# env-policy merge (added when the CPU-omits-partition + %j-directives +
-# job_manager-driven GPU design landed).
+# env-policy merge.
 # ===========================================================================
-
-def _render(slurm, workflow_name="job", email=None):
-    kwargs = dict(
-        tool_name="samtools", command=_DEMO_COMMAND,
-        inputs=_DEMO_INPUTS, outputs=_DEMO_OUTPUTS, apptainer_sif=_DEMO_SIF,
-        apptainer_module="apptainer/1.5.0", nextflow_module="nextflow/25.04.7",
-        slurm=slurm, workflow_name=workflow_name)
-    if email is not None:
-        kwargs["email"] = email
-    return render_workflow(**kwargs)["launcher.sh"]
-
 
 class TestSlurmConvention:
     @pytest.mark.integration
@@ -601,13 +218,9 @@ class TestSlurmConvention:
 
     @pytest.mark.integration
     def test_gpu_without_partition_or_qos_renders_and_says_so(self):
-        """A GPU count with no partition/qos is a STATE, not a refusal.
-
-        It used to raise, which made the env's `slurm.gpu` block a de-facto
-        requirement for any GPU work — wrong on a cluster whose scheduler routes
-        gres requests itself and is SLOWED by being handed a partition. What the
-        renderer owes instead is the consequence, in the artifact a human reads.
-        """
+        """A GPU count with no partition/qos is a STATE, not a refusal: on a
+        cluster whose scheduler routes gres requests itself, naming a partition
+        slows placement. The header states the consequence instead."""
         sh = _render({"time": "1:00:00", "mem": "8G", "gpus": 1})
         assert "#SBATCH --gres=gpu:1" in sh
         assert "#SBATCH --partition" not in sh
@@ -616,12 +229,8 @@ class TestSlurmConvention:
 
     @pytest.mark.integration
     def test_gpu_without_qos_never_renders_the_literal_none(self):
-        """`--qos` is emitted on PRESENCE, not on gpus>0.
-
-        The old gate was `line(sv["gpus"] > 0, f"--qos={sv.get('qos')}")`, safe
-        only because the refusal above guaranteed a qos existed. Relaxing that
-        without this would have shipped `#SBATCH --qos=None` to a scheduler.
-        """
+        """`--qos` is emitted on PRESENCE, not on gpus>0, so a GPU job with no
+        qos never ships `#SBATCH --qos=None` to a scheduler."""
         sh = _render({"time": "1:00:00", "mem": "8G", "gpus": 1,
                       "partition": "a100-gpu"})
         assert "#SBATCH --qos" not in sh
@@ -665,8 +274,8 @@ class TestSlurmConvention:
 
 
 class TestSlurmPolicyMerge:
-    """render_workflow_files merges the env's slurm policy + email into the
-    per-job request (_resolve_slurm_and_email)."""
+    """The env's slurm policy + email merge into the per-job request
+    (_resolve_slurm_and_email) before any header is rendered."""
 
     @pytest.mark.integration
     def test_email_pulled_from_env(self):
@@ -701,13 +310,8 @@ class TestSlurmPolicyMerge:
 
     @pytest.mark.integration
     def test_gpu_request_allowed_when_env_has_no_gpu_convention(self):
-        """The env's slurm.gpu block is fillable, not required.
-
-        This used to raise `GPU is not configured on this env`, which turned a
-        config key into a prerequisite for GPU work and could not be satisfied
-        on a cluster where naming a partition is the wrong move. The placement
-        is now reported as `undeclared` — absence stated as absence.
-        """
+        """The env's slurm.gpu block is fillable, not required: with none, the
+        placement is reported as `undeclared` — absence stated as absence."""
         from agent.skills.submit_workflow import _resolve_slurm_and_email
         merged, _, placement = _resolve_slurm_and_email(
             {"time": "2-", "mem": "20g", "gpus": 1},
@@ -719,12 +323,8 @@ class TestSlurmPolicyMerge:
 
     @pytest.mark.integration
     def test_job_supplied_gpu_placement_beats_the_env_convention(self):
-        """A caller that ran `cluster_partitions` knows more than the config.
-
-        The env used to OVERWRITE the job's values, so a discovered partition was
-        unusable: you could read a real one off the cluster and have no way to
-        submit with it.
-        """
+        """A caller that ran `cluster_partitions` knows more than the config: a
+        partition read off the cluster is the one the job is submitted with."""
         from agent.skills.submit_workflow import _resolve_slurm_and_email
         merged, _, placement = _resolve_slurm_and_email(
             {"time": "2-", "mem": "20g", "gpus": 1,
@@ -751,11 +351,8 @@ class TestSlurmPolicyMerge:
 
     @pytest.mark.integration
     def test_cpu_default_partition_never_captures_a_gpu_job(self):
-        """`env.slurm.partition` is the CPU default and must not fill a GPU slot.
-
-        Letting it would take the exact outcome the old refusal existed to
-        prevent — a GPU request landing on a CPU partition — and make it silent.
-        """
+        """`env.slurm.partition` is the CPU default and must not fill a GPU slot:
+        a GPU request must never land silently on a CPU partition."""
         from agent.skills.submit_workflow import _resolve_slurm_and_email
         merged, _, placement = _resolve_slurm_and_email(
             {"time": "2-", "mem": "20g", "gpus": 1},
@@ -769,57 +366,8 @@ class TestSlurmPolicyMerge:
         merged, email, placement = _resolve_slurm_and_email(
             {"time": "1:00:00", "mem": "4G", "qos": "cpu_access"},
             {"name": "bare", "type": "ssh"})
-        # qos used to be dropped here as "GPU-only" — this codebase's convention,
-        # not SLURM's, and an accepted-then-discarded knob either way.
+        # qos is not GPU-only in SLURM: a CPU job's qos is kept, never discarded.
         assert merged["qos"] == "cpu_access"
         assert placement["state"] == "not_applicable"
         assert "partition" not in merged and "account" not in merged
         assert email == ""
-
-
-class TestNextflowMemoryNormalization:
-    @pytest.mark.integration
-    @pytest.mark.parametrize("mem,expected", [
-        ("20g", "'20GB'"), ("6G", "'6GB'"), ("12000M", "'12000MB'"),
-    ])
-    def test_process_memory_is_uppercase_nextflow_unit(self, mem, expected):
-        cfg = render_workflow(
-            tool_name="samtools", command=_DEMO_COMMAND, inputs=_DEMO_INPUTS,
-            outputs=_DEMO_OUTPUTS, apptainer_sif=_DEMO_SIF,
-            apptainer_module="apptainer/1.5.0", nextflow_module="nextflow/25.04.7",
-            slurm={"time": "1:00:00", "mem": mem}, workflow_name="m",
-        )["nextflow.config"]
-        assert f"memory = {expected}" in cfg
-
-
-# ===========================================================================
-# The container is invoked the way a rendered pipeline's tasks invoke it
-# ===========================================================================
-
-class TestMountParity:
-    @pytest.mark.integration
-    def test_main_nf_gives_the_step_the_mounts_a_pipeline_task_gets(self):
-        """Nextflow runs a task as `apptainer exec --no-home --pid -B <work dir> …` with the
-        inputs' directories auto-mounted; a validation run with the home directory mounted
-        passed a check whose production task then crashed, so the two must agree."""
-        nf = _demo_render()["main.nf"]
-        line = next(l for l in nf.splitlines() if "apptainer exec" in l)
-        assert "--no-home --pid" in line
-        assert '--bind "\\$PWD"' in line, "the work directory is bound explicitly, as Nextflow binds it"
-        binds = [tok for tok in line.split() if tok.startswith("--bind")]
-        assert len(binds) == 2, f"only the work directory and the input's parent are bound: {line}"
-        assert "// The container is invoked the way a rendered pipeline's tasks are" in nf
-
-    @pytest.mark.integration
-    def test_a_hyphenated_tool_name_renders_a_process_nextflow_can_parse(self):
-        """`process run_google-cloud-sdk {` is not a Nextflow identifier and the job died at
-        parse time on the cluster; the name is sanitized the way the pipeline renderer's is."""
-        out = render_workflow(
-            tool_name="google-cloud-sdk", command="gcloud info > ${report}", inputs={},
-            outputs={"report": "info.txt"}, apptainer_sif=_DEMO_SIF,
-            apptainer_module="apptainer/1.4.1", nextflow_module="nextflow/25.04.7",
-            slurm=_DEMO_SLURM, workflow_name="gcloud_check")
-        assert out["process_name"] == "run_google_cloud_sdk"
-        assert "process run_google_cloud_sdk {" in out["main.nf"]
-        assert "    run_google_cloud_sdk()" in out["main.nf"]
-        assert "run_google-cloud-sdk" not in out["main.nf"]

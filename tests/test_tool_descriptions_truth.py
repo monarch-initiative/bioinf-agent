@@ -3,7 +3,7 @@
 The descriptions are the only contract a client sees, so a sentence that outlived the
 code steers the agent into a refusal it cannot read. Pinned here: no description cites an
 invariant the registry has retired, `patch_pipeline` names exactly the keys its state
-object accepts and blocks, and the sentences the 2026-10 review found false stay false-free.
+object accepts and blocks, and two sentences that were once false stay out.
 """
 from __future__ import annotations
 
@@ -28,12 +28,6 @@ def test_no_description_cites_a_retired_invariant(descriptions):
     assert not stale, f"descriptions cite retired invariants: {stale}"
 
 
-def test_seal_workflow_names_every_active_workflow_invariant(descriptions):
-    active = {i.id for i in reg.active(reg.LAYER_WORKFLOW)}
-    cited = {f"I{n}" for n in re.findall(r"\bI(\d{1,2})\b", descriptions["seal_workflow"])}
-    assert active <= cited, f"seal_workflow's description does not name {sorted(active - cited)}"
-
-
 def test_patch_pipeline_names_the_keys_it_accepts_and_blocks(descriptions):
     from agent.skills.pipeline_state import PipelineState
     text = descriptions["patch_pipeline"]
@@ -43,10 +37,8 @@ def test_patch_pipeline_names_the_keys_it_accepts_and_blocks(descriptions):
 
 
 def test_the_corrected_sentences_stay_corrected(descriptions):
-    assert "user guide" not in descriptions["seal_workflow"], "the seal renders the RUN dashboard"
-    assert "no cap" not in descriptions["upload"], "the upload cap applies on every wire"
-    assert "single quotes" not in descriptions["run_step_on_cluster"], "a single quote is carried faithfully"
-    assert "list_installed_pipelines" not in descriptions["run_production_pipeline"], \
-        "list_installed_pipelines lists envs and sealed workflows, not rendered pipelines"
+    upload = " ".join(descriptions["upload"].split())
+    assert "no cap" not in upload and "never sent through a head node" in upload, \
+        "over 5 GiB an upload is refused on the scp wire and is a background call's on another"
     naming = sorted(n for n, t in descriptions.items() if "compute_env_access" in t)
     assert not naming, f"the loader rejects a compute_env_access key; named by {naming}"

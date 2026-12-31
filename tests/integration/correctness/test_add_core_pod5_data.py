@@ -11,8 +11,9 @@ These tests cover:
   - happy path: a mocked download lands the file, sha256-anchors, populates SampleMeta
   - idempotency: second call with the same anchor is a no-op
   - sha256 mismatch fails closed (download is treated as poisoned)
-  - select_test_data routes by `file_format` when both pod5 + fastq exist
-    under the same assay_type (the disambiguation knob)
+  - list_resources tags each test dataset with its `file_format` (and a pod5
+    entry with its chemistry and suggested model) when both pod5 + fastq exist
+    under the same assay_type
 """
 from __future__ import annotations
 
@@ -184,15 +185,14 @@ def test_add_core_pod5_data_rejects_wrong_sha256(tmp_path, mock_gen_manifest):
 
 
 # ---------------------------------------------------------------------------
-# 4. select_test_data routes pod5 entries by file_format
+# 4. list_resources tags pod5 entries by file_format
 # ---------------------------------------------------------------------------
 
 @pytest.mark.integration
-def test_select_test_data_routes_pod5_by_file_format(tmp_path, mock_gen_manifest):
-    """Drives the full _list_resources → select_test_data chain with a
-    realistic manifest containing BOTH a pod5 entry and the existing FASTQ
-    ont_wgs entry. Pin that `file_format='pod5'` picks the pod5 entry; the
-    default (no file_format) does not regress existing FASTQ matching."""
+def test_list_resources_tags_pod5_by_file_format(tmp_path, mock_gen_manifest):
+    """A realistic manifest containing BOTH a pod5 entry and the existing FASTQ
+    ont_wgs entry: list_resources tells them apart by `file_format` and carries the
+    pod5 entry's chemistry and suggested basecaller model."""
     from agent.skills.resources import list_resources
 
     config = _config(tmp_path)
@@ -259,8 +259,8 @@ def test_select_test_data_routes_pod5_by_file_format(tmp_path, mock_gen_manifest
     (long_dir / "NA12878_ERR3152364_500_R1.fastq.gz").write_bytes(b"\x1f\x8b\x08fakegz")
     (long_dir / "HG002_HG002_chr1_MAT_pod5_1.pod5").write_bytes(FAKE_POD5_BYTES)
 
-    # 1. _list_resources surfaces file_format + chemistry + suggested_model
-    #    on the per-sample record (the wire surface for select_test_data).
+    # list_resources surfaces file_format + chemistry + suggested_model on the
+    # per-sample record.
     data = list_resources({"resource_type": "test_data"}, config)["test_data"]
     fmts = {(d["accession"], d["file_format"]) for d in data}
     assert ("ERR3152364", "fastq") in fmts          # default for FASTQ entries
@@ -269,30 +269,3 @@ def test_select_test_data_routes_pod5_by_file_format(tmp_path, mock_gen_manifest
     pod5_rec = next(d for d in data if d["accession"] == "HG002_chr1_MAT_pod5")
     assert pod5_rec["chemistry"] == "dna_r10.4.1_e8.2_400bps_5khz"
     assert pod5_rec["suggested_model"] == "dna_r10.4.1_e8.2_400bps_hac@v5.0.0"
-
-    # 2. Drive select_test_data via the MCP module so config + scoring run
-    #    the same way they do in production.
-    from agent import mcp_server as m
-    orig_config = m.config
-    m.config = config
-    try:
-        # 2a. file_format="pod5" → picks the pod5 entry deterministically
-        res_pod5 = m.select_test_data(assay_type="ont_wgs", file_format="pod5")
-        assert "error" not in res_pod5, res_pod5
-        td = res_pod5["test_data"]
-        assert td["accession"] == "HG002_chr1_MAT_pod5"
-        assert td["file_format"] == "pod5"
-        assert td["chemistry"] == "dna_r10.4.1_e8.2_400bps_5khz"
-        assert td["suggested_model"] == "dna_r10.4.1_e8.2_400bps_hac@v5.0.0"
-
-        # 2b. Without file_format, the existing FASTQ-vs-pod5 outcome
-        #     depends on score ties; the safe pin is that whatever is
-        #     picked, the chosen entry's `file_format` field is sane.
-        res_default = m.select_test_data(assay_type="ont_wgs")
-        assert "error" not in res_default, res_default
-        # Default-picked entry's file_format key is omitted (it was "fastq",
-        # which the helper drops) OR is "pod5".
-        picked = res_default["test_data"]
-        assert picked.get("file_format", None) in (None, "pod5"), picked
-    finally:
-        m.config = orig_config

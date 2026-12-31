@@ -14,6 +14,7 @@ Two properties of the skills that build shell lines from agent-supplied text:
 from __future__ import annotations
 
 import ast
+import base64
 import os
 import shlex
 import subprocess
@@ -326,10 +327,63 @@ def test_the_bulk_checks_run_as_written_and_name_only_what_is_missing(tmp_path, 
     assert pre == {"ok": False, "missing": [str(tmp_path / "idx" / "chr21")]}
 
 
+def test_a_long_samplesheets_paths_are_checked_in_hops_that_each_fit_a_command_line(tmp_path, monkeypatch):
+    """The whole remote script is one argument of the login node's command line, and
+    Linux holds one argument to 128 KiB. Cut by count, four hundred paths of 180
+    characters made a script of 150 KiB, and the launch failed on a samplesheet that
+    was right. Pinned with fewer, longer names: the cut goes by what the checks weigh."""
+    here = tmp_path / "d"
+    here.mkdir()
+    (here / "there.fq").write_text("x")
+    gone = [f"{here}/{'long_run_name_' * 200}{n:03d}.fastq.gz" for n in range(60)]
+    assert sum(2 * len(p) for p in gone) > 2 * 128 * 1024, "together, more than two command lines hold"
+    paths = [*gone[:30], str(here / "there.fq"), *gone[30:]]
+
+    scripts: list[str] = []
+    real_run = subprocess.run
+
+    def run_here(argv, **kw):
+        scripts.append(argv[-1])
+        return real_run(["bash", "-c", _remote_argv(argv[-1])[2]], capture_output=True, text=True, timeout=60)
+    monkeypatch.setattr(subprocess, "run", run_here)
+    res = cluster_jobs.remote_paths_exist({"host": "h"}, paths)
+    assert res["missing_paths"] == gone, "every path is checked, in order, whichever hop carried it"
+    assert len(scripts) > 2 and max(map(len, scripts)) < 128 * 1024
+    assert sum(s.count(" || echo MISSING:") for s in scripts) == len(paths), "no path is checked twice or left out"
+
+    scripts.clear()
+    assert cluster_jobs.remote_paths_exist({"host": "h"}, [str(here / "there.fq")] * 3) == {
+        "ok": True, "checked": [str(here / "there.fq")] * 3}
+    assert len(scripts) == 1, "a short list is one hop"
+
+
 def _remote_argv(cmd: str) -> list[str]:
     argv = shlex.split(cmd)
     assert argv[:2] == ["bash", "-lc"] and len(argv) == 3, cmd
     return argv
+
+
+def test_a_long_samplesheets_missing_paths_are_counted_whole_and_listed_in_part(tmp_path):
+    """A sheet written with the wrong root misses every path it names. The refusal says
+    how many, and lists enough to see what is wrong with them."""
+    from agent.skills import run_production as rp
+    cap = rp._LISTED
+    here = tmp_path / "here.fq"
+    here.write_text("x")
+    gone = [f"/wrong_root/run7/sample_{i:05d}_R1.fastq.gz" for i in range(cap + 900)]
+    with pytest.raises(rp._Refusal) as e:
+        rp._check_paths_local([str(here), *gone], [])
+    r = e.value.result
+    assert r["code"] == "run_production.inputs_missing" and r["missing_inputs"] == gone[:cap], r["error"]
+    assert r["missing_inputs_count"] == cap + 900 and f"{cap + 900} bound path(s)" in r["error"]
+    with pytest.raises(rp._Refusal) as e:
+        rp._check_paths_local([str(here), *gone[:cap]], [str(tmp_path / "no_such_prefix")])
+    few = e.value.result
+    assert few["missing_inputs"] == [*gone[:cap], str(tmp_path / "no_such_prefix")][:cap]
+    assert few["missing_inputs_count"] == cap + 1
+    with pytest.raises(rp._Refusal) as e:
+        rp._check_paths_local(gone[:3], [])
+    assert e.value.result["missing_inputs"] == gone[:3] and "missing_inputs_count" not in e.value.result
 
 
 def test_remote_sif_probe_body_is_one_quoted_argument(monkeypatch, tmp_path):
@@ -352,15 +406,6 @@ def test_remote_sif_probe_body_is_one_quoted_argument(monkeypatch, tmp_path):
     real.write_bytes(b"x")
     local = _SEEN_FN + f"seen {shlex.quote(str(real))} && echo EXISTS || echo MISSING"
     assert "EXISTS" in subprocess.run(["bash", "-c", local], capture_output=True, text=True).stdout
-
-
-def test_inspect_cmd_body_is_one_quoted_argument():
-    sif = "/w/CLAUDE_CONTAINERS/it's a.sif"
-    body = _remote_argv(stage_apptainer._build_inspect_cmd(sif))[2]
-    q = shlex.quote(sif)
-    assert body.startswith("echo; module load apptainer >/dev/null 2>&1 || true; ")
-    assert f"if ! seen {q}; then echo SIF_MISSING; exit 3; fi; sha256sum {q} 2>/dev/null; echo ---INSPECT---; " in body
-    assert body.endswith(f"apptainer inspect --json {q} 2>/dev/null || echo INSPECT_FAILED")
 
 
 def test_sbatch_via_ssh_body_is_one_quoted_argument(monkeypatch):
@@ -394,12 +439,13 @@ def test_cluster_probe_body_is_one_quoted_argument(monkeypatch):
     monkeypatch.setattr(acquire_data.subprocess, "run", fake_run)
     path = "/data/ref dir/it's.fa"
     r = acquire_data._probe_cluster_path({"host": "hpc.example.invalid"}, path)
-    assert r == {"exists": True, "size_bytes": 12, "sha256": None}
+    assert r == {"exists": True, "is_dir": False, "size_bytes": 12, "sha256": None}
     from agent.skills.snapshot import _SEEN_FN
     body = _remote_argv(seen[0])[2]
     q, q_side = shlex.quote(path), shlex.quote(path + ".source.sha256")
     assert body == "echo; " + _SEEN_FN + (f"if seen {q}; then echo EXISTS=1; else echo EXISTS=0; fi; "
-                    f"if [ -e {q} ]; then du -sb {q} 2>/dev/null | cut -f1 | sed \"s/^/SIZE=/\"; fi; "
+                    f"if [ -d {q} ]; then echo DIR=1; elif [ -e {q} ]; then du -sbD {q} 2>/dev/null | cut -f1 | "
+                    f"sed \"s/^/SIZE=/\"; fi; "
                     f"if seen {q_side}; then head -n1 {q_side} | sed \"s/^/SHA=/\"; fi")
 
 
@@ -440,6 +486,189 @@ def test_the_run_dir_probe_reads_what_the_cluster_holds_and_the_rewrite_is_exact
     rp._write_remote(env, str(run), {"bin/x.sh": "#!/bin/sh\necho x\n"}, timeout=10, modes={"bin/x.sh": 0o755})
     assert (run / "bin" / "x.sh").read_text() == "#!/bin/sh\necho x\n"
     assert (run / "bin" / "x.sh").stat().st_mode & 0o777 == 0o755
+
+
+def _through_bash(monkeypatch, tmp_path, *, spoil=None) -> list[str]:
+    """Run every ssh hop of `run_production` through bash on this machine and return the
+    commands sent; `spoil(n, command)` may change the n-th before it runs."""
+    import subprocess
+    from agent.skills import run_production as rp
+    real, sent = subprocess.run, []
+
+    def fake_ssh(argv, **kw):
+        sent.append(argv[-1])
+        cmd = spoil(len(sent), argv[-1]) if spoil else argv[-1]
+        return real(["bash", "-c", cmd], capture_output=True, text=True,
+                    env={"PATH": "/usr/bin:/bin", "USER": "u", "HOME": str(tmp_path)})
+    monkeypatch.setattr(rp.subprocess, "run", fake_ssh)
+    return sent
+
+
+def test_a_file_larger_than_one_command_is_written_in_pieces_and_lands_whole(tmp_path, monkeypatch):
+    """One command line carries about 96 KB of a file (a Linux argument is at most
+    128 KiB), and a pipeline's page can be larger. Such a file travels in pieces and is
+    moved into place only whole; smaller files beside it travel as they always did."""
+    from agent.skills import run_production as rp
+    run = tmp_path / "run1"
+    run.mkdir()
+    (run / "pipeline.html").write_text("the page written before")
+    (run / "pipeline.html.b64").write_text("pieces left by a write that did not finish")
+    sent = _through_bash(monkeypatch, tmp_path)
+    page = "".join(f"<p>row {n}: it's \"$HOME\" `x` \\ %s é 漢</p>\n" for n in range(6000))
+    texts = {"a.txt": "small\n", "pipeline.html": page, "bin/z.sh": "#!/bin/sh\necho z\n"}
+    assert len(page.encode()) > 2 * rp._WRITE_HOP_BYTES
+    rp._write_remote({"host": "hpc.example.invalid", "user": "u"}, str(run), texts, timeout=30,
+                     modes={"bin/z.sh": 0o755})
+    assert {rel: (run / rel).read_text() for rel in texts} == texts
+    assert (run / "bin" / "z.sh").stat().st_mode & 0o777 == 0o755
+    assert sorted(p.name for p in run.rglob("*") if p.is_file()) == ["a.txt", "pipeline.html", "z.sh"], "nothing left beside"
+    assert all(len(cmd) < 128 * 1024 for cmd in sent), "every command fits in one argument"
+    pieces = -(-len(base64.b64encode(page.encode())) // rp._WRITE_HOP_BYTES)
+    assert pieces >= 3 and len(sent) == 1 + pieces + 1 + 1, "the file before, the pieces, the move, the file after"
+
+
+def test_pieces_that_do_not_add_up_to_the_file_are_not_moved_over_it(tmp_path, monkeypatch):
+    """A piece that arrives changed must not become the file: what the pieces decode to
+    is hashed where they were gathered, and the file there stays as it was."""
+    from agent.skills import run_production as rp
+    run = tmp_path / "run1"
+    run.mkdir()
+    (run / "pipeline.html").write_text("the page written before")
+    page = "".join(f"<p>row {n}</p>\n" for n in range(12000))
+    piece = base64.b64encode(page.encode()).decode()[:rp._WRITE_HOP_BYTES]
+    other = base64.b64encode(b"x" * (rp._WRITE_HOP_BYTES * 3 // 4)).decode()
+    _through_bash(monkeypatch, tmp_path, spoil=lambda n, cmd: cmd.replace(piece, other) if n == 1 else cmd)
+    with pytest.raises(rp._Refusal) as stop:
+        rp._write_remote({"host": "hpc.example.invalid", "user": "u"}, str(run), {"pipeline.html": page}, timeout=30)
+    out = stop.value.result
+    assert out["code"] == "run_production.config_write_failed" and out["rewritten"] == []
+    assert "the pieces of pipeline.html did not add up to the file" in out["error"]
+    assert (run / "pipeline.html").read_text() == "the page written before"
+    assert [p.name for p in run.iterdir()] == ["pipeline.html"], "neither the pieces nor what they decoded to are left"
+
+
+def _a_pipeline_with_scripts(tmp_path) -> tuple[Path, list[str]]:
+    """A pipeline directory as the writer leaves one: its launcher and the scripts under
+    bin/ executable, nothing else."""
+    pdir = tmp_path / "pipelines" / "p"
+    files = {"main.nf": "workflow {}\n", "launcher.sh": "#!/bin/bash\n", "bin/it's a script.py": "#!/usr/bin/env python3\n",
+             "bin/merge.R": "#!/usr/bin/env Rscript\n", ".pipeline/pipeline.yaml": "name: p\n"}
+    for rel, text in files.items():
+        (pdir / rel).parent.mkdir(parents=True, exist_ok=True)
+        (pdir / rel).write_text(text)
+        (pdir / rel).chmod(0o755 if rel.endswith(".sh") or rel.startswith("bin/") else 0o644)
+    (pdir / "bin/merge.R").chmod(0o750)
+    return pdir, sorted(files)
+
+
+def _a_wire_that_keeps_no_modes(monkeypatch, staging: Path) -> None:
+    """`transfer.upload` as Globus makes it: the files arrive whole, each with the
+    cluster's default mode. The run is assembled under `staging` before it is sent."""
+    import shutil
+    from agent.skills import transfer
+
+    def upload(project_name, compute_env_name, local_path, remote_abs_path, access_path=None, timeout=600):
+        shutil.copytree(local_path, remote_abs_path)
+        for f in Path(remote_abs_path).rglob("*"):
+            f.chmod(0o755 if f.is_dir() else 0o644)
+        return {"remote_abs_path": remote_abs_path}
+    monkeypatch.setattr(transfer, "upload", upload)
+    staging.mkdir()
+    monkeypatch.setattr(transfer, "staging_dir", lambda name: str(staging))
+
+
+def _modes(run: Path, rels: list[str]) -> dict[str, int]:
+    return {rel: (run / rel).stat().st_mode & 0o777 for rel in rels}
+
+
+@pytest.mark.parametrize("held", [False, True], ids=["a new directory", "a directory that is there"])
+def test_a_first_launch_leaves_the_scripts_executable_whatever_the_wire_kept(tmp_path, monkeypatch, held):
+    """Globus carries no permission bits. A stage that runs its script by name, with no
+    interpreter before it, needs the execute bit: the launch sets it where the files
+    landed, from the pipeline directory, and gives no other file one."""
+    from agent.skills import run_production as rp
+    pdir, rels = _a_pipeline_with_scripts(tmp_path)
+    _a_wire_that_keeps_no_modes(monkeypatch, tmp_path / "staging")
+    sent = _through_bash(monkeypatch, tmp_path)
+    run = tmp_path / "cluster" / "run1"
+    if held:
+        run.mkdir(parents=True)
+        (run / "notes.txt").write_text("mine\n")
+    else:
+        run.parent.mkdir()
+    out = rp._materialize_remote(project_name="demo", env={"host": "hpc.example.invalid", "user": "u"}, env_name="hpc",
+                                 run_dir=str(run), pdir=pdir, rels=rels, reused=False,
+                                 changed={"samples.csv": "sample\ns0\n"}, refresh=[],
+                                 held=["notes.txt"] if held else None, access_path=None, timeout=30)
+    assert out["reused"] is False and (run / "samples.csv").read_text() == "sample\ns0\n"
+    assert _modes(run, rels) == {".pipeline/pipeline.yaml": 0o644, "bin/it's a script.py": 0o755, "bin/merge.R": 0o750,
+                                 "launcher.sh": 0o755, "main.nf": 0o644}
+    assert (run / "samples.csv").stat().st_mode & 0o111 == 0
+    assert len(sent) == (2 if held else 1) and sent[-1].count("chmod ") == 2, "one hop, one chmod per mode"
+    assert not (run / ".incoming").exists()
+
+
+def test_the_hops_after_a_transfer_look_again_before_they_touch_what_it_wrote(tmp_path, monkeypatch):
+    """A login node keeps a lookup's "not there" for a path another node wrote since (NFS):
+    on a cluster, chmod was refused the run's files 20 s after Globus had put them in
+    place. The hops that follow a transfer ask `seen` about every file they are about to
+    touch, before they touch any."""
+    from agent.skills import run_production as rp
+    from agent.skills.snapshot import _SEEN_FN
+    pdir, rels = _a_pipeline_with_scripts(tmp_path)
+    _a_wire_that_keeps_no_modes(monkeypatch, tmp_path / "staging")
+    sent = _through_bash(monkeypatch, tmp_path)
+    run = tmp_path / "cluster" / "run1"
+    run.mkdir(parents=True)
+    (run / "notes.txt").write_text("mine\n")
+    rp._materialize_remote(project_name="demo", env={"host": "hpc.example.invalid", "user": "u"}, env_name="hpc",
+                           run_dir=str(run), pdir=pdir, rels=rels, reused=False, changed={}, refresh=[],
+                           held=["notes.txt"], access_path=None, timeout=30)
+    move, modes = (shlex.split(cmd)[-1].removeprefix("echo; ") for cmd in sent)
+    q = shlex.quote
+    assert move.startswith(_SEEN_FN) and modes.startswith(_SEEN_FN)
+    looked, moved = move[len(_SEEN_FN):].split("cd ", 1)
+    assert looked == "".join(f"seen {q(f'{run}/.incoming/{n}')} || :; " for n in [".pipeline", "bin", "launcher.sh", "main.nf"])
+    assert moved.count("mv -n ") == 4
+    looked, changed = modes[len(_SEEN_FN):].split("chmod ", 1)
+    assert looked == "".join(f"seen {q(f'{run}/{rel}')} || :; " for rel in ["bin/merge.R", "bin/it's a script.py", "launcher.sh"])
+    survives = _bash("set -e; " + _SEEN_FN + f"seen {q(str(run / 'nope'))} || :; echo DONE")
+    assert survives.stdout.split() == ["DONE"], "a login profile's `set -e` does not end the hop at a file that is not there"
+
+
+def test_a_relaunch_sets_the_bits_again_so_a_launch_that_stopped_before_them_is_put_right(tmp_path, monkeypatch):
+    from agent.skills import run_production as rp
+    pdir, rels = _a_pipeline_with_scripts(tmp_path)
+    run = tmp_path / "cluster" / "run1"
+    for rel in rels:                                   # as a first launch over such a wire left it
+        (run / rel).parent.mkdir(parents=True, exist_ok=True)
+        (run / rel).write_text((pdir / rel).read_text())
+        (run / rel).chmod(0o644)
+    sent = _through_bash(monkeypatch, tmp_path)
+    out = rp._materialize_remote(project_name="demo", env={"host": "hpc.example.invalid", "user": "u"}, env_name="hpc",
+                                 run_dir=str(run), pdir=pdir, rels=rels, reused=True, changed={}, refresh=[],
+                                 held=None, access_path=None, timeout=30)
+    assert out["reused"] is True and out["files_rewritten"] == []
+    assert _modes(run, rels)["bin/it's a script.py"] == 0o755 and _modes(run, rels)["main.nf"] == 0o644
+    assert len(sent) == 1, "nothing to rewrite: the one hop is the modes'"
+
+
+def test_bits_that_cannot_be_set_stop_the_launch_and_say_which(tmp_path, monkeypatch):
+    from agent.skills import run_production as rp
+    run = tmp_path / "run1"
+    (run / "bin").mkdir(parents=True)
+    (run / "launcher.sh").write_text("#!/bin/bash\n")
+    _through_bash(monkeypatch, tmp_path)
+    with pytest.raises(rp._Refusal) as stop:
+        rp._set_modes_remote({"host": "hpc.example.invalid", "user": "u"}, str(run),
+                             {"launcher.sh": 0o755, "bin/gone.py": 0o755}, timeout=30)
+    out = stop.value.result
+    assert out["outcome"] == "broke" and out["code"] == "run_production.modes_not_set"
+    assert "['bin/gone.py', 'launcher.sh']" in out["error"] and "gone.py" in out["error"].split("(rc=")[1]
+    assert out["remedy"].startswith("nothing was launched; launch again")
+    sent = _through_bash(monkeypatch, tmp_path)
+    rp._set_modes_remote({"host": "hpc.example.invalid", "user": "u"}, str(run), {}, timeout=30)
+    assert sent == [], "no script, no hop"
 
 
 def test_a_value_reaches_nextflow_as_written():

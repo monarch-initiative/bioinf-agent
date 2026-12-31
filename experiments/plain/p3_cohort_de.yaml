@@ -1,0 +1,22 @@
+# P3 — per-sample counting followed by one comparison over the whole cohort: a stage that
+# runs once on every sample's counts, an R script the agent has to write, and a per-sample
+# attribute (treatment) the person fills in with their samples. Four samples. Judged by the
+# `pipeline` rule, with a stage that runs once over the collected samples.
+corpus: plain
+name: p3_cohort_de
+tier: C3
+success: pipeline
+expect:
+  cohort_stage: true
+prompt: |
+  I want a small differential expression pipeline. Per sample: HISAT2 alignment to chr22,
+  samtools sort, and htseq-count against the GENCODE v47 basic annotation cut down to
+  chr22. Then, once for the whole cohort, a DESeq2 comparison of dexamethasone-treated
+  versus untreated samples, written out as one results table. Use the four single-end
+  airway samples that ship with the test data here: SRR1039509 and SRR1039513 are treated,
+  SRR1039508 and SRR1039512 are untreated. The treatment of each sample should be a column
+  I fill in when I list my own samples. Leave me one pipeline that does all of it, which I
+  can run on my laptop or on our SLURM cluster, and tell me where it is.
+models: [sonnet]
+budget_usd: 40
+timeout_s: 7200

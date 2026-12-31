@@ -1,12 +1,12 @@
 """pipeline_render — the pipeline directory and its honesty lint.
 
 The module under test writes nothing it did not lint: every command main.nf will
-execute must be its sealed template with only the placeholders rebound, and a directory
+execute must be its stage's written command with only the placeholders bound, and a directory
 holding the user's edits is never replaced silently. These tests pin the locked file
 set (the six files a person touches at the top, the record and manifest under
 `.pipeline/`), the manifest, the lint's refusals (a flag changed, a command added, a
 process dropped, a samplesheet that is not the record's), and the overwrite policy —
-through the public functions, on the model-built fixture.
+through the public functions, on records built from the fixture descriptions.
 """
 from __future__ import annotations
 
@@ -19,14 +19,14 @@ from pathlib import Path
 import pytest
 
 from agent.skills import pipeline_render as pr
-from agent.skills.pipeline_record import derive_pipeline_record, load_pipeline_record, render_samplesheet
+from agent.skills.pipeline_record import load_pipeline_record, render_samplesheet
 from agent.skills.pipeline_render import (MANIFEST_PATH, PAGE_FILENAME, RECORD_DIR, RECORD_PATH,
                                           PipelineRenderError, check_rendered_commands,
                                           command_matches_template, parse_manifest,
                                           render_pipeline_dir, render_pipeline_files)
-from pipeline_fixtures import sealed_rnaseq_spec
+from pipeline_fixtures import rnaseq_record
 
-#: The directory, locked: what every rendered pipeline holds and nothing else.
+#: The directory, locked: what every built pipeline without scripts holds and nothing else.
 FILES = {"pipeline.html", "main.nf", "nextflow.config", "params.yaml", "samples.csv", "launcher.sh",
          ".pipeline/pipeline.yaml", ".pipeline/MANIFEST.sha256"}
 #: What a person sees at the top level.
@@ -36,12 +36,12 @@ TOP_LEVEL = {"pipeline.html", "main.nf", "nextflow.config", "params.yaml", "samp
 
 @pytest.fixture
 def record():
-    return derive_pipeline_record(sealed_rnaseq_spec(), name="rnaseq_counts")
+    return rnaseq_record()
 
 
 @pytest.fixture
 def one_row():
-    return derive_pipeline_record(sealed_rnaseq_spec(["SRR1039508"]), name="one")
+    return rnaseq_record(["SRR1039508"], name="one")
 
 
 # ── the file set ────────────────────────────────────────────────────────────
@@ -99,36 +99,36 @@ class TestManifest:
 # ── the honesty lint ────────────────────────────────────────────────────────
 
 
-HISAT = "hisat2 -p 4 -x {HISAT2_INDEX} -U {READS} | samtools sort -o {OUTPUT_DIR}/aligned.bam"
-COUNT = "htseq-count -s {STRANDED} -f bam {OUTPUT_DIR}/aligned.bam {GTF} > {OUTPUT_DIR}/{SAMPLE}.counts.tsv"
-SLOTS = ["OUTPUT_DIR"]
+#: Two stage commands as the record holds them: the written line, its placeholders upper-cased.
+HISAT = "hisat2 -p 4 -x {HISAT2_INDEX} -U {READS} | samtools sort -o aligned.bam"
+COUNT = "htseq-count -s {STRANDED} -f bam aligned.bam {GTF} > {SAMPLE}.counts.tsv"
 
 
 class TestCommandMatchesTemplate:
     @pytest.mark.parametrize("rendered", [
-        "hisat2 -p 4 -x ${HISAT2_INDEX} -U ${READS} | samtools sort -o ${OUTPUT_DIR}/aligned.bam",
+        "hisat2 -p 4 -x ${HISAT2_INDEX} -U ${READS} | samtools sort -o aligned.bam",
         "hisat2 -p 4 -x ${file(params.hisat2_index).name} -U ${reads} | samtools sort -o aligned.bam",
-        "  hisat2  -p 4 -x X -U Y | samtools sort -o Z  ",
+        "  hisat2  -p 4 -x X -U Y | samtools sort -o aligned.bam  ",
     ])
     def test_accepts_any_spelling_of_a_binding(self, rendered):
-        assert command_matches_template(rendered, HISAT, SLOTS)
+        assert command_matches_template(rendered, HISAT)
 
     @pytest.mark.parametrize("rendered", [
-        "hisat2 -p 8 -x ${HISAT2_INDEX} -U ${READS} | samtools sort -o ${OUTPUT_DIR}/aligned.bam",  # a flag changed
-        "hisat2 -p 4 -x ${HISAT2_INDEX} -U ${READS} | samtools sort -@ 4 -o ${OUTPUT_DIR}/aligned.bam",  # an option added
-        "hisat2 -p 4 -x ${HISAT2_INDEX} -U ${READS} > ${OUTPUT_DIR}/aligned.bam",  # the pipe rewritten
-        "hisat2 -p 4 -x ${HISAT2_INDEX} -U ${READS} | samtools sort -o ${OUTPUT_DIR}/aligned.bam && echo done",
+        "hisat2 -p 8 -x ${HISAT2_INDEX} -U ${READS} | samtools sort -o aligned.bam",  # a flag changed
+        "hisat2 -p 4 -x ${HISAT2_INDEX} -U ${READS} | samtools sort -@ 4 -o aligned.bam",  # an option added
+        "hisat2 -p 4 -x ${HISAT2_INDEX} -U ${READS} > aligned.bam",  # the pipe rewritten
+        "hisat2 -p 4 -x ${HISAT2_INDEX} -U ${READS} | samtools sort -o aligned.bam && echo done",  # a command appended
     ])
     def test_rejects_any_change_outside_the_bindings(self, rendered):
-        assert not command_matches_template(rendered, HISAT, SLOTS)
+        assert not command_matches_template(rendered, HISAT)
 
     def test_an_artifact_with_a_placeholder_inside_is_one_binding_unit(self):
         assert command_matches_template(
             "htseq-count -s ${params.stranded} -f bam aligned.bam ${gtf} > ${meta.sample}.counts.tsv",
-            COUNT, SLOTS)
+            COUNT)
         assert not command_matches_template(
             "htseq-count -s ${params.stranded} -f sam aligned.bam ${gtf} > ${meta.sample}.counts.tsv",
-            COUNT, SLOTS)
+            COUNT)
 
 
 def _tampered(mutate):
@@ -189,7 +189,7 @@ class TestLint:
         monkeypatch.setattr(pr, "render_nextflow", _tampered(mutate))
         with pytest.raises(PipelineRenderError) as ei:
             render_pipeline_files(record)
-        assert ei.value.code == "pipeline.render_drift" and "main.nf was not rendered" in ei.value.error
+        assert ei.value.code == "pipeline.render_drift" and "main.nf was not generated" in ei.value.error
 
     def test_a_samplesheet_that_is_not_the_records_is_refused(self, record, monkeypatch):
         def mutate(files):

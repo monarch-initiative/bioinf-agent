@@ -15,8 +15,7 @@ downstream into every subsequent live drive's `.sif` filename and
 hpc_cluster — the cluster's .sif was named `bioinf_test_ungated_*.sif`
 because a leaked freeze record had `name="bioinf_test_ungated"`).
 
-The fix mirrors the L5 conftest: autouse isolation. For every test
-in this directory, swap the singleton's `path` to a `tmp_path`-backed
+The guard is autouse isolation. For every test in this directory, swap the singleton's `path` to a `tmp_path`-backed
 file. Records written during the test land in `tmp_path` (pytest
 cleans up); the real workspace cache stays untouched.
 
@@ -25,8 +24,7 @@ If you're adding a test outside L4 that calls `m.freeze()` directly
 `tests/test_invariants.py` does), either:
   (a) Move the test in here, or
   (b) Copy this conftest into the new test's directory, or
-  (c) Add a per-test `monkeypatch.setattr(m._env_cache, "path", ...)`
-      (the `test_end_to_end_seal.py` pattern).
+  (c) Add a per-test `monkeypatch.setattr(m._env_cache, "path", ...)`.
 """
 from __future__ import annotations
 

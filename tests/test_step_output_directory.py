@@ -1,12 +1,12 @@
-"""A step never writes beside its inputs: it runs IN its watched directory.
+"""A command never writes beside its inputs: it runs IN its own directory.
 
-With no `watch_dir`, `run_pipeline_step` and `run_step_in_container` give the command a
-fresh directory under the scratch zone and use it as both the working directory and the
-watched directory; a named `watch_dir` is the working directory too. A relative output
-lands where it is detected, and nothing lands in the shared test-data corpus the inputs
-came from — on the host or in the container, whose data directory stays mounted at its
-own path for the absolute input paths. The response names the directory, so the agent
-can pass it on as the next step's input. `run_in_env` behaves the same, except that an
+With no `out_dir`, `run_command` gives the command a fresh directory under the scratch
+zone as its working directory, inside the frozen image; a named `out_dir` is the working
+directory too, created when missing. A relative output lands there, and nothing lands
+beside the inputs: a path value's directory is mounted at its own path for the absolute
+paths the command names. The answer names the directory, so the agent can pass a file in
+it on as a pipeline param. The image the command runs in is the one the record pins.
+`run_in_env` (the host env, before a freeze) follows the same rule, except that an
 explicit `working_dir` is honoured as the working directory.
 """
 from __future__ import annotations
@@ -14,9 +14,10 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from pipeline_fixtures import DIGEST, ENV_NAME, ENVS, IMAGE, frozen_envs
 
 from agent import mcp_server as m
-from agent.mcp_tools import run_tools as R
+from agent.mcp_tools import pipeline_tools as PT
 from agent.skills import workspace
 
 
@@ -27,51 +28,6 @@ def _stub(captured: dict):
                 "detected_outputs": [], "inputs": inputs or [], "runtime_seconds": 0.01,
                 "resource_usage": {"wall_seconds": 0.01, "peak_rss_mb": 1.0, "max_cpu_percent": 1.0}}
     return _run
-
-
-@pytest.fixture()
-def pid():
-    return m.start_pipeline("step_dir_default", description="x")["pipeline_id"]
-
-
-def test_run_pipeline_step_defaults_to_a_fresh_step_directory(monkeypatch, pid):
-    captured: dict = {}
-    monkeypatch.setattr(m._env_mgr, "run_in_env", _stub(captured))
-    resp = m.run_pipeline_step(env_name="e", command="echo hi > out.txt", pipeline_id=pid)
-    wd = Path(captured["watch_dir"])
-    assert captured["working_dir"] == captured["watch_dir"], "the step's cwd IS its output directory"
-    assert wd.is_dir()
-    assert wd.parent == workspace.scratch_dir("step_outputs")
-    assert resp["watch_dir"] == str(wd)
-    assert resp["watch_dir_created"] == str(wd)
-
-
-def test_two_steps_get_two_directories(monkeypatch, pid):
-    seen = []
-    for _ in range(2):
-        captured: dict = {}
-        monkeypatch.setattr(m._env_mgr, "run_in_env", _stub(captured))
-        m.run_pipeline_step(env_name="e", command="true", pipeline_id=pid)
-        seen.append(captured["watch_dir"])
-    assert len(set(seen)) == 2, seen
-
-
-def test_a_named_watch_dir_is_also_the_working_directory(monkeypatch, pid, tmp_path):
-    captured: dict = {}
-    monkeypatch.setattr(m._env_mgr, "run_in_env", _stub(captured))
-    out = tmp_path / "step_out"
-    resp = m.run_pipeline_step(env_name="e", command="true", pipeline_id=pid, watch_dir=str(out))
-    assert captured == {"working_dir": str(out), "watch_dir": str(out)}
-    assert out.is_dir(), "a missing watch_dir is created"
-    assert resp["watch_dir"] == str(out) and resp["watch_dir_created"] == str(out)
-
-
-def test_the_no_output_hint_names_the_directory_that_was_watched(monkeypatch, pid):
-    captured: dict = {}
-    monkeypatch.setattr(m._env_mgr, "run_in_env", _stub(captured))
-    resp = m.run_pipeline_step(env_name="e", command="true", pipeline_id=pid,
-                               output_types={".bam": "bam"})
-    assert captured["watch_dir"] in resp["output_detection_hint"]
 
 
 def test_run_in_env_defaults_the_same_way_when_given_neither_directory(monkeypatch):
@@ -104,20 +60,13 @@ def test_run_in_env_runs_in_a_named_watch_dir_when_no_working_dir_is_given(monke
 
 @pytest.fixture()
 def container(monkeypatch):
-    """run_step_in_container with the daemon, the image checks and the validator stubbed;
-    the mount and working-directory computation is real. Returns a callable
-    (**kwargs) → (response, what the container runner was given)."""
-    import uuid
-    pid = m.start_pipeline(f"step_dir_container_{uuid.uuid4().hex[:6]}", description="x")["pipeline_id"]
-    rec = {"image": "img:1", "platform": "linux/amd64", "image_digest": "sha256:" + "a" * 64}
-    monkeypatch.setattr(m._env_cache, "lookup_verified", lambda key: (rec, []))
+    """run_command with the daemon stood in for; the working-directory, mount and image
+    computation is real (`docker image inspect` answers present unless a test says
+    otherwise). Returns a callable (record overrides, **run_command kwargs) → (answer,
+    what the container runner was given)."""
+    real_image_ready = PT._image_ready
     monkeypatch.setattr(m, "_check_docker_available", lambda: None)
-    monkeypatch.setattr(m._locus, "daemon_is_remote", lambda: False)
     monkeypatch.setattr(m._docker, "_run", lambda *a, **k: {"returncode": 0, "stdout": "", "stderr": ""})
-    monkeypatch.setattr(m._docker, "image_digest", lambda image: rec["image_digest"])
-    monkeypatch.setattr(m._validator, "validate",
-                        lambda path, etype, env_name="": {"passed": True, "expected_type": etype, "path": path})
-    monkeypatch.setattr(m._env_mgr, "hash_outputs", lambda paths: {})
     seen: dict = {}
 
     def _fake_run(image, command, mounts=None, workdir=None, platform=None, timeout=None, **kw):
@@ -126,63 +75,74 @@ def container(monkeypatch):
                 "resource_usage": {"wall_seconds": 0.01, "peak_rss_mb": 1.0, "max_cpu_percent": 1.0}}
     monkeypatch.setattr(m._docker, "run_in_container", _fake_run)
 
-    def _run(**kw):
-        return R.run_step_in_container(pipeline_id=pid, freeze_request_key="k", command="tool", **kw), seen
-    _run.rec = rec
+    def _run(record=None, command="tool", **kw):
+        frozen_envs(monkeypatch, {ENV_NAME: {**ENVS[ENV_NAME], **(record or {})}})
+        monkeypatch.setattr(PT, "_image_ready", real_image_ready)
+        return PT.run_command(ENV_NAME, command, **kw), seen
     return _run
 
 
-def test_run_step_in_container_defaults_to_a_fresh_step_directory_as_its_cwd(container, tmp_path):
+def test_run_command_defaults_to_a_fresh_directory_as_its_cwd(container, tmp_path):
     data = tmp_path / "data"
     data.mkdir()
-    resp, seen = container(data_dir=str(data))
+    (data / "r1.fq").write_text("@r")
+    resp, seen = container(command="tool {reads} > out.txt", values={"reads": str(data / "r1.fq")})
     wd = Path(seen["workdir"])
-    assert wd.is_dir() and wd.parent == workspace.scratch_dir("step_outputs")
+    assert wd.is_dir() and wd.parent == workspace.scratch_dir("commands").resolve()
     assert wd != data.resolve(), "the data directory is never the working directory"
-    assert (str(wd), str(wd)) in seen["mounts"], "the step directory is mounted at its own path"
-    assert (str(data.resolve()), str(data.resolve())) in seen["mounts"], "the data directory stays mounted"
-    assert resp["watch_dir"] == str(wd) and resp["watch_dir_created"] == str(wd)
+    assert (str(wd), str(wd)) in seen["mounts"], "the working directory is mounted at its own path"
+    assert (str(data.resolve()), str(data)) in seen["mounts"], "the data directory is mounted"
+    assert resp["out_dir"] == str(wd)
 
 
-def test_run_step_in_container_runs_in_a_named_watch_dir(container, tmp_path):
-    data = tmp_path / "data"
-    data.mkdir()
+def test_two_commands_get_two_directories(container):
+    first, _ = container(command="true")
+    second, _ = container(command="true")
+    assert first["out_dir"] != second["out_dir"]
+
+
+def test_run_command_runs_in_a_named_out_dir(container, tmp_path):
     out = tmp_path / "step_out"
-    resp, seen = container(data_dir=str(data), watch_dir=str(out))
+    resp, seen = container(out_dir=str(out))
     assert seen["workdir"] == str(out.resolve()) and out.is_dir(), "created, and the cwd"
-    assert resp["watch_dir"] == str(out.resolve()) and resp["watch_dir_created"] == str(out.resolve())
+    assert resp["out_dir"] == str(out.resolve())
 
 
-def test_the_frozen_image_runs_by_the_digest_its_record_pins(container, tmp_path, monkeypatch):
+def test_the_no_output_note_names_the_directory_the_command_ran_in(container, tmp_path):
+    resp, seen = container(out_dir=str(tmp_path / "o"))
+    assert seen["workdir"] in resp["note"]
+
+
+def test_the_frozen_image_runs_by_the_digest_its_record_pins(container, tmp_path):
     """A tag is a name: it can move, and the daemon has failed to resolve a short one for
-    an image it held. The step runs the content the record pins."""
-    resp, seen = container(data_dir=str(tmp_path))
-    assert seen["image"] == container.rec["image_digest"] and resp.get("success"), resp
+    an image it held. The command runs the content the record pins."""
+    resp, seen = container()
+    assert seen["image"] == DIGEST and resp.get("success"), resp
 
 
-def test_an_image_built_here_that_is_gone_is_named_and_never_pulled(container, tmp_path, monkeypatch):
+def test_an_image_built_here_that_is_gone_is_named_and_never_pulled(container, monkeypatch):
     calls = []
 
     def daemon(argv, **kw):
         calls.append(argv)
         return {"returncode": 1, "stdout": "", "stderr": "Error: No such image"}
     monkeypatch.setattr(m._docker, "_run", daemon)
-    resp, _ = container(data_dir=str(tmp_path))
-    assert (resp["outcome"], resp["code"]) == ("broke", "run_container.image_missing"), resp
-    assert "img:1" in resp["error"] and "freeze" in resp["remedy"]
+    resp, seen = container()
+    assert (resp["outcome"], resp["code"]) == ("broke", "command.image_missing"), resp
+    assert IMAGE in resp["error"] and "freeze" in resp["remedy"]
     assert all(argv[:2] != ["docker", "pull"] for argv in calls), "an image built here has no registry"
+    assert seen == {}, "nothing ran"
 
 
-def test_an_adopted_image_is_pulled_by_its_pinned_ref(container, tmp_path, monkeypatch):
+def test_an_adopted_image_is_pulled_by_its_pinned_ref(container, monkeypatch):
     pinned = "quay.io/biocontainers/samtools@sha256:" + "b" * 64
-    container.rec["image"] = pinned
     calls = []
 
     def daemon(argv, **kw):
         calls.append(argv)
         return {"returncode": 1 if argv[:3] == ["docker", "image", "inspect"] else 0, "stdout": "", "stderr": ""}
     monkeypatch.setattr(m._docker, "_run", daemon)
-    resp, seen = container(data_dir=str(tmp_path))
+    resp, seen = container(record={"image": pinned})
     assert ["docker", "pull", "--platform", "linux/amd64", pinned] in calls
     assert seen["image"] == pinned
 
@@ -195,25 +155,23 @@ def test_one_rule_names_the_frozen_image_everywhere_it_runs():
 
 def test_a_pruned_registry_image_is_pulled_by_its_pinned_ref(container, tmp_path, monkeypatch):
     pinned = "ghcr.io/lab/tool@sha256:" + "d" * 64
-    container.rec["image"] = "ghcr.io/lab/tool:1.2"
-    container.rec["image_by_digest"] = pinned
     calls = []
 
     def daemon(argv, **kw):
         calls.append(argv)
         return {"returncode": 1 if argv[:3] == ["docker", "image", "inspect"] else 0, "stdout": "", "stderr": ""}
     monkeypatch.setattr(m._docker, "_run", daemon)
-    resp, seen = container(data_dir=str(tmp_path))
+    resp, seen = container(record={"image": "ghcr.io/lab/tool:1.2", "image_by_digest": pinned})
     assert ["docker", "pull", "--platform", "linux/amd64", pinned] in calls and seen["image"] == pinned
 
 
 def test_a_missing_image_with_its_saved_archive_says_load_it_not_refreeze_it(container, tmp_path, monkeypatch):
-    """A new freeze makes a new digest and orphans every workflow sealed on this one;
-    the archive saved at freeze brings back the very image."""
+    """A new freeze makes a new digest, which no pipeline built on this one names; the
+    archive saved at freeze brings back the very image."""
     from agent.skills import freeze
     archive = tmp_path / "tool.tar"
     archive.write_bytes(b"x")
     monkeypatch.setattr(freeze, "tarball_path", lambda rec: str(archive))
     monkeypatch.setattr(m._docker, "_run", lambda argv, **kw: {"returncode": 1, "stdout": "", "stderr": "No such image"})
-    resp, _ = container(data_dir=str(tmp_path))
-    assert resp["code"] == "run_container.image_missing" and resp["remedy"].startswith(f"docker load -i {archive}")
+    resp, _ = container()
+    assert resp["code"] == "command.image_missing" and resp["remedy"] == f"docker load -i {archive} (the image as it was frozen)"

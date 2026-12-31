@@ -1,17 +1,12 @@
 """The typed-noun registry lint — the anti-drift guard for the typed-records program.
 
 `agent/skills/typed_nouns.py` declares which record nouns are construction-typed and
-how far (SHADOW: validate + log at the funnel; ENFORCED: the funnel raises, walk
-clauses retired). That table is only trustworthy if reality cannot drift away from it,
-in either direction:
+how far (SHADOW: validate + log at the funnel; ENFORCED: the funnel raises). That table
+is only trustworthy if reality cannot drift away from it:
 
-  * a walk clause DELETED while a noun claiming it is still SHADOW — coverage lost
-    with nothing standing in for it;
-  * a walk clause STILL PRESENT when every claimant is ENFORCED — two truths, the
-    duplicated-coverage state the program exists to end;
+  * a noun whose model does not exist — a type on paper;
   * an ENFORCED noun whose enforcement point doesn't resolve — a gate on paper;
-  * a funnel that stopped calling the shadow check — gate present in code, absent
-    in effect.
+  * a funnel that stopped calling the check — gate present in code, absent in effect.
 
 Each of those is a build failure here. The behavior tests at the bottom pin the two
 properties shadow mode promises: it never raises, and it logs what it saw.
@@ -22,17 +17,12 @@ import ast
 import inspect
 import json
 from importlib import import_module
-from pathlib import Path
 
 import pytest
 from pydantic import BaseModel
 
 from agent.models import core_data
-from agent.skills import pipeline_state, spec_writer, typed_nouns
-from agent.skills.invariants import REGISTRY as INVARIANT_REGISTRY
-
-SPEC_WRITER_SRC = Path(spec_writer.__file__).read_text()
-
+from agent.skills import pipeline_state, typed_nouns
 
 # ---------------------------------------------------------------------------
 # Registry integrity
@@ -84,49 +74,6 @@ def _resolve_dotted(path: str):
     return None
 
 
-def test_every_retired_id_is_a_registered_invariant():
-    for tn in typed_nouns.REGISTRY.values():
-        for vid in tn.retires:
-            prefix = vid.split(".", 1)[0]
-            assert prefix in INVARIANT_REGISTRY, (
-                f"'{tn.noun}' claims to retire '{vid}', whose invariant prefix "
-                f"'{prefix}' is not in the invariant registry"
-            )
-
-
-# ---------------------------------------------------------------------------
-# The two-direction retirement ratchet
-# ---------------------------------------------------------------------------
-
-def test_a_clause_is_not_deleted_while_a_claimant_noun_is_shadow():
-    """Deleting a walk clause before its noun is enforced is a coverage HOLE, not a
-    retirement — the type that was supposed to absorb the check isn't gating yet."""
-    for tn in typed_nouns.shadow_nouns():
-        for vid in tn.retires:
-            assert f'"{vid}"' in SPEC_WRITER_SRC, (
-                f"walk clause '{vid}' is gone from spec_writer, but '{tn.noun}' — "
-                f"a noun claiming it — is still SHADOW. Either the clause was "
-                f"deleted early (restore it) or the noun was enforced without "
-                f"updating this registry (flip its mode in the same change)."
-            )
-
-
-def test_a_fully_enforced_claim_leaves_no_clause_behind():
-    """Once EVERY claimant of a violation id is ENFORCED, the walk clause must be
-    deleted — enforced type + surviving walk clause is two truths about one shape,
-    and two readings of one field is how this codebase's defects start."""
-    all_ids = {vid for tn in typed_nouns.REGISTRY.values() for vid in tn.retires}
-    for vid in sorted(all_ids):
-        claimant_nouns = typed_nouns.claimants(vid)
-        assert claimant_nouns, vid
-        if all(tn.mode == typed_nouns.ENFORCED for tn in claimant_nouns):
-            assert f'"{vid}"' not in SPEC_WRITER_SRC, (
-                f"every noun claiming '{vid}' is ENFORCED, but the walk clause "
-                f"still emits it — retire the clause (and its tests) in the same "
-                f"change that flipped the last noun."
-            )
-
-
 # ---------------------------------------------------------------------------
 # The funnel is actually wired
 # ---------------------------------------------------------------------------
@@ -157,7 +104,7 @@ def test_the_draft_funnel_calls_the_typed_check():
 
 def test_shadow_mode_never_raises_and_logs_the_mismatch(tmp_path):
     garbage = {
-        "usage": {"description": "missing its command_template"},
+        "packages": [{"requested_version": "1.21"}],           # a package with no name
         "install_steps": "not even a list",
     }
     typed_nouns.check_draft(garbage, source="test:garbage")   # must not raise
@@ -165,13 +112,13 @@ def test_shadow_mode_never_raises_and_logs_the_mismatch(tmp_path):
     assert log.exists(), "shadow mode saw malformed records and logged nothing"
     entries = [json.loads(line) for line in log.read_text().splitlines()]
     nouns_logged = {e["noun"] for e in entries}
-    assert {"usage", "install_steps"} <= nouns_logged
+    assert {"packages", "install_steps"} <= nouns_logged
     for e in entries:
         assert e["errors"] and e["source"] == "test:garbage"
 
 
 def test_an_enforced_noun_raises_at_the_funnel():
-    """pipeline_steps is ENFORCED (Seam A): a malformed record REFUSES the write
+    """pipeline_steps is ENFORCED: a malformed record REFUSES the write
     instead of logging. The raise must carry the field so the producer can act
     on it — the gate is the guide."""
     with pytest.raises(typed_nouns.TypedNounViolation, match="command"):
@@ -222,11 +169,10 @@ def test_the_typed_check_is_silent_on_model_built_records():
 def test_a_write_through_the_store_is_refused_when_enforced(tmp_path):
     """End to end through the real funnel: a mutator that lands a malformed
     pipeline_step is REFUSED (the write never reaches disk), and a well-formed
-    one still lands. This is the write-side half of assert-at-both-ends; the
-    serve-side half is WorkflowSpec.model_validate at seal."""
+    one still lands."""
     from workflow_records import pipeline_step
     store = pipeline_state.PipelineState(config={})
-    store.start("enforce_probe", "typed-records seam A funnel test")
+    store.start("enforce_probe", "typed-records funnel test")
     with pytest.raises(typed_nouns.TypedNounViolation, match="command"):
         store.add_step("enforce_probe", {"step": 1, "tool": "samtools"})
     draft = store.get_draft("enforce_probe")

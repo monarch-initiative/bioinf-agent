@@ -2,7 +2,7 @@
 
 A corpus pass put 633 KB of tool results into the agent's context, most of it bulk
 the agent never reads: evidence banners and checked coverage clauses in a freeze
-result, a step's full stderr, nanopore fields that are null on every short-read
+result, a command's full stderr, nanopore fields that are null on every short-read
 dataset. These pin the cuts and, more importantly, that the record is untouched.
 """
 from __future__ import annotations
@@ -10,7 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import agent.mcp_server as ms
-from agent.mcp_tools import freeze_tools, run_tools
+from agent.mcp_tools import freeze_tools
 from agent.skills import resources
 
 
@@ -39,21 +39,13 @@ def test_a_short_banner_is_left_alone():
     assert v["banner"] == "Version: 1.4-r122"
 
 
-def test_a_missing_watch_dir_is_created_for_the_step(tmp_path):
-    target = tmp_path / "out" / "deeper"
-    assert run_tools._ensure_watch_dir(str(target)) is True
-    assert target.is_dir()
-    assert run_tools._ensure_watch_dir(str(target)) is False
-    assert run_tools._ensure_watch_dir("") is False
-
-
-def test_long_step_output_goes_to_the_step_log(tmp_path, monkeypatch):
+def test_long_command_output_goes_to_the_command_log(tmp_path, monkeypatch):
     from agent.skills import workspace
     monkeypatch.setattr(workspace, "scratch_dir", lambda *parts: Path(tmp_path, *parts).mkdir(parents=True, exist_ok=True) or Path(tmp_path, *parts))
     out = ms._shrink_stdio_for_response({"stdout": "", "stderr": "x" * 9000, "command": "c", "returncode": 0},
-                                        label="step.p1", log_subdir="step_logs")
+                                        label="command.rnaseq_cli", log_subdir="command_logs")
     assert "TRUNCATED" in out["stderr"]
-    assert Path(out["log_path"]).parent.name == "step_logs"
+    assert Path(out["log_path"]).parent.name == "command_logs"
     assert Path(out["log_path"]).read_text().count("x") == 9000
 
 

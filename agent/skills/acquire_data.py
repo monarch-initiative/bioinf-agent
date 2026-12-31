@@ -12,7 +12,7 @@ reference data to where it needs to live." Two loci:
                      Submit-and-document: a multi-hour gnomAD/VEP-cache download
                      would blow the agent's ~10-min stream watchdog, so we return
                      the job_id + a manifest immediately; the caller polls with
-                     cluster_job_status and seals once it's done.
+                     cluster_job_status.
 
 Why a plain shell/SLURM script (NOT the nextflow+apptainer workflow renderer):
 a download needs `wget`/`curl`, not the tool's container (which may not even
@@ -23,21 +23,10 @@ sha256 sidecar. Resumability is two-layered: `wget -c` / `curl -C -` inside the
 script (survives a walltime kill) AND the script is idempotent, so a re-submit
 just picks up where it left off.
 
-The seal side (locus-aware):
-  - `_refresh_reference_databases` (workflow_tools) ssh-derives available /
-    size_bytes / sha256 for cluster entries from the cluster, at seal.
-  - I5 (`spec_writer._check_reference_database_availability`) verifies a cluster
-    entry over ssh (existence + non-empty) instead of a local re-hash — the same
-    "trust an on-cluster observation, not a local one" move the C2 .sif
-    round-trip uses. A cluster DB that isn't actually there fails the seal.
-
-The reference_databases[] record stores the CLUSTER path in `local_path` (so the
-I8 composition walk's path/basename match works unchanged) plus `locus:
-"cluster"` + `compute_env` so the seal side knows to verify over ssh.
 """
 from __future__ import annotations
 
-import posixpath
+import json
 import re
 import shlex
 import subprocess
@@ -59,7 +48,7 @@ _LAUNCHER_NAME = "launcher.sh"
 # hours; a walltime kill just resumes on re-submit), minimal cpu/mem (I/O-bound).
 _DEFAULT_DL_SLURM = {"time": "1-00:00:00", "mem": "4g"}
 
-# ssh probe timeout for the seal-side cluster verification.
+# ssh probe timeout for a path check at the cluster.
 _PROBE_TIMEOUT = 120
 
 
@@ -150,6 +139,20 @@ def _send(env: dict, compute_env: str, src: Path, acq_dir: str, access_path: Opt
 # The simple SLURM download-script renderer
 # ---------------------------------------------------------------------------
 
+#: Beside a downloaded reference: `{name, version, url, description}` as the download was asked for.
+SOURCE_RECORD_SUFFIX = ".source.json"
+
+
+def source_record_line(path: str, *, name: str, url: str, version: str = "", description: str = "") -> str:
+    """The shell line that writes a download's source record beside `path`: where the
+    bytes came from, as the download was asked for (a version nobody gave is `unknown`).
+    It is the last link of a download, on this machine and in a cluster's job script
+    alike, so the record is there only for a download that finished."""
+    source = json.dumps({"name": name, "version": version or "unknown", "url": url,
+                         "description": description or None}, sort_keys=True)
+    return f"printf '%s\\n' {shlex.quote(source)} > {shlex.quote(path + SOURCE_RECORD_SUFFIX)}"
+
+
 def acquired_marker(name: str) -> str:
     """The file an acquisition job writes in its directory as its LAST act, and
     only when it succeeded (each run removes it first). A directory that exists
@@ -158,16 +161,19 @@ def acquired_marker(name: str) -> str:
 
 
 def render_download_script(*, name: str, url: str, dest_filename: str,
-                           extract: bool, slurm_v: dict, email: str) -> str:
+                           extract: bool, slurm_v: dict, email: str,
+                           version: str = "", description: str = "") -> str:
     """Render the resumable SLURM download script as a string. Pure: strings in,
     string out (filesystem writes + sbatch live in acquire_to_cluster).
 
     The script cd's into $SLURM_SUBMIT_DIR (the acquisition dir the launcher was
     uploaded into — see the SLURM $0-staging trap handled the same way in
     workflow_render), fetches `url` resumably, writes a `<dest>.source.sha256`
-    sidecar (the reproducibility anchor — the bytes the URL served), and, when
-    `extract`, unpacks a .zip/.tar.gz/.tar in place. Every value is validated by
-    the caller before it reaches here."""
+    sidecar (the reproducibility anchor — the bytes the URL served), when
+    `extract` unpacks a .zip/.tar.gz/.tar in place, and last writes
+    `<dest>.source.json` (`source_record_line`: the name, version and URL, beside
+    the file on the cluster as beside one downloaded to this machine). Every value
+    is validated by the caller before it reaches here."""
     q_url = shlex.quote(url)
     q_dest = shlex.quote(dest_filename)
     sidecar = f"{dest_filename}.source.sha256"
@@ -218,6 +224,7 @@ def render_download_script(*, name: str, url: str, dest_filename: str,
         f"{fetch}"
         f"{hasher}"
         f"{extract_block}"
+        f"{source_record_line(dest_filename, name=name, url=url, version=version, description=description)}\n"
         f"touch {acquired_marker(name)}\n"
         f'echo "acquire_{name}: DONE"\n'
     )
@@ -334,17 +341,36 @@ def render_recipe_runner_script(*, name: str, recipe_filename: str,
 
 
 def render_image_recipe(*, command: str, sif: str, env_name: str, digest: str,
-                        apptainer_module: str) -> str:
-    """The recipe for a tool whose data step lives inside its own image: run `command`
-    in the staged .sif with the image's own environment (never the node's), in the
-    acquisition directory, which the image sees at the same path."""
+                        apptainer_module: str, common_data: str) -> str:
+    """The recipe for a step that runs inside a frozen image: run `command` in the staged
+    .sif with the image's own environment (never the node's), in the acquisition
+    directory. Of the cluster's files the image sees two parts, each at its own path:
+    the acquisition directory, which it writes, and the env's common-data zone
+    `common_data`, read-only, so a command reads a reference where a download put it (the
+    FASTA an index is built from) and changes no bundle but its own."""
     load = f"module load {apptainer_module}\n" if apptainer_module else ""
+    zone = shlex.quote(f"{common_data}:{common_data}:ro")
     return (f"#!/usr/bin/env bash\n"
             f"# Runs one command inside the frozen image {env_name} ({digest}), from its staged .sif.\n"
+            f"# The image sees this directory, and the common-data zone around it read-only.\n"
             f"set -euo pipefail\n"
             f"{load}"
-            f'apptainer exec --cleanenv --bind "$PWD" --pwd "$PWD" {shlex.quote(sif)} '
+            f'apptainer exec --cleanenv --bind {zone} --bind "$PWD" --pwd "$PWD" {shlex.quote(sif)} '
             f'bash -c {shlex.quote(command)}\n')
+
+
+def _unseen_by_image(command: str, access: Mapping, env: Mapping, compute_env: str, common_root: str) -> list[str]:
+    """The paths `command` names that a step inside an image cannot see on `compute_env`:
+    those under the env's scratch, container or pipelines zone, or under a directory a
+    project is granted there. A path under the common-data zone is seen (the bundle
+    directory is in it), and any other path is the image's own."""
+    from agent.skills.pipeline_description import paths_under
+    roots = [str((zone(dict(env)) or {}).get("path") or "") for zone in (
+        compute_access.get_agent_scratch_target, compute_access.get_container_upload_target,
+        compute_access.get_agent_pipelines_target)]
+    roots += [str(d.get("path") or "") for project in access.get("projects") or []
+              for d in compute_access.get_project_directories(project, compute_env)]
+    return [p for p in paths_under(command, roots) if not transfer._under(common_root, p)]
 
 
 # ---------------------------------------------------------------------------
@@ -354,13 +380,11 @@ def render_image_recipe(*, command: str, sif: str, env_name: str, digest: str,
 def acquire_to_cluster(*, name: str, url: str, compute_env: str,
                        remote_dir: str = "", slurm: Optional[Mapping] = None,
                        version: str = "", description: str = "",
-                       extract: bool = True, pipeline_id: str = "",
-                       access_path: Optional[str] = None,
-                       _pipeline_state=None) -> dict:
-    """Render + upload + sbatch a resumable download job on `compute_env`; record
-    a cluster-locus reference_databases entry. Submit-and-document — returns the
-    job_id immediately (the download runs for as long as it takes; poll with
-    cluster_job_status, seal once COMPLETED).
+                       extract: bool = True,
+                       access_path: Optional[str] = None) -> dict:
+    """Render + upload + sbatch a resumable download job on `compute_env`.
+    Submit-and-document — returns the job_id immediately (the download runs for as
+    long as it takes; poll with cluster_job_status).
 
     Lands in the env's common_data zone by default (`<common_data>/<name>/`), the
     designated shared-reference zone. `remote_dir` overrides but MUST stay under
@@ -372,10 +396,6 @@ def acquire_to_cluster(*, name: str, url: str, compute_env: str,
                   f"— it becomes a path component under common_data")
     if not (url or "").strip():
         return refused("acquire.no_url", error="url is required")
-
-    if _pipeline_state is None:
-        from agent import mcp_server as _ms
-        _pipeline_state = _ms._pipeline_state
 
     # ─── Resolve env + common_data zone ────────────────────────────────
     try:
@@ -431,7 +451,8 @@ def acquire_to_cluster(*, name: str, url: str, compute_env: str,
     try:
         script = render_download_script(
             name=name, url=url, dest_filename=dest_filename,
-            extract=extract, slurm_v=slurm_v, email=email)
+            extract=extract, slurm_v=slurm_v, email=email,
+            version=version, description=description)
     except ValueError as e:
         return refused("acquire.render_failed", error=f"script render failed: {e}")
     import tempfile
@@ -453,32 +474,6 @@ def acquire_to_cluster(*, name: str, url: str, compute_env: str,
         return {**sb, "acq_dir": acq_dir}
     job_id = sb["job_id"]
 
-    # ─── Record the cluster-locus reference_databases entry ────────────
-    rdb = {
-        "name":        name,
-        "version":     version or "unknown",
-        "source_url":  url,
-        "local_path":  db_path,       # the CLUSTER path (I8 walks this field)
-        "locus":       "cluster",
-        "compute_env": compute_env,
-        "available":   False,          # ssh-derived at seal (_refresh)
-        "description": description or None,
-    }
-    merged_into = None
-    if pipeline_id:
-        draft = _pipeline_state.get_draft(pipeline_id) or {}
-        existing = list(draft.get("reference_databases") or [])
-        replaced = False
-        for i, e in enumerate(existing):
-            if isinstance(e, dict) and e.get("name") == name:
-                existing[i] = {**e, **{k: v for k, v in rdb.items() if v is not None}}
-                replaced = True
-                break
-        if not replaced:
-            existing.append({k: v for k, v in rdb.items() if v is not None})
-        _pipeline_state.patch(pipeline_id, {"reference_databases": existing})
-        merged_into = pipeline_id
-
     # ─── Submit-and-document: a findable manifest for the download job ──
     manifest = {
         "kind":          "reference_data_acquisition",
@@ -488,6 +483,8 @@ def acquire_to_cluster(*, name: str, url: str, compute_env: str,
         "acq_dir":       acq_dir,
         "db_path":       db_path,
         "source_url":    url,
+        "version":       version or "unknown",
+        **({"description": description} if description else {}),
         "sidecar":       f"{acq_dir}/{dest_filename}.source.sha256",
         "extract":       extract,
         "slurm":         slurm_v,
@@ -495,7 +492,7 @@ def acquire_to_cluster(*, name: str, url: str, compute_env: str,
         "host":          env.get("host"),
         "follow_up": {
             "poll":  f"cluster_job_status(project, {compute_env!r}, job_id={job_id!r})",
-            "then":  "once COMPLETED, seal_workflow verifies the DB over ssh (I5)",
+            "then":  "once COMPLETED, the data is at db_path on the cluster",
         },
     }
     manifest_path = submit_workflow._write_submission_manifest(
@@ -510,13 +507,10 @@ def acquire_to_cluster(*, name: str, url: str, compute_env: str,
         acq_dir=acq_dir,
         db_path=db_path,
         source_url=url,
-        reference_database_recorded=(merged_into is not None),
-        pipeline_id=merged_into,
         manifest_path=manifest_path,
         note=(f"Download job {job_id} submitted on {compute_env}. It runs on a "
               f"compute node (head node stays clean) and resumes on re-submit. "
-              f"Poll cluster_job_status; the reference DB will be verified over "
-              f"ssh at seal (I5) — seal only once the job COMPLETES."))
+              f"Poll cluster_job_status; the data is at db_path once the job COMPLETES."))
 
 
 def acquire_via_recipe(*, name: str, recipe_local_path: str = "", compute_env: str,
@@ -524,20 +518,19 @@ def acquire_via_recipe(*, name: str, recipe_local_path: str = "", compute_env: s
                        versions: Optional[list] = None, remote_dir: str = "",
                        slurm: Optional[Mapping] = None,
                        mask_tools: tuple = ("tmux",), bundle_version: str = "",
-                       description: str = "", pipeline_id: str = "",
+                       description: str = "",
                        access_path: Optional[str] = None,
-                       _pipeline_state=None, _env_cache=None) -> dict:
+                       _env_cache=None) -> dict:
     """Run a TOOL'S OWN data-acquisition recipe on `compute_env` (head-node-safe,
     on a compute node) into the env's common_data zone, capturing sha256 + version
     provenance. The generalization of "the tool ships a gather_files.sh — use it,
     don't re-invent it": we upload the tool's recipe verbatim, wrap it in a SLURM
     runner that forces its non-interactive path + hashes every produced file, and
-    record ONE cluster-locus reference_databases entry for the whole bundle dir
-    plus a per-file `files[]` version manifest (agent-read from the recipe/docs —
-    the reproducibility + citation record, per the reference-data-versioning rule).
+    write the per-file `files[]` version manifest (agent-read from the recipe/docs —
+    the reproducibility + citation record) into the submission manifest.
 
     Submit-and-document: returns the job_id immediately (a full reference bundle is
-    tens of GB / hours). Poll cluster_job_status; seal verifies the dir over ssh.
+    tens of GB / hours). Poll cluster_job_status.
 
     `versions` = [{filename, url, version, note?}] — the FINAL produced filenames
     (post-decompression/rename) mapped to their versions. `mask_tools` hides
@@ -561,10 +554,6 @@ def acquire_via_recipe(*, name: str, recipe_local_path: str = "", compute_env: s
             return refused("acquire.recipe_missing",
                 error=f"recipe_local_path {recipe_local_path!r} is not a file — pass the "
                       f"tool's own acquisition script (e.g. its large_files/gather_files.sh)")
-
-    if _pipeline_state is None:
-        from agent import mcp_server as _ms
-        _pipeline_state = _ms._pipeline_state
 
     # ─── Resolve env + common_data zone ────────────────────────────────
     try:
@@ -606,6 +595,14 @@ def acquire_via_recipe(*, name: str, recipe_local_path: str = "", compute_env: s
             return refused("acquire.no_container_zone",
                 error=f"compute_env {compute_env!r} declares no container_upload_target, so it "
                       f"holds no staged .sif to run in")
+        unseen = _unseen_by_image(command, access, env, compute_env, common_root)
+        if unseen:
+            return refused("acquire.command_names_unseen_path", acq_dir=acq_dir, paths=unseen[:5],
+                error=f"the command names {unseen[:3]}, which a step inside an image cannot see on "
+                      f"{compute_env}: the image sees its bundle directory {acq_dir} and, read-only, the "
+                      f"common-data zone {common_root}",
+                remedy=f"put the file under {common_root} first (upload it there, or "
+                       f"download_reference_database(…, compute_env={compute_env!r})), then name it by that path")
         sif = stage_apptainer.sif_remote_path(env, record, freeze_request_key)
         staged = stage_apptainer._remote_sif_exists(env, sif)
         if staged is None:
@@ -627,7 +624,7 @@ def acquire_via_recipe(*, name: str, recipe_local_path: str = "", compute_env: s
         env_name = record.get("name") or freeze_request_key.split("|", 1)[0]
         recipe_filename = "run_in_image.sh"
         recipe_text = render_image_recipe(command=command, sif=sif, env_name=env_name, digest=digest,
-                                          apptainer_module=module)
+                                          apptainer_module=module, common_data=common_root)
         image = {"request_key": freeze_request_key, "env": env_name, "digest": digest, "command": command}
         description = description or f"Reference data produced by `{command}` inside {env_name} ({digest})"
         bundle_version = bundle_version or f"image:{env_name}@{digest}"
@@ -675,40 +672,10 @@ def acquire_via_recipe(*, name: str, recipe_local_path: str = "", compute_env: s
         return {**sb, "acq_dir": acq_dir}
     job_id = sb["job_id"]
 
-    # ─── Record ONE cluster-locus reference_databases entry for the bundle ──
     files_manifest = [
         {k: v for k, v in (f or {}).items() if v is not None}
         for f in (versions or []) if isinstance(f, dict)
     ]
-    rdb = {
-        "name":         name,
-        # A bundle spans many source versions; the truthful per-file versions live
-        # in files[]. The entry-level version is the recipe identity + date floor.
-        "version":      bundle_version or f"recipe:{recipe_filename}@{datetime.now(timezone.utc).date().isoformat()}",
-        "source_url":   None,           # multi-source; per-file urls live in files[]
-        "local_path":   acq_dir,        # the dir the tool consumes (I8 walks this)
-        "locus":        "cluster",
-        "compute_env":  compute_env,
-        "available":    False,          # ssh-derived at seal (_refresh)
-        "description":  description or f"Reference bundle produced by {recipe_filename}",
-        "recipe":       recipe_filename,
-        "recipe_sha256": recipe_sha256,
-        "files":        files_manifest,  # per-file version manifest (extra=allow)
-    }
-    merged_into = None
-    if pipeline_id:
-        draft = _pipeline_state.get_draft(pipeline_id) or {}
-        existing = list(draft.get("reference_databases") or [])
-        replaced = False
-        for i, e in enumerate(existing):
-            if isinstance(e, dict) and e.get("name") == name:
-                existing[i] = {**e, **{k: v for k, v in rdb.items() if v is not None}}
-                replaced = True
-                break
-        if not replaced:
-            existing.append({k: v for k, v in rdb.items() if v is not None})
-        _pipeline_state.patch(pipeline_id, {"reference_databases": existing})
-        merged_into = pipeline_id
 
     # ─── Submit-and-document manifest (findable, carries the version record) ──
     manifest = {
@@ -719,6 +686,10 @@ def acquire_via_recipe(*, name: str, recipe_local_path: str = "", compute_env: s
         "acq_dir":       acq_dir,
         "recipe":        recipe_filename,
         "recipe_sha256": recipe_sha256,
+        # A bundle spans many source versions; the truthful per-file versions are in
+        # files[]. The bundle's own version is the recipe's identity and the date.
+        "version":       bundle_version or f"recipe:{recipe_filename}@{datetime.now(timezone.utc).date().isoformat()}",
+        **({"description": description} if description else {}),
         "masked_tools":  list(mask_tools or ()),
         **({"image": image} if image else {}),
         "files":         files_manifest,
@@ -727,8 +698,7 @@ def acquire_via_recipe(*, name: str, recipe_local_path: str = "", compute_env: s
         "host":          env.get("host"),
         "follow_up": {
             "poll":  f"cluster_job_status(project, {compute_env!r}, job_id={job_id!r})",
-            "then":  "once COMPLETED, seal verifies the bundle dir over ssh (I5); "
-                     "per-file sha256 sidecars land next to each produced file",
+            "then":  "once COMPLETED, a sha256 sidecar is beside each produced file",
         },
     }
     manifest_path = submit_workflow._write_submission_manifest(
@@ -744,44 +714,35 @@ def acquire_via_recipe(*, name: str, recipe_local_path: str = "", compute_env: s
         recipe=recipe_filename,
         recipe_sha256=recipe_sha256,
         files=files_manifest,
-        reference_database_recorded=(merged_into is not None),
-        pipeline_id=merged_into,
         manifest_path=manifest_path,
         **({"image": image} if image else {}),
         note=(f"Recipe {recipe_filename} submitted as job {job_id} on {compute_env}. "
               + (f"It runs `{image['command']}` inside {image['env']} ({image['digest']})"
                  if image else "It runs the tool's OWN acquisition script")
               + f" on a compute node into {acq_dir}, then hashes every produced file. Poll "
-                f"cluster_job_status; seal once COMPLETE (the bundle dir is ssh-verified at seal, I5)."))
+                f"cluster_job_status."))
 
 
 # ---------------------------------------------------------------------------
-# Seal-side: probe + verify a cluster-resident reference DB over ssh
+# Probe a path on the cluster over ssh
 # ---------------------------------------------------------------------------
 
-def _probe_cluster_path(env: dict, path: str, *, marker: str = "",
-                        timeout: int = _PROBE_TIMEOUT) -> dict:
-    """ONE ssh hop that reports {exists, size_bytes, sha256, complete} for a cluster
-    path (file OR directory). size via `du -sb`; sha256 read from a
-    `<path>.source.sha256` sidecar if present (the reproducibility anchor written by
-    the download job); `complete` when `marker` (an acquisition's completion file) is
-    in the path's directory, or in the path itself when it is one.
+def _probe_cluster_path(env: dict, path: str, *, timeout: int = _PROBE_TIMEOUT) -> dict:
+    """ONE ssh hop that reports {exists, is_dir, size_bytes, sha256} for a cluster path.
+    A file's size via `du -sbD` (of the file a link leads to, not of the link); a
+    directory states `is_dir` and no size (its tree is not
+    walked on the login node). sha256 read from a `<path>.source.sha256` sidecar if
+    present (the reproducibility anchor written by the download job).
     Returns {"error": ...} if the ssh itself fails (session down / unreachable)."""
     from agent.skills.snapshot import _SEEN_FN, _login_shell, _ssh_argv, _ssh_failure_hint
     q = shlex.quote(path)
     q_side = shlex.quote(f"{path}.source.sha256")
-    done = ""
-    if marker:
-        q_in, q_beside = (shlex.quote(f"{path.rstrip('/')}/{marker}"),
-                          shlex.quote(f"{posixpath.dirname(path.rstrip('/'))}/{marker}"))
-        done = f"; if seen {q_in} || seen {q_beside}; then echo DONE=1; fi"
     # Emit tagged lines so a MOTD banner can't confuse the parse.
     body = (
         _SEEN_FN + f"if seen {q}; then echo EXISTS=1; else echo EXISTS=0; fi; "
-        f"if [ -e {q} ]; then du -sb {q} 2>/dev/null | cut -f1 | "
+        f"if [ -d {q} ]; then echo DIR=1; elif [ -e {q} ]; then du -sbD {q} 2>/dev/null | cut -f1 | "
         f"sed \"s/^/SIZE=/\"; fi; "
         f"if seen {q_side}; then head -n1 {q_side} | sed \"s/^/SHA=/\"; fi"
-        f"{done}"
     )
     probe = _login_shell(body)
     argv = _ssh_argv(env, probe)
@@ -801,6 +762,7 @@ def _probe_cluster_path(env: dict, path: str, *, marker: str = "",
     size_bytes: Optional[int] = None
     sha256: Optional[str] = None
     lines = [ln.strip() for ln in (res.stdout or "").splitlines()]
+    is_dir = "DIR=1" in lines
     for line in lines:
         if line.startswith("EXISTS="):
             exists = line.endswith("1")
@@ -813,146 +775,4 @@ def _probe_cluster_path(env: dict, path: str, *, marker: str = "",
             tok = line[len("SHA="):].strip()
             if len(tok) == 64 and all(c in "0123456789abcdef" for c in tok.lower()):
                 sha256 = tok.lower()
-    out = {"exists": exists, "size_bytes": size_bytes, "sha256": sha256}
-    if marker:
-        out["complete"] = "DONE=1" in lines
-    return out
-
-
-def _resolve_env_for_rdb(rdb: dict, access_path: Optional[str]):
-    """Load the compute env named on a cluster-locus reference DB entry. Returns
-    (env, None) or (None, error_str)."""
-    env_name = rdb.get("compute_env")
-    if not env_name:
-        return None, "cluster reference DB entry has no compute_env recorded"
-    try:
-        access = compute_access.load_access(
-            Path(access_path) if access_path else None)
-        return compute_access.get_compute_env(env_name, access), None
-    except (compute_access.ConfigError, FileNotFoundError, KeyError, ValueError) as e:
-        return None, f"{type(e).__name__}: {e}"
-
-
-def refresh_cluster_reference_db(rdb: dict, *,
-                                 access_path: Optional[str] = None) -> dict:
-    """Seal-time provenance refresh for a cluster-locus DB: ssh-derive available /
-    size_bytes / sha256 from the cluster (mirrors the local sidecar refresh, over
-    ssh). Best-effort — on an ssh failure the recorded values are left as-is (I5
-    is the hard gate; this only enriches provenance). Returns a NEW dict."""
-    out = dict(rdb)
-    env, err = _resolve_env_for_rdb(rdb, access_path)
-    if err or env is None:
-        return out
-    probe = _probe_cluster_path(env, rdb.get("local_path") or "")
-    if "error" in probe:
-        return out
-    out["available"] = bool(probe.get("exists"))
-    if probe.get("size_bytes") is not None:
-        out["size_bytes"] = probe["size_bytes"]
-    # FILL AN ABSENT ANCHOR; NEVER OVERWRITE A RECORDED ONE.
-    #
-    # Seal calls this refresh (workflow_tools._refresh_reference_databases) to build the
-    # artifact's reference_databases and then immediately re-validates the artifact, so
-    # an overwrite would replace the RECORDED anchor with the JUST-OBSERVED value and
-    # the check that follows would compare a value against itself — laundering, not
-    # enrichment: a DB whose bytes had genuinely changed would produce perfect agreement.
-    #
-    # An anchor is a claim made at record time about what the bytes WERE. An observation
-    # is what they are NOW. A producer that overwrites the first with the second destroys
-    # the only thing the comparison could have been between.
-    if probe.get("sha256") and not out.get("sha256"):
-        out["sha256"] = probe["sha256"]
-    return out
-
-
-def check_cluster_reference_db(rdb: dict, *,
-                               access_path: Optional[str] = None) -> list[dict]:
-    """I5 for a cluster-locus reference DB: verify it exists, is non-empty, and still
-    matches its recorded content anchor ON THE CLUSTER (ssh), the same 'observe at the
-    locus' posture as the C2 .sif round-trip. A cluster DB that isn't there — or can't
-    be verified because the env is unreachable — fails the seal. Returns violation dicts.
-
-    THE CONTENT COMPARISON IS LOAD-BEARING: exists + non-empty alone is not I5.
-    Skipping `probe["sha256"]` would leave every advertised hash check unperformed
-    and seal every cluster DB on existence alone.
-
-    NO NEW SSH. `_probe_cluster_path` already reads the `<path>.source.sha256`
-    sidecar on the same hop and hands it back; only that already-returned field is
-    read here.
-
-    WHEN THERE IS NO ANCHOR TO COMPARE (no recorded sha256, or no sidecar on the
-    cluster) this emits nothing, and it deliberately does NOT invent a second way of
-    saying so. `data_pins` already answers "were these the bytes it was sealed against?"
-    at production time, keyed on the path the run actually bound; a parallel disclosure
-    here would be two answers to one question, which is the drift this codebase keeps
-    paying for. Absent anchor ⇒ the record's own `sha256: null` is the disclosure."""
-    name = rdb.get("name") or "reference_database"
-    path = rdb.get("local_path")
-    where = f"reference_databases[name={rdb.get('name')}]"
-    if not path:
-        return []   # nothing to verify (unused declaration)
-
-    env, err = _resolve_env_for_rdb(rdb, access_path)
-    if err or env is None:
-        return [{
-            "invariant": "I5.reference_database_unverifiable",
-            "message":   f"cluster reference_database '{name}' cannot be verified: {err}",
-            "where":     where, "path": path,
-        }]
-    probe = _probe_cluster_path(env, path, marker=acquired_marker(name))
-    if "error" in probe:
-        return [{
-            "invariant": "I5.reference_database_unverifiable",
-            "message":   f"cluster reference_database '{name}' could not be verified on "
-                         f"{rdb.get('compute_env')!r}: {probe['error']} — a seal cannot "
-                         f"claim a cluster dependency it cannot observe (is `ssh` open?)",
-            "where":     where, "path": path,
-            **({"hint": probe["hint"]} if "hint" in probe else {}),
-        }]
-    if not probe.get("exists"):
-        return [{
-            "invariant": "I5.reference_database_missing",
-            "message":   f"cluster reference_database '{name}' does not exist on "
-                         f"{rdb.get('compute_env')!r} at {path} — the download job may "
-                         f"not have completed yet (poll cluster_job_status before sealing)",
-            "where":     where, "path": path,
-        }]
-    if probe.get("size_bytes") == 0:
-        return [{
-            "invariant": "I5.reference_database_empty",
-            "message":   f"cluster reference_database '{name}' exists on "
-                         f"{rdb.get('compute_env')!r} but is empty at {path} "
-                         f"(partial/failed download?)",
-            "where":     where, "path": path,
-        }]
-    if not probe.get("complete"):
-        # A cluster reference is only ever made by an acquisition job (a download or
-        # the tool's recipe), and that job writes its marker last, on success.
-        return [{
-            "invariant": "I5.reference_database_incomplete",
-            "message":   f"cluster reference_database '{name}' is at {path} on "
-                         f"{rdb.get('compute_env')!r}, but the job that fetched it has not "
-                         f"reported finishing (no {acquired_marker(name)} beside it): it is "
-                         f"still running, or it died midway and what is there is partial. "
-                         f"Check cluster_job_status; to resume, call "
-                         f"{'acquire_reference_via_recipe' if rdb.get('recipe') else 'download_reference_database'}"
-                         f"(name={name!r}, …) again with the arguments it was submitted with: it "
-                         f"finds its own job script there and runs it again.",
-            "where":     where, "path": path,
-        }]
-    recorded = str(rdb.get("sha256") or "").strip().lower()
-    observed = str(probe.get("sha256") or "").strip().lower()
-    if recorded and observed and recorded != observed:
-        return [{
-            "invariant": "I5.reference_database_mutated",
-            "message":   f"cluster reference_database '{name}' on "
-                         f"{rdb.get('compute_env')!r} no longer matches the content it was "
-                         f"recorded with: {path}.source.sha256 reads {observed[:12]}…, the "
-                         f"spec pins {recorded[:12]}…. The bytes at that path changed since "
-                         f"this workflow was validated, so re-runs would not reproduce it — "
-                         f"re-validate against the current reference, or restore the pinned "
-                         f"one, before sealing.",
-            "where":     where, "path": path,
-            "recorded_sha256": recorded, "observed_sha256": observed,
-        }]
-    return []
+    return {"exists": exists, "is_dir": is_dir, "size_bytes": size_bytes, "sha256": sha256}

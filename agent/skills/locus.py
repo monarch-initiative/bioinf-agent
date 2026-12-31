@@ -6,7 +6,7 @@ The container-native contract is "validated == shipped": we re-run each tool's
 evidence in the exact image we ship. That pass/fail signal is SOUND under CPU
 emulation — qemu and Rosetta are faithful x86 emulators, so a tool that runs proves
 it runs on amd64, and a tool that's broken on amd64 fails under emulation too. What
-emulation gets WRONG is timing/resource measurement (the Layer-2 I7 numbers) and
+emulation gets WRONG is timing/resource measurement (wall time, peak memory, CPU) and
 the slow-vs-hung distinction (the numba-import-300s false timeout). So the single
 honesty-load-bearing distinction is NATIVE vs EMULATED — not which emulator.
 
@@ -259,9 +259,9 @@ def daemon_is_remote() -> bool:
     """Is the active Docker daemon REMOTE (DOCKER_HOST=ssh://… or tcp://…)? The build
     + in-image validation path is daemon-agnostic — point DOCKER_HOST at a native
     amd64 host and freeze() builds + validates natively (locus=native) with no code
-    change. The one caveat is Layer-2 run_step_in_container, which bind-mounts LOCAL
-    test data: a remote daemon can't see local paths, so that path needs the daemon
-    local (or the data on the remote host)."""
+    change. The one caveat is a run on local data (run_command, the pipeline proof),
+    which bind-mounts LOCAL paths: a remote daemon can't see local paths, so that
+    path needs the daemon local (or the data on the remote host)."""
     import os
     return os.environ.get("DOCKER_HOST", "").strip().startswith(("ssh://", "tcp://"))
 
@@ -311,11 +311,12 @@ def _emulation_advisory(emulator: str) -> str:
     # notably heavy compute-at-import like scipy.stats (measured ~100x slower under
     # Rosetta than native arm64) — can be pathologically slow. So a slow or
     # timed-out validation under emulation is INCONCLUSIVE, not a failure: the tool
-    # may be perfectly healthy on the native ship arch. I7 timings aren't real here.
+    # may be perfectly healthy on the native ship arch. Resource timings aren't real here.
     caveat = (" Most work runs near-native, but some operations (e.g. heavy scientific "
               "imports such as scipy.stats) can be far slower than native — a slow or "
-              "timed-out validation under emulation is INCONCLUSIVE, not a failure. I7 "
-              "resource numbers are not authoritative. For authoritative native validation, "
+              "timed-out validation under emulation is INCONCLUSIVE, not a failure. "
+              "Resource numbers measured here (wall time, peak memory, CPU) are not "
+              "authoritative. For authoritative native validation, "
               "point Docker at a native amd64 host (export DOCKER_HOST=ssh://user@amd64-host); "
               "the build + in-image validation path is daemon-agnostic, so freeze() then "
               "reports locus=native with no other change.")
@@ -341,7 +342,7 @@ def detect_locus(platform: str = "linux/amd64") -> dict[str, Any]:
       daemon_arch      : the daemon's arch ("" if unqueryable)
       target_arch      : the requested arch
       daemon_location  : "local" | "remote" (DOCKER_HOST ssh://|tcp://)
-      i7_authoritative : True ONLY when native — the gate for trusting I7 timings
+      i7_authoritative : True ONLY when native — the gate for trusting resource timings
       emulator         : "none" | "rosetta" | "qemu" | "unknown"
       advisory         : an actionable one-liner ("" when native)
     """

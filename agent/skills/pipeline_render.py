@@ -1,26 +1,28 @@
 """
 pipeline_render — the pipeline DIRECTORY: one record, one way to run it, written once.
 
-`render_pipeline_files(record, env=)` is pure: it renders the Nextflow files (`main.nf`,
+`render_pipeline_files(record, env=)` is pure: it generates the Nextflow files (`main.nf`,
 `nextflow.config`, `params.yaml`, `samples.csv`, `launcher.sh`), runs the honesty lint
 over them, adds the explain page, the record itself and a manifest, and returns
-`{relative path: text}`. `render_pipeline_dir` writes that under a directory the caller
-names — `workspace.pipelines_dir()/<name>` for the MCP primitive — and refuses to
-replace a directory whose files were edited since they were rendered.
+`{relative path: text}`. `write_pipeline_dir` writes a file set under a directory the
+caller names, and `replaceable` says whether a build may be written there: never over a
+directory whose files were edited since they were written. A build writes its file set
+twice: into the directory its proof runs in, and — once that run has passed, with the
+record, the page and the manifest carrying the proof (`with_proof`) — into
+`workspace.pipelines_dir()/<name>`, which holds nothing of a build before then.
 
 The honesty lint — `check_rendered_commands`
 -------------------------------------------
-The page's footer claims the render is mechanical: every command main.nf carries is a
-sealed how-to command with nothing but its placeholders rebound. The lint is what makes
-that a checked claim rather than a sentence. It extracts the commands each process will
-actually execute (the script block of every `process` in main.nf) and requires each to
-match its stage's template MODULO BINDING: the template is cut at every binding unit — a
-`{PLACEHOLDER}`, or an artifact named inside an output slot, `{OUT}/<name>` — and the
-literal text between the units must appear verbatim, in order, with no command added or
-dropped. HOW a unit is spelled (`${params.stranded}`, `${meta.sample}.counts.tsv`, a
-bare `.`) is the renderer's business and its own tests' job; that the sealed text
-around the units survived is this module's. A rendered command that fails is refused,
-never written.
+The page's footer claims the generation is mechanical: every command main.nf carries is
+the command its stage's author wrote, with nothing but its placeholders bound. The lint
+is what makes that a checked claim rather than a sentence. It extracts the commands each
+process will actually execute (the script block of every `process` in main.nf) and
+requires each to match its stage's command MODULO BINDING: the command is cut at every
+`{PLACEHOLDER}` and the literal text between them must appear verbatim, in order, with
+no command added or dropped. HOW a placeholder is spelled (`${params.stranded}`,
+`${meta.sample}`) is the generator's business and its own tests' job; that the written
+text around the placeholders survived is this module's. A generated command that fails
+is refused, never written.
 
 The directory, LOCKED
 ---------------------
@@ -31,8 +33,9 @@ The directory, LOCKED
     params.yaml                 the shared parameters
     samples.csv                 one row per sample
     launcher.sh                 the cluster job: `sbatch launcher.sh`
-    bin/<script>                every authored script the how-to runs (only when there is one)
-    .pipeline/pipeline.yaml     the record — the ONE input of every file beside it
+    bin/<script>                every script a stage runs (only when there is one)
+    .pipeline/pipeline.yaml     the record — the ONE input of every file beside it,
+                                holding the description the pipeline was built from
     .pipeline/MANIFEST.sha256   `sha256sum -c .pipeline/MANIFEST.sha256`, run from the
                                 directory, checks every file but itself
     results/ runs/ work/        made by a run, never by this module, never listed
@@ -49,10 +52,8 @@ from typing import Mapping, Optional
 
 from agent.skills.pipeline_page_html import render_pipeline_page
 from agent.models.core_data import SLOT_RE, sha256_text
-from agent.skills.pipeline_record import (RECORD_FILENAME, PipelineDerivationError,
-                                          PipelineRecord, PipelineStage, _TOKEN_CHARS,
-                                          _collapse, record_yaml,
-                                          render_samplesheet)
+from agent.skills.pipeline_record import (RECORD_FILENAME, PipelineRecord, PipelineRefusal, PipelineStage,
+                                          collapse_whitespace, record_yaml, render_samplesheet)
 from agent.skills.pipeline_render_nextflow import render_nextflow
 
 PAGE_FILENAME = "pipeline.html"
@@ -64,46 +65,40 @@ MANIFEST_PATH = f"{RECORD_DIR}/{MANIFEST_FILENAME}"
 
 #: A manifest line, as `sha256sum` writes and reads it.
 _MANIFEST_LINE_RE = re.compile(r"^([0-9a-f]{64})  (.+)$")
-#: What a bound unit may render as: a Groovy expression, a bare `.`, a file name — never
+#: What a bound placeholder may render as: a Groovy expression or a name — never
 #: whitespace and never a shell operator, so a command with something appended after
 #: its last binding does not pass as "the binding spelled longer".
 _BOUND_UNIT = r"([^\s|;&<>]+?)"
 
 
-class PipelineRenderError(PipelineDerivationError):
-    """A refusal at render time: a rendered command drifted from its sealed template,
-    the files cannot carry the record, or the target directory holds edits. Same shape
-    as a derivation refusal (`code`, `error`, `remedy`) so one wrapper handles both."""
+class PipelineRenderError(PipelineRefusal):
+    """A refusal as the directory is written: a generated command drifted from its
+    stage's, the files cannot carry the record, or the target directory holds edits.
+    Same shape as a description's refusal (`code`, `error`, `remedy`) so one wrapper
+    handles both."""
 
 
 # ── the honesty lint ────────────────────────────────────────────────────────
 
 
-def _binding_pattern(template: str, out_slots: list[str]) -> re.Pattern:
-    """`template` with every binding unit replaced by a wildcard and every literal piece
-    escaped. A unit is an artifact named inside an output slot (`{OUT}/<name>`, the
-    name itself possibly holding placeholders) or a bare `{PLACEHOLDER}`."""
-    alternatives = []
-    if out_slots:
-        slots = "|".join(re.escape(s) for s in sorted(out_slots))
-        alternatives.append(r"\{(?:" + slots + r")\}/" + _TOKEN_CHARS)
-    alternatives.append(SLOT_RE.pattern)
-    unit_re = re.compile("|".join(alternatives))
+def _binding_pattern(template: str) -> re.Pattern:
+    """`template` with every `{PLACEHOLDER}` replaced by a wildcard and every literal
+    piece escaped."""
     parts: list[str] = []
     pos = 0
-    for m in unit_re.finditer(template):
-        parts.append(re.escape(_collapse(template[pos:m.start()])))
+    for m in SLOT_RE.finditer(template):
+        parts.append(re.escape(collapse_whitespace(template[pos:m.start()])))
         parts.append(_BOUND_UNIT)
         pos = m.end()
-    parts.append(re.escape(_collapse(template[pos:])))
+    parts.append(re.escape(collapse_whitespace(template[pos:])))
     return re.compile("".join(parts))
 
 
-def command_matches_template(rendered: str, template: str, out_slots: list[str]) -> bool:
+def command_matches_template(rendered: str, template: str) -> bool:
     """Does `rendered` equal `template` modulo binding? Whitespace runs compare equal;
-    everything else outside the binding units must be verbatim."""
-    return _binding_pattern(template.strip(), out_slots).fullmatch(
-        _collapse(rendered.strip())) is not None
+    everything else outside the placeholders must be verbatim."""
+    return _binding_pattern(template.strip()).fullmatch(
+        collapse_whitespace(rendered.strip())) is not None
 
 
 def _nextflow_commands(files: Mapping[str, str], stage: PipelineStage) -> Optional[list[str]]:
@@ -134,38 +129,37 @@ def _nextflow_commands(files: Mapping[str, str], stage: PipelineStage) -> Option
 
 
 def check_rendered_commands(record: PipelineRecord, files: Mapping[str, str]) -> None:
-    """Refuse unless every command main.nf will execute is its stage's sealed template
-    modulo binding, with none added and none dropped, and the samplesheet is the
-    record's own rendering. main.nf missing entirely is a refusal too — a lint that
-    finds nothing to check must not pass."""
-    slots = list(record.output_slots)
+    """Refuse unless every command main.nf will execute is its stage's command modulo
+    binding, with none added and none dropped, and the samplesheet is the record's own
+    rendering. main.nf missing entirely is a refusal too — a lint that finds nothing to
+    check must not pass."""
     for stage in record.stages:
         rendered = _nextflow_commands(files, stage)
         if rendered is None:
             raise PipelineRenderError(
                 "pipeline.render_drift",
-                f"main.nf was not rendered, so stage {stage.name}'s commands cannot be checked",
-                "this is a renderer defect, not a record problem; report it")
+                f"main.nf was not generated, so stage {stage.name}'s commands cannot be checked",
+                "this is a generator defect, not a problem in the description; report it")
         if len(rendered) != len(stage.commands):
             raise PipelineRenderError(
                 "pipeline.render_drift",
                 f"main.nf, stage {stage.name}: the process executes {len(rendered)} command(s) "
-                f"but the sealed how-to has {len(stage.commands)} for this stage: {rendered!r}",
-                "this is a renderer defect, not a record problem; report it")
+                f"but the stage has {len(stage.commands)}: {rendered!r}",
+                "this is a generator defect, not a problem in the description; report it")
         for got, template in zip(rendered, stage.commands):
-            if not command_matches_template(got, template, slots):
+            if not command_matches_template(got, template):
                 raise PipelineRenderError(
                     "pipeline.render_drift",
-                    f"main.nf, stage {stage.name}: the rendered command is not the sealed "
-                    f"template with only its placeholders rebound.\n"
-                    f"  sealed:   {_collapse(template.strip())}\n"
-                    f"  rendered: {_collapse(got.strip())}",
-                    "this is a renderer defect, not a record problem; report it")
+                    f"main.nf, stage {stage.name}: the generated command is not the stage's "
+                    f"command with only its placeholders bound.\n"
+                    f"  written:   {collapse_whitespace(template.strip())}\n"
+                    f"  generated: {collapse_whitespace(got.strip())}",
+                    "this is a generator defect, not a problem in the description; report it")
     if files.get(SAMPLESHEET_FILENAME) != render_samplesheet(record):
         raise PipelineRenderError(
             "pipeline.render_drift",
             f"{SAMPLESHEET_FILENAME} is not the record's own samplesheet rendering",
-            "this is a renderer defect, not a record problem; report it")
+            "this is a generator defect, not a problem in the description; report it")
 
 
 # ── the file set ────────────────────────────────────────────────────────────
@@ -184,7 +178,7 @@ def parse_manifest(text: str) -> dict[str, str]:
     for ln in text.splitlines():
         if not ln.strip():
             continue
-        m = _MANIFEST_LINE_RE.match(ln)
+        m = _MANIFEST_LINE_RE.fullmatch(ln)
         if not m:
             raise ValueError(f"malformed manifest line: {ln!r}")
         out[m.group(2)] = m.group(1)
@@ -195,22 +189,22 @@ def render_pipeline_files(record: PipelineRecord, *, env: Optional[Mapping] = No
     """Every file of the pipeline directory, `{relative path: text}`, linted. Pure.
 
     `env` is a compute-env block from projects_access.yaml, handed to the Nextflow
-    renderer for the launcher's SLURM policy and the modules. A refusal from the
-    renderer (a `ValueError` naming its remedy) is re-raised as `PipelineRenderError`
+    generator for the launcher's SLURM policy and the modules. A refusal from the
+    generator (a `ValueError` naming its remedy) is re-raised as `PipelineRenderError`
     so the caller sees one exception family."""
     try:
         files = dict(render_nextflow(record, env=dict(env) if env is not None else None))
-    except PipelineDerivationError:
+    except PipelineRefusal:
         raise
     except ValueError as e:
         raise PipelineRenderError(
-            "pipeline.form_refused", f"the Nextflow files cannot carry this record: {e}",
-            "change the record (stages=, resources=, per_sample=) as the message says") from e
+            "pipeline.form_refused", f"the Nextflow files cannot carry this pipeline: {e}",
+            "change the description as the message says") from e
     for reserved in (RECORD_PATH, PAGE_FILENAME, MANIFEST_PATH):
         if reserved in files:
             raise PipelineRenderError(
-                "pipeline.render_drift", f"the renderer wrote the reserved file {reserved}",
-                "this is a renderer defect, not a record problem; report it")
+                "pipeline.render_drift", f"the generator wrote the reserved file {reserved}",
+                "this is a generator defect, not a problem in the description; report it")
     check_rendered_commands(record, files)
     files[RECORD_PATH] = record_yaml(record)
     files[PAGE_FILENAME] = render_pipeline_page(record)
@@ -231,50 +225,51 @@ def _edited_since_render(out_dir: Path, manifest: Mapping[str, str]) -> list[str
     return edited
 
 
-def render_pipeline_dir(record: PipelineRecord, out_dir: Path, *,
-                        env: Optional[Mapping] = None,
-                        overwrite: bool = False) -> dict:
-    """Render the directory into `out_dir` and return what was written.
+def replaceable(out_dir: Path, *, overwrite: bool = False) -> dict[str, str]:
+    """The manifest of the build `out_dir` holds — `{}` when it is absent or empty — or
+    a refusal when a build may not be written there.
 
-    An existing, non-empty `out_dir` is replaced only when it is a previous render of
-    this system (it carries `.pipeline/MANIFEST.sha256`) whose files are unedited;
-    otherwise the call refuses — a hand-edited samples.csv or params.yaml is the
-    user's work — unless `overwrite=True`. Files of the previous render that this
-    render does not produce are removed; anything the manifest never listed
-    (`results/`, `runs/`, `work/`, the user's own files) is left alone. Every `*.sh`
-    is made executable."""
+    An existing, non-empty directory is replaced only when it is a pipeline this system
+    wrote before (it carries `.pipeline/MANIFEST.sha256`) whose files are unedited: a
+    hand-edited samples.csv or params.yaml is the user's work. `overwrite=True` writes
+    into it anyway."""
     out_dir = Path(out_dir)
-    files = render_pipeline_files(record, env=env)
+    if not out_dir.is_dir() or not any(out_dir.iterdir()):
+        return {}
+    manifest_path = out_dir / MANIFEST_PATH
+    if not manifest_path.is_file():
+        if not overwrite:
+            raise PipelineRenderError(
+                "pipeline.dir_not_a_render",
+                f"{out_dir} exists and holds files this system did not write "
+                f"(no {MANIFEST_PATH})",
+                "give the pipeline another name, or pass overwrite=True to write into it anyway")
+        return {}
+    try:
+        previous = parse_manifest(manifest_path.read_text())
+    except ValueError as e:
+        if not overwrite:
+            raise PipelineRenderError(
+                "pipeline.dir_not_a_render",
+                f"{manifest_path} is not a manifest this system wrote: {e}",
+                "give the pipeline another name, or pass overwrite=True") from e
+        return {}
+    edited = _edited_since_render(out_dir, previous)
+    if edited and not overwrite:
+        raise PipelineRenderError(
+            "pipeline.dir_edited",
+            f"{out_dir} was built before and {len(edited)} file(s) were edited "
+            f"since: {edited}",
+            "copy the edits aside and build again, or pass overwrite=True to replace them")
+    return previous
 
-    previous: dict[str, str] = {}
-    existing = [p for p in out_dir.iterdir()] if out_dir.is_dir() else []
-    if existing:
-        manifest_path = out_dir / MANIFEST_PATH
-        if not manifest_path.is_file():
-            if not overwrite:
-                raise PipelineRenderError(
-                    "pipeline.dir_not_a_render",
-                    f"{out_dir} exists and holds files this system did not render "
-                    f"(no {MANIFEST_PATH})",
-                    "render under another name, or pass overwrite=True to write into it anyway")
-        else:
-            try:
-                previous = parse_manifest(manifest_path.read_text())
-            except ValueError as e:
-                if not overwrite:
-                    raise PipelineRenderError(
-                        "pipeline.dir_not_a_render",
-                        f"{manifest_path} is not a manifest this system wrote: {e}",
-                        "render under another name, or pass overwrite=True") from e
-                previous = {}
-            edited = _edited_since_render(out_dir, previous)
-            if edited and not overwrite:
-                raise PipelineRenderError(
-                    "pipeline.dir_edited",
-                    f"{out_dir} was rendered before and {len(edited)} file(s) were edited "
-                    f"since: {edited}",
-                    "copy your edits aside and re-run, or pass overwrite=True to replace them")
 
+def write_pipeline_dir(files: Mapping[str, str], out_dir: Path, previous: Mapping[str, str]) -> dict:
+    """Write the file set into `out_dir` and return what was written. Files of the
+    `previous` build that this one does not produce are removed; anything its manifest
+    never listed (`results/`, `runs/`, `work/`, the user's own files) is left alone.
+    Every `*.sh` and every script under `bin/` is made executable."""
+    out_dir = Path(out_dir)
     removed = []
     for rel in sorted(previous):
         if rel not in files and (out_dir / rel).is_file():
@@ -298,40 +293,28 @@ def render_pipeline_dir(record: PipelineRecord, out_dir: Path, *,
     }
 
 
-def write_record_files(record: PipelineRecord, out_dir: Path) -> list[str]:
-    """Rewrite the files that are rendered from the record alone — `.pipeline/pipeline.yaml`,
-    `pipeline.html` and the manifest — after the record gained its proof. The Nextflow files
-    the proof ran are left exactly as they were; the manifest covers them unchanged."""
-    out_dir = Path(out_dir)
-    files = render_pipeline_files(record)
-    for rel in (RECORD_PATH, PAGE_FILENAME, MANIFEST_PATH):
-        p = out_dir / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(files[rel])
-    return [RECORD_PATH, PAGE_FILENAME, MANIFEST_PATH]
+def render_pipeline_dir(record: PipelineRecord, out_dir: Path, *,
+                        env: Optional[Mapping] = None,
+                        overwrite: bool = False) -> dict:
+    """Generate the directory of `record` and write it into `out_dir`: the file set
+    (`render_pipeline_files`), where it may be written (`replaceable`), the write
+    (`write_pipeline_dir`)."""
+    files = render_pipeline_files(record, env=env)
+    return write_pipeline_dir(files, out_dir, replaceable(out_dir, overwrite=overwrite))
 
 
-def remove_render(out_dir: Path, files: list[str]) -> None:
-    """Take a render back: the files it wrote, the directories only they filled (`bin/`,
-    the record directory), and the directory itself when nothing else is in it. A run's
-    own `runs/`, `results/` and `work/` and the user's files are never touched."""
-    out_dir = Path(out_dir).resolve()
-    for rel in files:
-        p = out_dir / rel
-        if p.is_file():
-            p.unlink()
-        d = p.parent
-        while d != out_dir and d.is_dir() and not any(d.iterdir()):
-            d.rmdir()
-            d = d.parent
-    rec = out_dir / RECORD_DIR
-    if rec.is_dir() and not any(rec.iterdir()):
-        rec.rmdir()
-    if out_dir.is_dir() and not any(out_dir.iterdir()):
-        out_dir.rmdir()
+def with_proof(files: Mapping[str, str], record: PipelineRecord) -> dict[str, str]:
+    """The file set of a directory whose record has gained its proof. The record, the page
+    and the manifest are written again from the record; every other file is the one handed
+    in, byte for byte, so what a build keeps is what its proof ran."""
+    out = dict(files)
+    out[RECORD_PATH] = record_yaml(record)
+    out[PAGE_FILENAME] = render_pipeline_page(record)
+    out[MANIFEST_PATH] = _manifest(out)
+    return out
 
 
 __all__ = ["PipelineRenderError", "PAGE_FILENAME", "SAMPLESHEET_FILENAME", "RECORD_DIR",
            "RECORD_PATH", "MANIFEST_FILENAME", "MANIFEST_PATH", "command_matches_template",
            "check_rendered_commands", "parse_manifest", "render_pipeline_files",
-           "render_pipeline_dir", "write_record_files", "remove_render"]
+           "replaceable", "write_pipeline_dir", "render_pipeline_dir", "with_proof"]

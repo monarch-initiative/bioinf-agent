@@ -23,6 +23,7 @@ The records still get written (a test can assert on them) — they just land in 
 from __future__ import annotations
 
 import os
+import shutil
 import socket
 import tempfile
 from pathlib import Path
@@ -31,6 +32,23 @@ import pytest
 
 _RECORD_DIRS = ("transfer_history", "job_submissions")
 _REPO = Path(__file__).resolve().parent.parent
+
+
+# --- a conda has to be on PATH BEFORE the first import of the server ----------
+#
+# Importing the server constructs EnvManager, which looks `conda` (or `mamba`) up on
+# PATH once and raises when neither is there. The server's launcher puts the checkout's
+# own conda on PATH first (scripts/start_mcp_server.sh); a bare `pytest` has no launcher,
+# so where PATH carries no conda every test that imports the server failed at collection:
+# in a fresh shell on a set-up checkout, and on the CI runner, which holds a
+# `pip install -e .` and nothing else. So the suite does what the launcher does: the
+# checkout's private conda when setup has built one, else a stand-in that runs nothing
+# and says so. The hermetic tier never runs conda; the tiers that do are run on a set-up
+# checkout, which takes the first branch.
+if not (shutil.which("conda") or shutil.which("mamba")):
+    _private = _REPO / ".miniforge" / "condabin"
+    _conda_dir = _private if (_private / "conda").is_file() else _REPO / "tests" / "stand_in_bin"
+    os.environ["PATH"] = os.pathsep.join([str(_conda_dir), os.environ.get("PATH", "")])
 
 
 # --- the workspace redirect has to happen BEFORE the first agent import -------
@@ -46,8 +64,9 @@ _REPO = Path(__file__).resolve().parent.parent
 # suite that never intended to touch it.
 #
 # conftest.py is imported before any test module, so this is the last moment that is
-# still "before". THE REAL WORKSPACE IS CAPTURED FIRST — tests/_artifacts.py reads the
-# machine's actual sealed artifacts and must not be pointed at the sandbox.
+# still "before". THE MACHINE'S REAL ZONES ARE CAPTURED FIRST — tests/_artifacts.py reads
+# the real conda envs and access file, and the leak check below reads the real workspace;
+# none of them may be pointed at the sandbox.
 from agent.skills import workspace as _workspace   # noqa: E402
 
 # Handed on through the ENVIRONMENT rather than as an importable name: `conftest`
@@ -57,10 +76,9 @@ from agent.skills import workspace as _workspace   # noqa: E402
 # ASK THE RESOLVER ONLY ONCE PER SESSION. xdist workers are spawned with the
 # controller's environment, which by then already carries the sandbox — so a
 # worker that re-derived "the real workspace" would derive the CONTROLLER'S
-# SANDBOX and call it the machine's. Every artifact check would then look in an
-# empty temp dir and skip, announcing "nothing sealed on this machine" on a
-# machine that had just sealed something. Inheriting the answer is what makes it
-# the same answer in all 15 processes.
+# SANDBOX and call it the machine's, and every check of the machine's real state
+# would look in an empty temp dir. Inheriting the answer is what makes it the
+# same answer in all 15 processes.
 _inherited = os.environ.get("BIOINF_REAL_WORKSPACE", "").strip()
 REAL_WORKSPACE = Path(_inherited) if _inherited else _workspace.workspace_root()
 os.environ["BIOINF_REAL_WORKSPACE"] = str(REAL_WORKSPACE)
@@ -70,13 +88,10 @@ _inherited_pa = os.environ.get("BIOINF_REAL_PROJECTS_ACCESS", "").strip()
 REAL_PROJECTS_ACCESS = (Path(_inherited_pa) if _inherited_pa
                         else _workspace.projects_access_path())
 os.environ["BIOINF_REAL_PROJECTS_ACCESS"] = str(REAL_PROJECTS_ACCESS)
-# The two SYSTEM zones live in the checkout (untracked) and have their own
-# override seams, so they get the same capture-before-redirect treatment.
-# zones() describes without creating — resources_root() would mkdir.
+# The envs SYSTEM zone lives in the checkout (untracked) and has its own
+# override seam, so it gets the same capture-before-redirect treatment.
+# zones() describes without creating — conda_envs_dir() would mkdir.
 _real_zones = _workspace.zones()
-_inherited_res = os.environ.get("BIOINF_REAL_RESOURCES", "").strip()
-REAL_RESOURCES = Path(_inherited_res) if _inherited_res else Path(_real_zones["resources"])
-os.environ["BIOINF_REAL_RESOURCES"] = str(REAL_RESOURCES)
 _inherited_envs = os.environ.get("BIOINF_REAL_ENVS", "").strip()
 REAL_ENVS = Path(_inherited_envs) if _inherited_envs else Path(_real_zones["envs"])
 os.environ["BIOINF_REAL_ENVS"] = str(REAL_ENVS)
@@ -98,9 +113,6 @@ os.environ["BIOINF_ENVS"] = os.path.join(
 
 # Contract-clean EnvCache record builders live in tests/env_records.py — importable as
 # `from env_records import env_record, env_evidence` from anywhere in the suite.
-# Real on-disk fixture inputs live in tests/real_inputs.py, same import style: the
-# Layer-2 external-source clauses stat and hash what a spec declares, so a fixture that
-# names `/abs/x.bam` is describing a workflow the seal is built to refuse.
 
 
 # --- the hermetic tier must actually be hermetic -----------------------------------
@@ -248,6 +260,9 @@ def _isolate_agent_record_writers(tmp_path: Path, monkeypatch):
                        str(tmp_path / "_workspace" / "projects_access.yaml"))
     monkeypatch.setenv("BIOINF_RESOURCES", str(tmp_path / "_workspace" / "resources"))
     monkeypatch.setenv("BIOINF_ENVS", str(tmp_path / "_workspace" / "envs"))
+    # A test that runs the job runner in-process (`job_runner.main`) marks its own process
+    # as a detached job, for good; no test starts with another's mark.
+    monkeypatch.delenv("BIOINF_DETACHED_TOOL", raising=False)
     yield
 
 

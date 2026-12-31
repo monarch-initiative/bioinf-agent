@@ -1,23 +1,18 @@
 """
-Resource listing utilities — manifests and pipeline specs.
+Resource listing utilities — manifests and what is built.
 
 Read the on-disk genome / test-data manifests, and the two layers of built
-artifacts (frozen envs from the EnvCache + sealed WorkflowSpecs), into
+artifacts (frozen envs from the EnvCache + the pipelines built on them), into
 structured dicts for the MCP tools list_available_resources and
 list_installed_pipelines.
 """
 
-from agent.models import core_data
-from agent.models.core_data import (USAGE_VERIFIED,
-                                    record_is_gated as _record_is_gated,
-                                    step_is_validated, usage_status)
+from agent.models.core_data import record_is_gated as _record_is_gated
 from agent.skills.env_honesty import ASSURANCE as _ASSURANCE
-from agent.skills.spec_writer import (TEST_DATA_NOT_ATTEMPTED, TEST_DATA_UNANCHORED,
-                                      TEST_DATA_VERIFIED)
+from agent.skills.pipeline_record import RECORD_FILENAME, load_pipeline_record
 
 import yaml
 from agent.skills import workspace
-
 
 
 def list_resources(inputs: dict, config: dict) -> dict:
@@ -58,9 +53,8 @@ def list_resources(inputs: dict, config: dict) -> dict:
                     "build": build,
                     "chromosome_subset": chrom,
                     "fasta": str(fasta),
-                    # The FASTA's own index, carried because `select_test_data` declares
-                    # BOTH into `test_data` so I8 can trace and re-anchor them. Absent
-                    # from the manifest ⇒ None, never a path we made up.
+                    # The FASTA's own index. Absent from the manifest ⇒ None, never a
+                    # path we made up.
                     "fai": str(fai) if fai else None,
                     "available": fasta.exists(),
                     "indexes": list(ginfo.get("indexes", {}).keys()),
@@ -102,8 +96,8 @@ def list_resources(inputs: dict, config: dict) -> dict:
                                     "r1": str(core_dir / sinfo["r1"]) if sinfo.get("r1") else None,
                                     "r2": str(core_dir / sinfo["r2"]) if sinfo.get("r2") else None,
                                     # Pod5 / nanopore raw-signal metadata (defaults to "fastq" /
-                                    # None on conventional entries). Surfaced so select_test_data
-                                    # + downstream basecaller pipelines can route by file_format
+                                    # None on conventional entries). Surfaced so
+                                    # basecaller pipelines can route by file_format
                                     # / chemistry / suggested_model.
                                     "file_format":     smp.get("file_format", "fastq"),
                                     # Pod5 / nanopore fields ride only when the manifest states them.
@@ -168,84 +162,6 @@ def list_resources(inputs: dict, config: dict) -> dict:
         result["test_data"] = test_data
 
     return result
-
-
-# ---------------------------------------------------------------------------
-# The core genome reference
-# ---------------------------------------------------------------------------
-# `test_data` has carried `reference_fasta` (and `fai`) in TEST_DATA_PATH_KEYS since
-# I8 learned to trace external sources, and NOTHING wrote them: `select_test_data` is
-# the sole producer of that block (it is not patchable, so anchors cannot be authored)
-# and it emitted only r1/r2/core_data_dir. Meanwhile the one patchable alternative
-# disclaims the job — `ReferenceDatabase` is for data "beyond the genome FASTA".
-#
-# So the most common shape in the field — align reads to a reference — had no correct
-# way to declare its reference at all, and every such workflow bought a refused seal
-# (`I8.composition_coherence`, "input '…/genome/chr22.fa' has no producing source")
-# followed by a hand-authored declaration into a field whose own model says it is the
-# wrong field. The reference in question is the one this system bootstraps onto the
-# disk itself (`scripts/setup_core_test_data.sh`). Closed by giving the slot its
-# producer, not by adding a fifth external kind.
-
-#: What `genome_reference_for` found. THREE states, never two: "the manifest declares a
-#: genome and the bytes are not there" and "this core dir ships no genome at all" are
-#: different facts with different remedies (run the bootstrap script vs. bring your own
-#: reference), and neither is a recording. A caller that only ever sees paths-or-nothing
-#: cannot tell them apart, and would read an empty result as "there is no genome here".
-GENOME_RECORDED = "recorded"
-GENOME_DECLARED_ABSENT = "declared_but_not_on_disk"
-GENOME_NONE_DECLARED = "none_declared"
-
-
-def genome_reference_for(core_dir: str, genomes: list) -> dict:
-    """THE reader for "which paths declare the core genome of `core_dir`, and are they
-    on disk?" — the producer half of `test_data.reference_fasta` / `.fai`.
-
-    Returns `{state, paths: {test_data_key: path}, declared: {test_data_key: path},
-    detail}`. `declared` is what the manifest says exists; `paths` is the subset that
-    really is on disk, and is what the caller writes into `test_data` so
-    `select_test_data`'s anchor loop pins it. A declared-but-missing file gets NO entry
-    in `paths`: recording it would refuse the seal of every workflow that never touched
-    the genome, and fabricating an anchor for it is the failure this codebase names
-    laundering. The absence is STATED in `state`/`detail` instead.
-
-    SCOPE, stated because a producer silent about what it leaves out reads as complete:
-    the FASTA and its `.fai` only, never the aligner index families the manifest also
-    lists under `indexes:`. Those are DERIVED artifacts whose prefix IS the FASTA path
-    already recorded, and anchoring them would turn a workflow that legitimately
-    re-runs `bwa index` on the core genome into an `I8.test_data_mutated` refusal —
-    a false accusation against a step that did exactly the right thing."""
-    entry = None
-    for g in genomes or []:
-        if isinstance(g, dict) and g.get("core_dir") and str(g["core_dir"]) == str(core_dir):
-            entry = g
-            break
-    if entry is None:
-        return {"state": GENOME_NONE_DECLARED, "paths": {}, "declared": {},
-                "detail": (f"no `genome:` block with a fasta in {core_dir}/manifest.yaml — "
-                           f"this dataset ships reads and no reference. Declare the "
-                           f"reference you align against with download_reference_database "
-                           f"(a url to fetch it, or url='' and local_path= for one you built "
-                           f"here), or nothing will trace it at seal.")}
-
-    declared = {k: v for k, v in (("reference_fasta", entry.get("fasta")),
-                                  ("fai", entry.get("fai"))) if v}
-    # Resolved through the SAME leaf every other reader of a `test_data` path uses —
-    # the manifest's paths are relative to the project root in the shipped config, and
-    # a CWD-relative existence check is how a reader ends up seeing none of them.
-    paths = {k: v for k, v in declared.items()
-             if core_data.resolve_data_path(v).exists()}
-    if "reference_fasta" not in paths:
-        return {"state": GENOME_DECLARED_ABSENT, "paths": {}, "declared": declared,
-                "detail": (f"{core_dir}/manifest.yaml declares a genome FASTA at "
-                           f"{declared.get('reference_fasta')} and it is not on disk, so "
-                           f"nothing was recorded — an input pinned to bytes that are gone "
-                           f"proves nothing. Fetch it with "
-                           f"`scripts/setup_core_test_data.sh` and re-run select_test_data.")}
-    missing = sorted(set(declared) - set(paths))
-    return {"state": GENOME_RECORDED, "paths": paths, "declared": declared,
-            "detail": ("recorded " + ", ".join(sorted(paths))
-                       + (f"; declared but not on disk: {', '.join(missing)}" if missing else ""))}
 
 
 def _semantic_versions(record: dict) -> list[dict]:
@@ -322,23 +238,45 @@ def _compact_tools(tools: list[dict]) -> list:
     return out
 
 
-def _test_data_status(spec: dict) -> str:
-    """Three-state read of a sealed spec's input pin, for BOTH inventory forms.
+def built_pipelines(detail: bool = False) -> list[dict]:
+    """One row per pipeline directory in the pipelines zone, read from its record.
 
-    An absent `test_data_integrity` means the artifact predates anchoring, which is
-    `unanchored` — not `verified`, and not "nothing to say" either when the spec does
-    declare input paths. Rounding either way would be the inventory asserting a verdict
-    its producer never made. Written once: the compact and detail rows both read it,
-    and a copy that keys off the stored field alone shows no warning for a spec that
-    predates anchoring.
-
-    NOT re-derived from disk. `verify_test_data` stats and hashes every declared input,
-    and an inventory listing must stay a cheap read — the same reason the how-to status
-    beside it is disclosed rather than re-earned."""
-    if not core_data.test_data_paths(spec.get("test_data")):
-        return TEST_DATA_NOT_ATTEMPTED
-    return ((spec.get("test_data_integrity") or {}).get("status")
-            or TEST_DATA_UNANCHORED)
+    The compact row says what a caller needs to pick one up: the name, the directory,
+    each stage with the environment it runs in, and the verdict of the build's own run
+    with where that run was (this machine, or the compute env it was built for).
+    A directory whose record this version cannot read is listed with the reason."""
+    rows: list[dict] = []
+    root = workspace.pipelines_dir()
+    for record_file in sorted(root.glob(f"*/.pipeline/{RECORD_FILENAME}")):
+        directory = record_file.parent.parent
+        try:
+            record = load_pipeline_record(record_file)
+        except Exception as e:      # a malformed record is reported, never swallowed
+            rows.append({"dir": str(directory), "error": f"record not readable: {str(e)[:300]}"})
+            continue
+        proof = record.proof
+        row = {
+            "name":   record.name,
+            "dir":    str(directory),
+            "stages": [{"stage": st.name, "env": st.env_name, "per": st.scope} for st in record.stages],
+            "proof":  proof.verdict if proof else "not_run",
+        }
+        if proof:
+            row["proof_on"] = record.compute_env if proof.locus == "cluster" else "this machine"
+        if proof and proof.verdict != "passed":
+            row["proof_reason"] = proof.reason
+        if detail:
+            row.update({
+                "about":       record.description.get("about"),
+                "created_at":  record.created_at,
+                "page":        str(directory / "pipeline.html"),
+                "record":      str(record_file),
+                "compute_env": record.compute_env,
+                "proof_samples": list(proof.samples) if proof else [],
+                "results":     [r.path for r in proof.results] if proof else [],
+            })
+        rows.append(row)
+    return rows
 
 
 def list_pipelines(config: dict, env_cache=None, detail: bool = False) -> dict:
@@ -355,8 +293,8 @@ def list_pipelines(config: dict, env_cache=None, detail: bool = False) -> dict:
 
     What compaction must never do is hide a problem, so three things ignore the flag and
     appear whenever they are true: `contract_violations` (a record that would be
-    refused), a diverging tool version, and a `usage_verification_reason` for a how-to
-    that is not verified. Omitting what is ABSENT or DEFAULT is compression; omitting a
+    refused), a diverging tool version, and the reason a pipeline's proof did not
+    pass. Omitting what is ABSENT or DEFAULT is compression; omitting a
     warning is a different thing wearing the same clothes.
 
     Layer 1 — `envs`: the frozen, content-addressed envs in the EnvCache. These
@@ -364,14 +302,13 @@ def list_pipelines(config: dict, env_cache=None, detail: bool = False) -> dict:
     freeze serves it by digest instead of re-solving, while its image is still in
     the local Docker daemon (otherwise it rebuilds). `contract_ok` judges the
     record; the daemon is asked when the image is used.
-    Layer 2 — `workflows`: the sealed WorkflowSpecs (`*.workflow.yaml`), each
-    pinning its env BY DIGEST.
+    Layer 2 — `pipelines`: the pipelines built here (`built_pipelines`).
 
     HONESTY: every env is re-anchored against the full contract before it is
-    listed (`EnvCache.contract_violations`, the same check freeze/run/stage/seal
-    ask at serve time), so `contract_ok: False` means "on disk but would NOT be
-    served today". Listing a record as though it were usable when the serving
-    paths would refuse it is exactly the false green this listing must not show.
+    listed (`EnvCache.contract_violations`, the same check every serving path
+    asks), so `contract_ok: False` means "on disk but would NOT be served today".
+    Listing a record as though it were usable when the serving paths would refuse
+    it is exactly the false green this listing must not show.
     """
 
     # --- Layer 1: frozen envs ------------------------------------------------
@@ -462,94 +399,13 @@ def list_pipelines(config: dict, env_cache=None, detail: bool = False) -> dict:
             "contract_unobserved":  [c.clause for c in contract.unobserved],
         })
 
-    # --- Layer 2: sealed workflows -------------------------------------------
-    workflows: list[dict] = []
-    for spec_file in workspace.sealed_workflow_paths():
-        try:
-            d = yaml.safe_load(spec_file.read_text()) or {}
-            steps = d.get("pipeline_steps") or []
-            if not detail:
-                # `usage_status` reports `unrecorded` for a spec with no usage_verification
-                # block; never default it.
-                status = usage_status(d)
-                row = {
-                    "workflow_name":   d.get("workflow_name"),
-                    "env_request_key": d.get("env_request_key"),
-                    "steps_validated": sum(1 for s in steps if step_is_validated(s)),
-                    "steps_total":     len(steps),
-                    "validated_in_shipped_image":
-                        bool(d.get("validated_in_shipped_image")),
-                    "usage_verification_status": status,
-                }
-                # The reason matters exactly when the how-to is NOT proven. Dropping it
-                # there would leave `not_attempted` with no way to tell "nobody authored
-                # a usage block" from "it spans two images and structurally cannot be
-                # self-tested" — two very different facts about the same artifact.
-                if status != USAGE_VERIFIED:
-                    reason = (d.get("usage_verification") or {}).get("reason") or ""
-                    if reason:
-                        row["usage_verification_reason"] = reason
-                # Same rule for the inputs: carried only when it is a WARNING. A sealed
-                # workflow whose test data was never content-anchored is reproducible
-                # only up to "the paths were there", and the inventory is where someone
-                # decides whether to trust it.
-                td_status = _test_data_status(d)
-                if td_status not in (TEST_DATA_VERIFIED, TEST_DATA_NOT_ATTEMPTED):
-                    row["test_data_status"] = td_status
-                workflows.append(row)
-                continue
-            workflows.append({
-                "workflow_name":  d.get("workflow_name"),
-                "description":    d.get("description"),
-                "created_at":     d.get("created_at"),
-                "env_request_key":    d.get("env_request_key"),
-                "env_image":          d.get("env_image"),
-                "env_content_digest": d.get("env_content_digest"),
-                "envs":               d.get("envs") or [],
-                "validated_in_shipped_image": bool(d.get("validated_in_shipped_image")),
-                "usage_verified":             bool(d.get("usage_verified")),
-                # THE THREE-STATE READ, because the bool above cannot answer the
-                # question anyone actually has. `usage_verified: false` conflates
-                # "tested and broken" with "never tested" — and since seal REFUSES the
-                # former, false on disk can only mean the latter, a verdict nobody
-                # reached. Consult this, not the bool.
-                #
-                # A missing key means the artifact predates the field, so the honest read
-                # is `unrecorded` — never a fabricated False, and never `not_attempted`
-                # either. Both would be this row inventing the verdict the producer
-                # declined to make; the second just wears likelier clothes, and it makes
-                # a structurally-unprovable multi-ENV how-to indistinguishable from one
-                # nobody bothered to author. (Unlike the envs[] half above, which
-                # RE-EARNS contract_ok at read time, this is disclosure of a stored
-                # claim: Layer 2 cannot re-anchor here, because
-                # check_workflow_invariants dials out over ssh on a locus:cluster I5
-                # and an inventory listing must not open cluster connections.)
-                # Read through core_data.usage_status, never re-derived here: a local
-                # spelling is one more reading of the field, and for a spec sealed
-                # before `usage_verification` existed it falls to "not_attempted" while
-                # `usage_verified: true` prints directly above it — one row
-                # contradicting itself about one workflow.
-                "usage_verification_status": usage_status(d),
-                "usage_verification_reason": (
-                    (d.get("usage_verification") or {}).get("reason") or ""),
-                "steps_total":     len(steps),
-                # core_data.step_is_validated — BOTH the per-file `validation` records
-                # and the `mark_step_validated` override. Keeping only one half here
-                # would be a drifted copy of the predicate, reporting
-                # `steps_validated: 0` over a run with a full set of passing records.
-                "steps_validated": sum(1 for s in steps if step_is_validated(s)),
-                "test_data_status": _test_data_status(d),
-                "path": str(spec_file),
-            })
-        except Exception as e:      # a malformed artifact is reported, never swallowed
-            workflows.append({"file": spec_file.name, "error": str(e)})
-
+    pipelines = built_pipelines(detail=detail)
     return {
         "envs": envs,
-        "workflows": workflows,
+        "pipelines": pipelines,
         "counts": {
             "envs": len(envs),
             "envs_contract_ok": sum(1 for e in envs if e.get("contract_ok")),
-            "workflows": len(workflows),
+            "pipelines": len(pipelines),
         },
     }

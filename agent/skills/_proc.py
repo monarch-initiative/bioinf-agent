@@ -17,7 +17,7 @@ DELIBERATELY NOT CONSOLIDATED — each is a documented contract, not a duplicate
                          honesty guard that stops a MISSING validator being
                          laundered into a pass. Flattening it reintroduces the fault.
   * env_manager._run_monitored — the psutil process-tree poller; the SOLE
-                         producer of pipeline_step resource_usage (I7).
+                         producer of pipeline_step resource_usage.
 
 Two result spellings, ONE implementation: run_argv is canonical
 ({returncode, stdout, stderr}); run_argv_rc remaps to the {rc, out, err}

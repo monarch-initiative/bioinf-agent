@@ -811,11 +811,13 @@ def test_mcp_wrapper_translates_permission_denied_to_error_dict(monkeypatch, tmp
 def test_deep_remote_cmd_is_pinned():
     """The deep-mode remote shell string, literally. No -maxdepth (recursive
     by design); `head` asks for cap+1 lines so truncation is DETECTED, not
-    guessed."""
+    guessed; the walk is stopped where it runs, and the status is the walk's own
+    unless `head` ended it at the cap."""
     q = shlex.quote(snapshot._FIND_PRINTF)
     cmd = snapshot._ssh_remote_cmd_deep("/scratch/me/proj", None, 100)
-    assert cmd == (f"find /scratch/me/proj '(' -type f -o -type d ')' "
-                   f"-printf {q} | head -n 101")
+    walk = (f"timeout 480 find /scratch/me/proj '(' -type f -o -type d ')' "
+            f"-printf {q} | head -n 101; " + 's=${PIPESTATUS[0]}; [ "$s" -ne 141 ] || exit 0; exit "$s"')
+    assert cmd == f"bash -c {shlex.quote(walk)}"
 
 
 @pytest.mark.integration
@@ -825,13 +827,68 @@ def test_deep_remote_cmd_neutralizes_glob_injection():
     inert."""
     evil = "*.fastq.gz; rm -rf /"
     cmd = snapshot._ssh_remote_cmd_deep("/p", evil, 10)
-    find_part = cmd.split(" | head -n ")[0]
+    bash, flag, walk = shlex.split(cmd)
+    assert (bash, flag) == ("bash", "-c")
+    find_part, rest = walk.split(" | head -n ")
     parsed = shlex.split(find_part)
     assert evil in parsed, f"glob not one quoted argv element: {parsed!r}"
     contaminants = [a for a in parsed
                     if any(c in a for c in [";", "&&", "`"]) and a != evil]
     assert not contaminants, f"metachars leaked out of the glob: {contaminants!r}"
-    assert cmd.endswith("| head -n 11")
+    assert rest.startswith("11; ")
+
+
+def _over_ssh(access_path: Path) -> None:
+    """The fixture's env, reached over ssh: the listing then runs a subprocess."""
+    data = yaml.safe_load(access_path.read_text())
+    data["compute_envs"][0].update({"type": "ssh", "host": "hpc.example.edu", "user": "u"})
+    access_path.write_text(yaml.safe_dump(data))
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("deep", [False, True], ids=["overview", "deep listing"])
+def test_a_cluster_that_does_not_answer_is_an_error_of_that_env_not_an_exception(
+        monkeypatch, _local_access, deep):
+    access_path, proj_dir = _local_access
+    _over_ssh(access_path)
+
+    def silent(argv, *a, **kw):
+        raise subprocess.TimeoutExpired(argv, kw["timeout"])
+    monkeypatch.setattr(subprocess, "run", silent)
+    rec = snapshot.snapshot_project("myproj", path=str(proj_dir) if deep else None,
+                                    access_path=str(access_path))
+    assert rec["entry_count"] == 0
+    assert [e["error"] for e in rec["errors"]] == [
+        f"no answer from laptop within {snapshot._WALK_S + 30 if deep else 120}s"]
+
+
+@pytest.mark.integration
+def test_a_deep_walk_stopped_by_its_time_limit_is_a_short_listing_that_says_so(monkeypatch, _local_access):
+    access_path, proj_dir = _local_access
+    _over_ssh(access_path)
+    reached = f"{proj_dir}/a.fq.gz\t100\t1700000000.0\tf\n"
+    monkeypatch.setattr(subprocess, "run",
+                        lambda *a, **kw: MagicMock(returncode=124, stdout=reached, stderr=""))
+    rec = snapshot.snapshot_project("myproj", path=str(proj_dir), access_path=str(access_path))
+    assert [e["path"] for e in rec["entries"]] == [f"{proj_dir}/a.fq.gz"], "what it reached is kept"
+    assert rec["truncated"] is True
+    assert "too large to walk in 480s" in rec["note"] and "max_entries" not in rec["note"]
+    assert rec["errors"][0]["error"] == "the walk stopped at 480s; the listing holds only what it reached"
+
+
+@pytest.mark.integration
+def test_a_deep_walk_that_could_not_read_everything_keeps_what_it_read_and_says_so(monkeypatch, _local_access):
+    access_path, proj_dir = _local_access
+    _over_ssh(access_path)
+    read = f"{proj_dir}/a.fq.gz\t100\t1700000000.0\tf\n"
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: MagicMock(
+        returncode=1, stdout=read, stderr=f"find: '{proj_dir}/locked': Permission denied\n"))
+    rec = snapshot.snapshot_project("myproj", path=str(proj_dir), access_path=str(access_path))
+    assert [e["path"] for e in rec["entries"]] == [f"{proj_dir}/a.fq.gz"]
+    err = rec["errors"][0]
+    assert err["error"] == ("find could not read everything (rc=1); the listing leaves out what it "
+                            "could not read")
+    assert "locked" in err["stderr"]
 
 
 @pytest.mark.integration

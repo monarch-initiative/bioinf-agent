@@ -8,7 +8,7 @@ bound to the working tree at import time:
   - `_pipeline_state` → the drafts under the workspace's scratch zone (if a draft is
     created)
 
-Both are isolated to tmp here (mirrors the L4 / L5 conftests) so a real build in
+Both are isolated to tmp here (mirrors the L4 conftest) so a real build in
 a test never pollutes the user's production cache or leaks a draft — the leak
 class the L4 conftest documents (a test env_name flowing into a real .sif name).
 """

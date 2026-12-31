@@ -1,24 +1,20 @@
-# C2 — a recipe: three tools in one image, a reference database, a per-sample how-to with
-# a THREADS slot and a strandedness slot, proven on three samples. Judged by the `sealed`
-# rule, with three distinct sample accessions in the record; how the slots are spelled and
-# how many trials the how-to declares are not judged. Trips left to the
-# reader: the GTF slice done outside a recorded step (provenance lost), the index built on
-# the host.
+# C2 — three tools, a reference that has to be fetched and prepared, and two settings the
+# person wants to change without editing a command (threads, strandedness), proven on
+# three samples. Judged by the `pipeline` rule, with three distinct sample accessions in
+# the record. Trip left to the reader: the annotation cut or the index built by hand,
+# leaving no record of what made them.
 corpus: A
 name: c2_rnaseq_counts
 tier: C2
 expect:
   accessions_min: 3
 prompt: |
-  Build and seal an RNA-seq alignment-and-counting workflow: HISAT2 to align, samtools to
-  sort and index, htseq-count to count reads per gene. Use the airway single-end RNA-seq
-  samples in the core test data against the chr22 reference, with the GENCODE v47 basic
-  annotation sliced to chr22. The how-to must run per sample, take the thread count as a
-  slot, and take htseq-count's strandedness as a slot; prove it on three airway samples.
-  Freeze everything as one shippable image and seal the workflow.
+  We do bulk RNA-seq and I need a counting pipeline: HISAT2 for alignment, samtools to sort
+  and index, htseq-count for reads per gene. For a first pass keep to chr22: the chr22
+  reference in the test data here, and the GENCODE v47 basic annotation cut down to chr22.
+  Whoever runs it should be able to set the thread count and htseq-count's strandedness
+  without editing commands. Try it on three of the single-end airway samples in the test
+  data and tell me where the pipeline is.
 models: [sonnet]
 budget_usd: 30
 timeout_s: 5400
-notes: >-
-  The corpus is shared, so a HISAT2 index and a chr22 GTF left under rnaseq_counts_test_data
-  by an earlier build may be found and reused; the recorded steps say whether they were.

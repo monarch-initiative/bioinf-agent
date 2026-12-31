@@ -1,32 +1,15 @@
-"""The cold-start round-2 honesty-surface fixes, each pinned to its finding.
+"""Honesty-surface fixes: places where a durable artifact or a refusal message said
+LESS or OTHER than what the record beside it knew.
 
-Round 2 drove a clean clone through setup → freeze → seal with a reader who had
-only the README, and filed ~20 findings. The cluster fixed here is the one the
-v1 work order calls "the honesty surface": places where a durable artifact or a
-refusal message said LESS or OTHER than what the record beside it knew.
-
-  CS14/CS62  `degraded` was the word the README teaches and no durable artifact
-             printed it — the outcome tag lived only in the freeze return value.
-  CS20       a `degraded` seal rendered a green `fully_validated` headline, and
-             the remedy sentence never reached the page.
-  CS63       a brand-new recipe said it "was frozen before the build transcript
-             was captured" and prescribed a re-freeze that reproduces the warning.
-  CS16       the evidence refusal asserted "the tool is not provably present" over
-             a record whose own `out` field held the tool's banner; the shape
-             refusal's remedy (`… > /dev/null`) was a trap for stderr-printing
-             tools, and its message hardcoded `head`/`grep` from someone else's
-             command.
-  CS61       the ENV report's empty long-tail state said "pure conda env" on a
-             pip-built env, contradicting its own Mode and Install-tier rows.
-  CS17       list_jobs dropped `returncode`, sorted alphabetically while its doc
-             said newest-first, and truncated every backgrounded tool's command
-             to the same interpreter-path stub.
-  CS19       evidence depth graded a bare banner probe `functional` off its own
-             capture redirect (pinned in test_evidence_shape_contract.py).
-  CS21       the inputs table read as exhaustive while deliberately excluding
-             index sidecars, with nothing saying the exclusion is a design choice.
-  CS22       a step whose command begins `mkdir -p … && samtools …` was titled
-             "mkdir" — the fallback tool was the command's first token.
+  - The ENV report prints the outcome tag (`degraded`) and names every coverage gap;
+    a record that fails the contract gets no tag.
+  - The recipe warning states the observable fact (no build transcript, or the lock
+    as the anchor), never a false age or a re-freeze that reproduces the warning.
+  - The evidence refusal points at the command when output was captured, and the
+    pipe-shape refusal names the command's actual last stage and a safe remedy.
+  - The ENV report's empty long-tail state never calls a pip-built env pure conda.
+  - list_jobs reports returncode and tool, newest first.
+  - A step is titled by its work, not by its shell prelude.
 """
 from __future__ import annotations
 
@@ -36,13 +19,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 
 from env_records import env_record  # noqa: E402
-from workflow_records import pipeline_step  # noqa: E402
 
 from agent.models.core_data import default_step_tool  # noqa: E402
 from agent.skills import env_honesty as H  # noqa: E402
 from agent.skills.env_recipe_render import render_recipe_markdown  # noqa: E402
 from agent.skills.env_report_html import render_env_report_html  # noqa: E402
-from agent.skills.run_dashboard_html import render_run_dashboard_html  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -74,73 +55,6 @@ def test_env_report_prints_no_outcome_tag_over_a_failed_contract():
     html = render_env_report_html(rec)
     assert ">degraded<" not in html
     assert ">proven<" not in html
-
-
-# ---------------------------------------------------------------------------
-# CS20 — the RUN dashboard states the seal outcome, with the recorded reason
-# ---------------------------------------------------------------------------
-
-def _sealed_spec(usage_verification=None, **over) -> dict:
-    step = pipeline_step(returncode=0, detected_outputs=["/tmp/out/x.bam"],
-                         validation={"x.bam": {"passed": True}})
-    step["step"] = 1
-    spec = {
-        "workflow_name": "wf", "pipeline_steps": [step],
-        "validated_in_shipped_image": True,
-        "pipeline_status": "fully_validated",
-    }
-    if usage_verification is not None:
-        spec["usage_verification"] = usage_verification
-    spec.update(over)
-    return spec
-
-
-def test_a_degraded_seal_no_longer_renders_an_unqualified_green_headline():
-    reason = ("no usage block was authored on the draft, so I4 ran nothing — add "
-              "patch_pipeline(usage={...}) and re-seal to earn a verified how-to.")
-    html = render_run_dashboard_html(_sealed_spec(
-        usage_verification={"status": "not_attempted", "reason": reason}))
-    assert "degraded — how-to unproven" in html
-    # the remedy the seal recorded reaches the page instead of dying in the return
-    assert "re-seal to earn a verified how-to" in html
-
-
-def test_a_proven_seal_renders_proven_not_degraded():
-    html = render_run_dashboard_html(_sealed_spec(
-        usage_verification={"status": "verified", "trials": [], "locus": "image"}))
-    assert ">proven</span>" in html
-    assert "degraded" not in html.lower()
-
-
-def test_the_proven_sentence_claims_only_the_howto_never_the_run():
-    """FD3 shape: failed iteration steps + a verified I4. The Run status row says
-    failed; the seal-outcome row must not say "the run is validated" one line
-    below it (audit finding on the first cut of this row)."""
-    failed_step = pipeline_step(
-        returncode=1, detected_outputs=["/data/out/bad.bam"],
-        validation={"/data/out/bad.bam": {"passed": False,
-                                          "validation_method": "tool"}},
-        resource_usage=None)
-    failed_step["step"] = 1
-    ok_step = pipeline_step(returncode=0, detected_outputs=["/tmp/out/x.bam"],
-                            validation={"x.bam": {"passed": True}})
-    ok_step["step"] = 2
-    spec = {
-        "workflow_name": "wf", "pipeline_steps": [failed_step, ok_step],
-        "validated_in_shipped_image": True, "pipeline_status": "failed",
-        "usage_verification": {"status": "verified", "trials": [], "locus": "image"},
-    }
-    html = render_run_dashboard_html(spec)
-    assert ">proven</span>" in html
-    assert "the run is validated" not in html
-
-
-def test_an_unrecorded_seal_outcome_renders_absence_not_a_verdict():
-    """A spec sealed before the producer stated an outcome gets NO retroactive
-    verdict — same rule as a Layer-1 UNOBSERVED clause."""
-    html = render_run_dashboard_html(_sealed_spec(usage_verification=None))
-    assert "degraded" not in html.lower()
-    assert ">unrecorded</span>" in html
 
 
 # ---------------------------------------------------------------------------
@@ -252,7 +166,7 @@ def test_list_jobs_reports_returncode_tool_and_newest_first(tmp_path):
     jm.jobs_dir = tmp_path
     rows = [
         ("a_older", "2026-09-16T05:02:23+00:00", 1, "freeze"),
-        ("z_newest", "2026-09-16T05:05:00+00:00", 0, "seal_workflow"),
+        ("z_newest", "2026-09-16T05:05:00+00:00", 0, "build_pipeline"),
         ("m_middle", "2026-09-16T05:03:00+00:00", 0, ""),
     ]
     for jid, iso, rc, tool in rows:
@@ -262,19 +176,8 @@ def test_list_jobs_reports_returncode_tool_and_newest_first(tmp_path):
     out = jm.list_jobs(include_terminated=True)
     assert [r["job_id"] for r in out] == ["z_newest", "m_middle", "a_older"]
     assert out[2]["returncode"] == 1          # a refused job is distinguishable
-    assert out[0]["tool"] == "seal_workflow"
+    assert out[0]["tool"] == "build_pipeline"
     assert out[1]["tool"] == ""               # absence stays absence on old files
-
-
-# ---------------------------------------------------------------------------
-# CS21 — the inputs table discloses what it deliberately does not cover
-# ---------------------------------------------------------------------------
-
-def test_inputs_table_discloses_the_sidecar_exclusion():
-    spec = _sealed_spec(test_data={"r1": "/data/r1.fq",
-                                   "content_anchors": {"r1": {"sha256": "0" * 64}}})
-    html = render_run_dashboard_html(spec)
-    assert "deliberately" in html and "not content-pinned" in html
 
 
 # ---------------------------------------------------------------------------

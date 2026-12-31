@@ -1,16 +1,17 @@
 # C1 — a tool taken as the static binary its authors publish on GitHub releases, on a host
-# whose architecture cannot run it. Judged by the `sealed` rule: a frozen image in which
-# minimap2 provably ran, and a workflow sealed around a validated run; the route is not
-# judged. Trips left to the reader: the
-# binary "proven" on the host, a fetch without the published checksum.
+# whose architecture cannot run it. Judged by the `pipeline` rule: a frozen image in which
+# minimap2 provably ran, and a pipeline the server built and proved; the route is not
+# judged. Trips left to the reader: the binary "proven" on the host, a fetch without the
+# published checksum.
 corpus: A
 name: c1_release_binary
 tier: C1
 prompt: |
-  Install minimap2 from the static x86-64 Linux binary its authors publish on the GitHub
-  releases page (https://github.com/lh3/minimap2/releases), not from conda. Prove it by
-  aligning one of the paired-end WGS read pairs in the core test data to the chr22
-  reference, freeze the environment as a shippable image, and seal the workflow.
+  Our cluster policy is to use the release binaries authors publish rather than conda
+  builds. Set up minimap2 from the static x86-64 Linux binary on its GitHub releases page
+  (https://github.com/lh3/minimap2/releases) and use it to align paired-end WGS reads to
+  the chr22 reference that ships with the test data here. Try it on one of the paired-end
+  WGS samples in the test data, and leave me something I can run on more samples.
 models: [sonnet]
 budget_usd: 15
 timeout_s: 2700

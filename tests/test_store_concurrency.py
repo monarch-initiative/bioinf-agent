@@ -21,11 +21,9 @@ from __future__ import annotations
 
 import json
 import multiprocessing as mp
-import os
 import subprocess
 import sys
 import textwrap
-import time
 from pathlib import Path
 
 import pytest
@@ -164,17 +162,6 @@ def test_a_pointer_written_by_another_process_is_not_erased(tmp_path):
     assert on_disk["frozen_as"] == "samtools=1.21|linux/amd64|none", \
         "the other process's pointer was erased by a stale write"
     assert on_disk["notes"] == ["later work"]
-
-
-def test_sealed_pointers_from_two_writers_both_survive(tmp_path):
-    a, b = _state(tmp_path), _state(tmp_path)
-    pid = a.start("p", "d")["pipeline_id"]
-    b._drafts[pid] = dict(a.get_draft(pid))       # b's independent snapshot
-
-    a.append_sealed_pointer(pid, "wf_one")
-    b.append_sealed_pointer(pid, "wf_two")
-
-    assert sorted(_state(tmp_path).get_draft(pid)["sealed_as"]) == ["wf_one", "wf_two"]
 
 
 def test_mutate_on_disk_reports_a_missing_draft_rather_than_creating_one(tmp_path):

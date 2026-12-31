@@ -1,7 +1,5 @@
 """
-L5 — Workflow run honesty. The recorded run IS the truth. Tests ensure
-detected_outputs come from inside project_root (not harness tmpfiles),
-output_types lookups don't silently fall through to expected_type="any",
-seal refuses on I3/I6/I7/I8 violations, and the end-to-end lifecycle
-ends in an honest WorkflowSpec.
+L5 — Run honesty. A step's detected outputs come from the snapshot of its
+watch directory: a watch directory outside the project root records only
+files that resolve under it, and OS metadata files are never outputs.
 """

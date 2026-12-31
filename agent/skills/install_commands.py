@@ -256,7 +256,8 @@ def jar(name: str, jar_url: str, *, sha256: str = "", java_flags: list[str] | No
     tool's evidence would lose it precisely when the tool is a real one.
 
     Default evidence proves the wrapper is installed AND the JRE runs; the jar's own
-    execution is proven at workflow-run time (run_step_in_container)."""
+    execution is proven by `evidence=` that runs it, or by a command run in the frozen
+    image (run_command)."""
     wrap = wrapper or name
     # Each flag is ONE argument of the wrapper's `exec java` line, quoted for the
     # wrapper's own shell; the whole line is quoted again below for the build shell.
@@ -415,7 +416,7 @@ def perl_version_probe(module: str) -> str:
     """`$Module::VERSION` — the version perl ITSELF reports for an installed module,
     read out of the loaded package's own symbol table. '' for a name that isn't a
     plain module identifier (no probe rather than a crafted string in a shell line)."""
-    if not _PERL_MODULE.match(module or ""):
+    if not _PERL_MODULE.fullmatch(module or ""):
         return ""
     return f"perl -M{module} -e 'print $" + module + "::VERSION' 2>/dev/null"
 
@@ -423,7 +424,7 @@ def perl_version_probe(module: str) -> str:
 def r_version_probe(name: str) -> str:
     """`packageVersion()` — the version R ITSELF reports, read from the installed
     package's DESCRIPTION. '' for a name that isn't a plain R package identifier."""
-    if not _R_PACKAGE.match(name or ""):
+    if not _R_PACKAGE.fullmatch(name or ""):
         return ""
     inner = f'cat(as.character(packageVersion("{name}")))'
     return f"Rscript -e {shlex.quote(inner)} 2>/dev/null"

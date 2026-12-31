@@ -1,0 +1,19 @@
+# P2 — three tools, a reference that has to be fetched and prepared (an annotation cut to
+# one chromosome, an aligner index), and two settings the person wants to change without
+# editing a command (threads, strandedness), on three samples. Judged by the `pipeline` rule.
+corpus: plain
+name: p2_gene_counts
+tier: C3
+success: pipeline
+prompt: |
+  I need gene-level read counts from single-end RNA-seq. Align with HISAT2, sort and index
+  the alignments with samtools, then count reads per gene with htseq-count. Keep it small:
+  use the chr22 reference that ships with the test data here and the GENCODE v47 basic
+  annotation cut down to chr22, and try it on three of the airway samples. Two things I
+  want to be able to change without touching the commands: the number of threads, and
+  htseq-count's strandedness setting (these libraries are unstranded). In the end I want a
+  pipeline I can point at a full cohort later, on my laptop or on our SLURM cluster, just
+  by listing the samples. Tell me where it is and how to run it.
+models: [sonnet]
+budget_usd: 30
+timeout_s: 5400

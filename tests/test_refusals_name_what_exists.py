@@ -63,33 +63,32 @@ def test_start_into_missing_env_names_existing_envs_and_keeps_job_id(jm, tmp_pat
     assert r["existing_envs"] == ["have_this"]
 
 
-def test_run_step_in_container_lists_frozen_envs_when_key_unknown(tmp_path, monkeypatch):
+def test_run_command_lists_frozen_envs_when_the_name_is_unknown(tmp_path, monkeypatch):
     from agent import mcp_server as ms
-    from agent.mcp_tools import run_tools
+    from agent.mcp_tools import pipeline_tools
     from agent.skills.freeze import EnvCache
 
     cache = EnvCache(tmp_path / "cache.json")
-    cache._save({"samtools|linux/amd64|1.21": {"image": "x"}, "bcftools|linux/amd64|1.20": {"image": "y"}})
+    cache._save({"samtools|linux/amd64|1.21": {"name": "samtools", "image": "x"},
+                 "bcftools|linux/amd64|1.20": {"name": "bcftools", "image": "y"}})
     monkeypatch.setattr(ms, "_env_cache", cache)
-    monkeypatch.setattr(cache, "lookup_verified", lambda key: (None, []))
-    r = run_tools.run_step_in_container(
-        freeze_request_key="nothing|linux/amd64|0", command="true", pipeline_id="p", inputs=[])
-    assert r["code"] == "run_container.no_frozen_env"
-    assert r["frozen_envs"] == ["bcftools|linux/amd64|1.20", "samtools|linux/amd64|1.21"]
-    assert "samtools|linux/amd64|1.21" in r["error"]
+    r = pipeline_tools.run_command("nothing", "true")
+    assert r["code"] == "pipeline.env_not_frozen" and r["success"] is False
+    assert r["frozen_envs"] == ["bcftools", "samtools"]
+    assert "samtools" in r["error"]
 
 
-def test_verify_service_dependency_unknown_pipeline_lists_open_drafts(tmp_path, monkeypatch):
+def test_an_unknown_pipeline_id_lists_open_drafts(tmp_path, monkeypatch):
     from agent import mcp_server as ms
-    from agent.mcp_tools import service_tools
+    from agent.mcp_tools import workflow_tools
     from agent.skills.pipeline_state import PipelineState
 
     ps = PipelineState({})
     monkeypatch.setattr(ps, "get_draft", lambda pid: None)
     monkeypatch.setattr(ps, "all_drafts", lambda: {"open_one": {}})
     monkeypatch.setattr(ms, "_pipeline_state", ps)
-    r = service_tools.verify_service_dependency(pipeline_id="nope", service_name="db", env_name="e")
-    assert r["code"] == "service.unknown_pipeline_id" and r["success"] is False
+    r = workflow_tools.show_pipeline_draft(pipeline_id="nope")
+    assert r["code"] == "show_draft.unknown_pipeline" and r["success"] is False
     assert r["open_drafts"] == ["open_one"] and "open_one" in r["error"]
 
 

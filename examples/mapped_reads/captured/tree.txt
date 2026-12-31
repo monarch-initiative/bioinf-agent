@@ -1,0 +1,17 @@
+.pipeline/MANIFEST.sha256
+.pipeline/pipeline.yaml
+bin/combine.sh
+launcher.sh
+main.nf
+nextflow.config
+params.yaml
+pipeline.html
+runs/<stamp>/nextflow.log
+runs/<stamp>/params.json
+runs/<stamp>/proof.stderr
+runs/<stamp>/proof.stdout
+runs/<stamp>/report.html
+runs/<stamp>/samples.csv
+runs/<stamp>/timeline.html
+runs/<stamp>/trace.txt
+samples.csv

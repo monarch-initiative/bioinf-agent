@@ -12,8 +12,8 @@ in another. Concretely:
 
 ``workspace_root()`` — THE ARTIFACTS
     Everything the agent PRODUCES: one directory per environment holding its
-    image tarball, ENV report, recipes, attestation and the workflows sealed on
-    it (``environments/<name>/``), rendered pipelines (``pipelines/``), job
+    image tarball, ENV report, recipes and attestation (``environments/<name>/``),
+    built pipelines (``pipelines/``), job
     state and drafts (``scratch/``). Default ``~/bioinf_workspace`` —
     deliberately the same place the config menu offers as the local compute
     env's zone defaults, so one folder holds everything the agent makes.
@@ -34,7 +34,6 @@ Unusable roots are diagnosed by ``scripts/doctor.py``, where a human can act.
 from __future__ import annotations
 
 import os
-import re
 from pathlib import Path
 
 #: The artifact root's directory name under $HOME. A default CONVENTION, not a
@@ -95,11 +94,10 @@ def workspace_root() -> Path:
 #   ARTIFACTS (under workspace_root() — they outlive any clone):
 #     scratch       delete freely — job state, drafts, step logs, the bridge's receipts
 #     environments  NEVER delete — one directory per env: the record (ENV report,
-#                   recipes, attestation, every workflow sealed on it with its RUN
-#                   page) beside the image tarball it describes; the registry
+#                   recipes, attestation) beside the image tarball it describes; the registry
 #                   (_env_cache.json) at the top. The tarball alone is rebuildable
 #                   from the recipe; the rest IS the deliverable
-#     pipelines     delete, re-render from the sealed workflow   hand over as a directory
+#     pipelines     delete, rebuild from the description its record carries   hand over as a directory
 #     common_data   delete, refetch from the source URL the record names
 #     experiments   delete freely — headless runs of the agent (scripts/experiments.py),
 #                   each one a transcript plus the isolated workspace it produced
@@ -131,16 +129,6 @@ def conda_envs_dir() -> Path:
 
 ENVIRONMENTS = "environments"
 ENV_CACHE_FILE = "_env_cache.json"
-WORKFLOW_SUFFIX = ".workflow.yaml"
-#: A spec a re-seal with supersede=True keeps beside the live one.
-_SUPERSEDED_RE = re.compile(r"\.superseded\.\d+" + re.escape(WORKFLOW_SUFFIX) + "$")
-
-
-def superseded_workflow_name(name: str, n: int) -> str:
-    """The file name the n-th superseded spec of workflow `name` is kept under."""
-    return f"{name}.superseded.{n}{WORKFLOW_SUFFIX}"
-
-
 def environments_dir() -> Path:
     """The environments zone — ``<workspace>/environments``, the same folder the
     config menu offers as the local compute env's container zone. One
@@ -151,9 +139,8 @@ def environments_dir() -> Path:
 
 def env_dir(name: str) -> Path:
     """One frozen environment's directory: ``<name>.tar`` once it ships, the ENV
-    report, attestation and both recipe forms, and every workflow sealed on the
-    env (``<workflow>.workflow.yaml`` + ``<workflow>.RUN.html``). Created on
-    demand — the caller is about to write."""
+    report, attestation and both recipe forms. Created on demand — the caller is
+    about to write."""
     return _zone(environments_dir() / name)
 
 
@@ -173,49 +160,20 @@ def env_cache_path() -> Path:
     return environments_dir() / ENV_CACHE_FILE
 
 
-def sealed_workflow_paths(root: Path | None = None) -> list[Path]:
-    """Every live sealed workflow spec, across every env directory of the
-    environments zone (or of `root`, another such zone), sorted by name; a spec a
-    re-seal superseded is kept on disk but is not one of them."""
-    root = Path(root) if root is not None else workspace_root() / ENVIRONMENTS
-    if not root.is_dir():
-        return []
-    return sorted((p for p in root.glob(f"*/*{WORKFLOW_SUFFIX}")
-                   if p.is_file() and not _SUPERSEDED_RE.search(p.name)),
-                  key=lambda p: (p.name, str(p)))
-
-
-def sealed_workflow_names() -> list[str]:
-    return [p.name[: -len(WORKFLOW_SUFFIX)] for p in sealed_workflow_paths()]
-
-
-def find_sealed_workflows(name: str) -> list[Path]:
-    """Every spec named ``name`` — more than one means two envs each sealed a
-    workflow under the same name, which the seal's overwrite guard refuses."""
-    return [p for p in sealed_workflow_paths() if p.name == f"{name}{WORKFLOW_SUFFIX}"]
-
-
-def sealed_workflow_path(name: str) -> Path | None:
-    """The one sealed spec named ``name``, or None when there is none or the name
-    is not unique (``find_sealed_workflows`` shows the duplicates)."""
-    found = find_sealed_workflows(name)
-    return found[0] if len(found) == 1 else None
-
-
 def common_data_dir() -> Path:
     """Reference data the agent downloads for a LOCAL run — genomes, annotations,
     public databases — under ``<workspace>/common_data``, the same folder the config
     menu offers as the local compute env's common-data zone, so a local download
     lands where a cluster download lands on its env. Refetchable from its source URL;
-    the sealed record pins it by sha256, not by location."""
+    a pipeline's record pins a file it read by content, not by location."""
     return _zone(workspace_root() / "common_data")
 
 
 def pipelines_dir() -> Path:
-    """Rendered pipelines — one directory per pipeline (the typed record, the
+    """Built pipelines — one directory per pipeline (the typed record, the
     stage scripts, main.nf and nextflow.config, the samplesheet template, the
-    explain page). An ARTIFACT: rendered from a sealed workflow,
-    handed over as a directory, run without the agent."""
+    explain page). An ARTIFACT: generated by build_pipeline from a written
+    description, handed over as a directory, run without the agent."""
     return _zone(workspace_root() / "pipelines")
 
 

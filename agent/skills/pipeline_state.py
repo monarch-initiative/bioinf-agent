@@ -3,13 +3,13 @@ PipelineState — server-side accumulator for in-progress pipeline installs.
 
 Each merging MCP tool can optionally pass `pipeline_id`; the accumulator
 appends or patches the right slot in a disk-backed draft so the LLM never
-has to hand-assemble the final spec.
+has to hand-assemble the record freeze reads.
 
   Draft path  → <workspace>/scratch/pipeline_drafts/{pipeline_id}.draft.yaml
 
 Drafts are in-flight state and live in the scratch zone, never beside the
 deliverables: a listing of environments/<name>/ shows only what shipped (the
-image, its ENV report, recipes, attestation and sealed workflows), so a
+image, its ENV report, recipes and attestation), so a
 half-finished install is never confused with a frozen artifact.
 
 The accumulator is opt-in: every merging tool also works without a
@@ -35,36 +35,6 @@ from agent.skills.outcomes import refused
 from agent.skills import workspace
 
 
-def validation_key(path: str) -> str:
-    """THE key a step's validation record is filed under: the output's absolute, resolved
-    path. One definition, used by the store (`PipelineState.add_validation`), by the
-    readers (`spec_writer` I3), and by the response builders — so the record, the invariant
-    and what the agent is shown all name the same thing.
-
-    Why not the basename: a basename is not an identity. Two outputs of one step routinely
-    share one (`.../sampleA/counts.tsv`, `.../sampleB/counts.tsv`), and keying on it meant
-    the later validation overwrote the earlier — deleting a `passed: False` that I3 exists
-    to refuse on. Resolution also collapses `./out/x.bam` and `/abs/out/x.bam` to one key,
-    so re-validating the same file updates its record instead of creating a second."""
-    try:
-        return str(Path(path).resolve())
-    except Exception:                      # unresolvable (broken symlink, odd mount)
-        return str(path)
-
-
-def validation_covers(validation: dict, output_path: str) -> bool:
-    """Does `validation` hold a record for this output? The READ side of `validation_key`.
-
-    Accepts the canonical path key, the raw string as filed, and the bare basename
-    (records written before path keys existed). The basename fallback is last and
-    narrow: on a path-keyed record no output's basename matches any key."""
-    if not isinstance(validation, dict) or not validation:
-        return False
-    return (output_path in validation
-            or validation_key(output_path) in validation
-            or Path(output_path).name in validation)
-
-
 class PipelineState:
     def __init__(self, config: dict):
         self.config = config
@@ -86,9 +56,8 @@ class PipelineState:
         Deciding it from the cache is the destructive form of cache staleness: a
         second process calling `start("p")` sees "p" missing from its OWN map, creates
         a fresh empty draft, and persists it over a draft the first process has been
-        filling. Everything already
-        recorded — install steps, test data, validations — gone, and reported as a clean
-        new pipeline rather than as an error."""
+        filling. Everything already recorded — packages, install steps — gone, and
+        reported as a clean new pipeline rather than as an error."""
         path = self._draft_path(pipeline_name)
         with _store_lock.locked(path):
             existing = self._read_draft_file(pipeline_name)
@@ -148,10 +117,8 @@ class PipelineState:
         once at `__init__` is merely a cache in one process, and with two processes
         it is a LIE — and there are two whenever a primitive runs in a detached
         child. A background install writes its `install_step` to disk and exits; a
-        long-lived server's map would still hold the pre-install draft, and since
-        `seal_workflow` reads the draft through THIS method, that step would be
-        INVISIBLE to the seal — a workflow silently sealed without the step that did
-        the work.
+        long-lived server's map would still hold the pre-install draft, and a reader
+        of the draft would not see the step that did the work.
 
         Re-reading also refreshes the cache, so the in-memory copy converges on disk
         instead of drifting further from it with every call.
@@ -257,16 +224,6 @@ class PipelineState:
             draft["frozen_as"] = request_key
         self.mutate_on_disk(pipeline_id, _set)
 
-    def append_sealed_pointer(self, pipeline_id: str, workflow_name: str) -> None:
-        """Record which workflow(s) this pipeline has sealed. A LIST — one draft
-        may seal many workflows (seal does not pop the draft). Orientation only;
-        `current_state` re-earns SEALED by matching the spec to this pipeline."""
-        def _append(draft):
-            sealed = draft.setdefault("sealed_as", [])
-            if workflow_name not in sealed:
-                sealed.append(workflow_name)
-        self.mutate_on_disk(pipeline_id, _append)
-
     def delete_draft_file(self, pipeline_id: str) -> None:
         path = self._draft_path(pipeline_id)
         if path.exists():
@@ -291,8 +248,7 @@ class PipelineState:
 
     def cache_search_result(self, pipeline_id: str, name: str, entry: dict) -> bool:
         """Store search_package metadata (description, homepage, input/output types)
-        keyed by package name. Used by spec_writer's finalize-time package
-        derivation to annotate records without re-querying."""
+        keyed by package name."""
         def _apply(draft):
             cache = draft.setdefault("search_cache", {})
             cache[name] = {**(cache.get(name) or {}), **entry}
@@ -300,8 +256,7 @@ class PipelineState:
 
     def cache_verification(self, pipeline_id: str, name: str, entry: dict) -> bool:
         """Store verify_installation result (verify_command, verify_output)
-        keyed by package name. Used by spec_writer's finalize-time package
-        derivation to attach verification info to the rebuilt records."""
+        keyed by package name."""
         def _apply(draft):
             verifications = draft.setdefault("verifications", {})
             verifications[name] = {**(verifications.get(name) or {}), **entry}
@@ -346,33 +301,6 @@ class PipelineState:
         Returns the step number."""
         return self._add_to_step_list(pipeline_id, "install_steps", step_data, replace_step)
 
-    def remove_step(self, pipeline_id: str, step: int) -> dict:
-        """Drop pipeline_steps[step-1] when that step FAILED (rc != 0): a recorded attempt
-        the author abandons rather than retries. A step that ran clean is evidence and
-        stays — it is replaced through its run primitive (`step=N`), never dropped. Later
-        steps are renumbered so `step` stays 1-based and contiguous. Returns
-        `{ok, remaining}` or `{ok: False, reason}`."""
-        def _apply(draft):
-            steps = draft.get("pipeline_steps", [])
-            if step < 1 or step > len(steps):
-                return {"ok": False,
-                        "reason": f"the draft has {len(steps)} pipeline_steps; there is no step {step}"}
-            rc = steps[step - 1].get("returncode") if isinstance(steps[step - 1], dict) else None
-            if rc in (0, None):
-                return {"ok": False,
-                        "reason": (f"step {step} exited {rc}: a step that ran is evidence and is not "
-                                   f"dropped; re-run it with step={step} on its run primitive to "
-                                   f"replace it")}
-            del steps[step - 1]
-            for i, st in enumerate(steps, start=1):
-                if isinstance(st, dict):
-                    st["step"] = i
-            return {"ok": True, "remaining": len(steps)}
-        ok, hit = self._mutate(pipeline_id, _apply)
-        if not ok or hit is None:
-            return {"ok": False, "reason": f"unknown pipeline_id {pipeline_id!r}"}
-        return hit
-
     def _add_to_step_list(
         self,
         pipeline_id: str,
@@ -397,8 +325,8 @@ class PipelineState:
         Either way the prior entry at N is DELETED and none of its fields survive
         into the new one — appending without removal leaves both the rc=1 and rc=0
         records in install_steps and surfaces as duplicate installs in the freeze
-        replay; merging would let a host re-run inherit the container run's
-        `ran_in_container` / `container_image_digest` and claim its badge.
+        replay; merging would let a re-run inherit fields that describe the
+        execution it replaced.
         """
         def _apply(draft):
             nonlocal step_data
@@ -425,9 +353,8 @@ class PipelineState:
                     return new_index
                 # Edit-in-place (success-keeps-position OR rc unknown): the new
                 # record IS slot N. Nothing is carried over from the entry it
-                # replaces — where a step ran, which image it ran in, its cluster
-                # receipts and its per-file validation records describe ONE
-                # execution, and a re-run earns its own or has none.
+                # replaces — its outputs, resource usage and return code describe
+                # ONE execution, and a re-run earns its own or has none.
                 steps.insert(replace_step - 1, {**step_data, "step": replace_step})
                 return replace_step
             new_index = len(steps) + 1
@@ -436,174 +363,27 @@ class PipelineState:
             return new_index
         return self._mutate(pipeline_id, _apply)[1]
 
-    def mark_pipeline_step_validated(
-        self,
-        pipeline_id: str,
-        step: int,
-        validation_status: str,
-    ) -> bool:
-        """Set validation_status on pipeline_steps[step-1]. Returns False if
-        the pipeline or step is unknown."""
-        def _apply(draft):
-            steps = draft.get("pipeline_steps", [])
-            if step < 1 or step > len(steps):
-                return False
-            steps[step - 1]["validation_status"] = validation_status
-            return True
-        ok, hit = self._mutate(pipeline_id, _apply, default=False)
-        return bool(ok and hit)
-
-    def add_validation(
-        self,
-        pipeline_id: str,
-        step: int,
-        path: str,
-        validation_result: dict,
-    ) -> bool:
-        """File one output's validation result under the step.
-
-        The key is normalized HERE, by `validation_key`, and not by the caller. A
-        caller-chosen key like `Path(path).name` makes two outputs of one step that
-        share a basename (`/out/a/result.bam` and `/out/b/result.bam`, the ordinary
-        shape of a per-sample fan-out) collide on one key, and the SECOND write
-        silently destroys the first.
-
-        That is not a cosmetic loss. I3's non-overridable clause refuses a seal when
-        any validation record says `passed: False` — and the erased record is the
-        failing one whenever the failure comes first. Evidence that exists and says
-        FAILED cannot be un-failed by an assertion — but it could be overwritten by
-        an unrelated file that happened to share a name.
-
-        A key rule enforced at every call site is a key rule with N chances to
-        differ; the store owns it, so passing a bare basename simply files it under
-        that basename and a path files it under the path."""
-        return self.add_validations(pipeline_id, step, {path: validation_result})
-
-    def add_validations(
-        self,
-        pipeline_id: str,
-        step: int,
-        results: dict,
-    ) -> bool:
-        """File every output's validation result under the step in ONE write.
-
-        `results` is `{path: validation_result}`, keyed here by `validation_key` like
-        the single form. A step that writes a tree of outputs (a sweep leaving a file
-        per disease) has hundreds or thousands of them, and one draft write per file
-        re-reads and re-dumps the whole draft each time — a cost that grows with every
-        record already filed, so the thousandth write pays for the first nine hundred
-        and ninety-nine. One mutation files them all at the cost of one."""
-        def _apply(draft):
-            steps = draft.get("pipeline_steps", [])
-            if step < 1 or step > len(steps):
-                return False
-            s = steps[step - 1]
-            bucket = s.setdefault("validation", {})
-            for path, result in results.items():
-                bucket[validation_key(path)] = result
-            return True
-        ok, hit = self._mutate(pipeline_id, _apply, default=False)
-        return bool(ok and hit)
-
-    def set_test_data(self, pipeline_id: str, test_data: dict) -> bool:
-        """Record the draft's test_data block, constructed through `TestDataRef` so a
-        block the model refuses (a flat field contradicting `samples[0]`, a malformed
-        anchor) never reaches the draft; a malformed block raises at the producer."""
-        from agent.models.core_data import TestDataRef, test_data_block
-        block = test_data_block(TestDataRef.model_validate(test_data))
-        return self._mutate(
-            pipeline_id, lambda draft: draft.__setitem__("test_data", block))[0]
-
-    def upsert_service_dependency(
-        self, pipeline_id: str, name: str, fields: dict
-    ) -> Optional[int]:
-        """Append or update a service_dependency by name. Used by start_service
-        / verify_service_dependency to register declarations and append probes
-        to health_check_log. Replacement is field-merge: new fields are deep-
-        merged into the existing entry, NOT a wholesale clobber, so an initial
-        declaration (name/start_command/health_check_command/…) survives a
-        later upsert that only appends a probe.
-
-        For the `health_check_log` field specifically, source entries are
-        APPENDED to the existing list rather than replacing it — every probe
-        observed by the runtime accumulates.
-        """
-        def _apply(draft):
-            deps = draft.setdefault("service_dependencies", [])
-            for i, d in enumerate(deps):
-                if isinstance(d, dict) and d.get("name") == name:
-                    merged = dict(d)
-                    for k, v in fields.items():
-                        if k == "health_check_log" and isinstance(v, list):
-                            existing = merged.get("health_check_log") or []
-                            merged["health_check_log"] = list(existing) + list(v)
-                        else:
-                            merged[k] = v
-                    deps[i] = merged
-                    return i
-            deps.append({"name": name, **fields})
-            return len(deps) - 1
-        return self._mutate(pipeline_id, _apply)[1]
-
-    def add_authored_artifact(self, pipeline_id: str, artifact: dict) -> Optional[int]:
-        """Append (or replace by path) an AuthoredArtifact entry.
-
-        Records of agent-authored files — driver scripts, synthetic test
-        inputs, staged transformations — so the pipeline composes honestly:
-        every step input traces to either a prior step's output OR a recorded
-        external source. The path joins the I8 universe, and the seal re-hashes
-        the file against the recorded sha256.
-
-        Replace-by-path semantics means the agent can iterate on a script
-        without leaving stale entries.
-        """
-        def _apply(draft):
-            artifacts = draft.setdefault("authored_artifacts", [])
-            target_path = artifact.get("path")
-            for i, a in enumerate(artifacts):
-                if a.get("path") == target_path:
-                    artifacts[i] = artifact
-                    return i
-            artifacts.append(artifact)
-            return len(artifacts) - 1
-        return self._mutate(pipeline_id, _apply)[1]
-
-    # Top-level keys patch_pipeline is allowed to write. Anything else is
-    # runtime-captured (pipeline_steps / install_steps / packages / validation
-    # / verifications / resource_usage) or finalize-derived (env_status,
-    # pipeline_status, docker_status, usage_verified, lock_sha256) and cannot
-    # be hand-supplied via patch — otherwise the honesty contract is bypassable.
-    #
-    # The agent's role via patch is limited to fields no primitive captures:
-    # author-supplied prose (description, notes, final_summary), the runtime-
-    # environment hint, runtime / reference configs and the policy claims.
+    # What the agent may patch: the fields no primitive captures. Everything an install
+    # tool or the freeze writes is blocked, or the record could claim what nothing observed.
     PATCHABLE_KEYS: frozenset[str] = frozenset({
         "description", "notes", "final_summary",
-        "conda_env", "created_at", "python_version", "reference_free",
-        "runtime_environment", "runtime_configs", "reference_databases",
+        "conda_env", "created_at", "python_version",
+        "runtime_environment",
         # Acceleration + licensing claims. Agent-authored, but their internal
         # consistency is guarded by I12 / I13 (an inconsistent claim — e.g.
         # runtime_verified with no probe, or license_gated + redistributable —
-        # is rejected at finalize). The resolver is the *detector*; these
+        # is rejected at freeze). The resolver is the *detector*; these
         # invariants are the *guard*.
         "accelerator", "license_gated", "licenses", "redistributable",
     })
 
-    # Keys that are runtime-captured or finalize-derived. Blocked from patch
-    # entirely. If the agent needs to modify one of these, it must go through
-    # the dedicated primitive (run_pipeline_step, verify_installation, etc.).
+    # Runtime-captured keys, blocked from patch entirely: each has one producer (an
+    # install primitive, run_in_env, freeze).
     BLOCKED_PATCH_KEYS: frozenset[str] = frozenset({
         "pipeline_steps", "install_steps", "packages",
-        "verifications", "search_cache", "test_data", "docker",
-        "env_status", "pipeline_status", "docker_status",
-        "usage_verified", "lock_sha256",
-        "authored_artifacts",      # owned by stage_authored_artifact (sha256-anchored)
-        "service_dependencies",    # owned by start_service / verify_service_dependency (I10 probe-anchored)
-        "usage",                   # DERIVED by seal_workflow from the recorded steps' templates and bindings
-        # Lifecycle POINTERS — written only by freeze / seal (set_frozen_pointer /
-        # append_sealed_pointer). Hand-supplying one would forge a lifecycle claim;
-        # current_state re-earns it anyway, but block the patch as defense-in-depth.
-        "frozen_as", "sealed_as",
+        "verifications", "search_cache", "docker",
+        "env_status", "docker_status", "lock_sha256",
+        "frozen_as",
     })
 
     def patch(self, pipeline_id: str, patches: dict) -> dict:
@@ -611,7 +391,7 @@ class PipelineState:
 
         Only keys in PATCHABLE_KEYS are accepted. Patches to runtime-captured
         or finalize-derived fields are rejected with a clear violation —
-        those have to flow through their dedicated primitive so the spec's
+        those have to flow through their dedicated primitive so the draft's
         claims stay anchored to observed reality.
         """
         # Key validation needs no draft, so it stays OUTSIDE the lock — a rejected patch
@@ -623,12 +403,10 @@ class PipelineState:
             return refused(
                 "pipeline_state.blocked_keys",
                 error=(
-                    f"patch refused — these keys are runtime-captured or "
-                    f"finalize-derived and cannot be hand-supplied: {rejected}. "
-                    f"Use the dedicated primitive (run_pipeline_step, "
-                    f"verify_installation, install_conda_packages, freeze; the how-to "
-                    f"is derived at seal_workflow from each step's command and bindings) "
-                    f"so the spec stays anchored to observed reality."
+                    f"patch refused — these keys are runtime-captured and cannot be "
+                    f"hand-supplied: {rejected}. Use the dedicated primitive (an install "
+                    f"tool, verify_installation, freeze) so the record stays anchored to "
+                    f"observed reality."
                 ),
                 rejected_keys=rejected,
                 patchable_keys=sorted(self.PATCHABLE_KEYS),
@@ -708,106 +486,48 @@ class PipelineState:
                 continue
 
 
-# Lists whose elements are merged by a key field rather than replaced wholesale. A
-# partial patch like {"pipeline_steps": [{"step": 2, "validation_status": "passed"}]}
-# updates step 2 in place and keeps every other entry. reference_databases is keyed
-# by name so a patch that adds or amends one record cannot erase the records the
-# download and acquire primitives wrote.
-_KEYED_LISTS: dict[str, str] = {
-    "pipeline_steps":      "step",
-    "install_steps":       "step",
-    "reference_databases": "name",
-}
-
-
 def _deep_merge(target: dict, source: dict) -> None:
     """Recursively merge source into target (mutates target in place).
 
-    Dicts merge recursively. For lists named in _KEYED_LISTS, elements are merged
-    by their key field (an existing entry with the same key is updated in place; a
-    new key is appended), so a partial patch cannot clobber the other entries.
-    Other lists are replaced wholesale.
+    Dicts merge recursively; any other value, a list included, replaces what was there.
 
     Deletion: set a value to the literal sentinel "__DELETE__" to remove that
-    key from target. Lets patch_pipeline express removals (e.g., dropping a
-    `verifications.foo` entry) without resorting to writing null and inviting
-    downstream None-handling bugs.
+    key from target. Lets patch_pipeline express removals without resorting to
+    writing null and inviting downstream None-handling bugs.
     """
     for key, val in source.items():
         if val == "__DELETE__":
             target.pop(key, None)
             continue
-        if key in _KEYED_LISTS and isinstance(val, list) and isinstance(target.get(key), list):
-            _merge_keyed_list(target[key], val, _KEYED_LISTS[key])
-        elif key in target and isinstance(target[key], dict) and isinstance(val, dict):
+        if key in target and isinstance(target[key], dict) and isinstance(val, dict):
             _deep_merge(target[key], val)
         else:
             target[key] = val
 
 
-def _merge_keyed_list(target: list, source: list, key: str) -> None:
-    """Merge `source` entries into `target` by matching on the `key` field."""
-    by_key = {s.get(key): i for i, s in enumerate(target) if isinstance(s, dict)}
-    for entry in source:
-        if not isinstance(entry, dict):
-            target.append(entry)
-            continue
-        k = entry.get(key)
-        if k is not None and k in by_key:
-            target[by_key[k]] = {**target[by_key[k]], **entry}
-        else:
-            target.append(entry)
-            if k is not None:
-                by_key[k] = len(target) - 1
-
-
 # ---------------------------------------------------------------------------
-# Rail lifecycle — the ONE answer to "where is this pipeline?"
+# Lifecycle — the ONE answer to "how far has this install got?"
 # ---------------------------------------------------------------------------
-#
-# Before this, the answer was SCATTERED across four unlinked places (draft
-# key-population + the EnvCache record + a digest-membership walk + a
-# {name}.workflow.yaml on disk), and the two fields that LOOKED like the state
-# machine — draft['env_status'] / draft['pipeline_status'] — were stamped
-# 'in_progress' at birth and NEVER transitioned, so they answered nothing. This
-# collapses the scatter into one deriver, computed EVERY read from the artifacts
-# that already own the truth — never a stored boolean.
+# Computed every read from the artifacts that own the truth, never a stored flag.
 
 ABSENT     = "absent"        # no draft in the store for this pipeline_id
 DRAFT      = "draft"         # a draft exists; nothing installed yet
 ENV_BUILT  = "env_built"     # a host conda env + at least one install step
 ENV_FROZEN = "env_frozen"    # a frozen env, RE-EARNED against the honesty contract
-SEALED     = "sealed"        # a WorkflowSpec that matches this pipeline + pins a live env
-
-# Ordering low→high, for a caller that wants to compare progress.
 
 
-def current_state(draft: Optional[dict], *, verify_frozen, spec_sealed) -> str:
-    """The pipeline's highest reached lifecycle state, RE-EARNED from artifacts.
+def current_state(draft: Optional[dict], *, verify_frozen) -> str:
+    """The install's highest reached state, RE-EARNED from artifacts.
 
-    Re-earned, never trusted-because-stored: the draft carries `frozen_as` /
-    `sealed_as` POINTERS (written by freeze / seal), but this asks the injected
-    checks to CONFIRM them every read — so a forged pointer, an evicted env, or a
-    hand-edited spec self-heals DOWN to the highest state that still verifies (the
-    same posture freeze/seal/run take when they re-anchor a cache hit).
+    The draft carries a `frozen_as` POINTER (written by freeze), and this asks the
+    injected check to CONFIRM it every read — so a forged pointer or an evicted env
+    falls back to the highest state that still verifies.
 
-    The two checks are REQUIRED (no default): an unwired call RAISES rather than
-    silently assuming a state — a permissive default would be the 'gate present in
-    code, absent in effect' disease this codebase is defined by. Callers build
-    them once via `state_checks(...)`.
-        verify_frozen(request_key) -> bool   # EnvCache.lookup_verified is green
-        spec_sealed(draft)         -> bool   # a sealed spec matches THIS pipeline
-                                             #   AND still pins a live env digest
-
-    RUN_VALIDATED is deliberately NOT a state here: this deriver is ORIENTATION,
-    not a gate (the only enforcement is the seal write-guard), so the
-    frozen-vs-sealed distinction is what a reader needs; run-in-shipped-image is a
-    per-run quality axis carried by WorkflowSpec.pipeline_status, not a lifecycle
-    position."""
+    The check is REQUIRED (no default): an unwired call raises rather than silently
+    assuming a state. Callers build it once via `state_checks(...)`.
+        verify_frozen(request_key) -> bool   # EnvCache.lookup_verified is green"""
     if not draft:
         return ABSENT
-    if draft.get("sealed_as") and spec_sealed(draft):
-        return SEALED
     if draft.get("frozen_as") and verify_frozen(draft["frozen_as"]):
         return ENV_FROZEN
     if draft.get("conda_env") and (draft.get("install_steps") or []):
@@ -816,10 +536,8 @@ def current_state(draft: Optional[dict], *, verify_frozen, spec_sealed) -> str:
 
 
 def state_checks(env_cache) -> dict:
-    """Build current_state's two RE-EARNED checks, bound to the live deps. ONE
-    definition, injected by every caller — so agent_status and the resume summary
-    ask the IDENTICAL question rather than forking the derivation (this codebase's
-    signature defect). Sealed specs are found through the workspace resolver."""
+    """Build current_state's RE-EARNED check, bound to the live EnvCache. ONE
+    definition, injected by every caller, so each asks the identical question."""
 
     def verify_frozen(request_key: str) -> bool:
         try:
@@ -828,36 +546,4 @@ def state_checks(env_cache) -> dict:
         except Exception:
             return False
 
-    def spec_sealed(draft: dict) -> bool:
-        # SEALED re-earns like ENV_FROZEN — never a bare os.stat. A named sealed
-        # spec must (a) exist, (b) IDENTITY-match this pipeline (its
-        # env_request_key equals the draft's frozen_as — because workflow_name is
-        # caller-overridable, so two pipelines can collide on one filename), and
-        # (c) still pin an env image_digest that's in the EnvCache.
-        names = draft.get("sealed_as") or []
-        if not names:
-            return False
-        try:
-            live_digests = {r.get("image_digest") for r in (env_cache.all() or {}).values()
-                            if r.get("image_digest")}
-        except Exception:
-            live_digests = set()
-        frozen_key = draft.get("frozen_as")
-        for nm in names:
-            p = workspace.sealed_workflow_path(nm)
-            if p is None:
-                continue
-            try:
-                spec = yaml.safe_load(p.read_text()) or {}
-            except Exception:
-                continue
-            if frozen_key and spec.get("env_request_key") and spec.get("env_request_key") != frozen_key:
-                continue                              # a different pipeline's spec on a colliding name
-            spec_digests = {e.get("image_digest") for e in (spec.get("envs") or [])
-                            if isinstance(e, dict) and e.get("image_digest")}
-            if spec_digests and not (spec_digests & live_digests):
-                continue                              # the env it pinned is gone from the cache
-            return True
-        return False
-
-    return {"verify_frozen": verify_frozen, "spec_sealed": spec_sealed}
+    return {"verify_frozen": verify_frozen}

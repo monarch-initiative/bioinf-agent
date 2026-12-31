@@ -4,9 +4,9 @@ MEASURED, which is why this file exists. `run_in_env` returned both streams
 untruncated, so one ordinary verbose command — 4,000 lines of build chatter, the shape
 `hisat2-build` / `STAR --genomeGenerate` / `pip install` actually produce — put
 **47,001 tokens** into context from a single call. That is more than the entire fixed
-session prompt. On the real 5-tool/5-step flagship pipeline, `run_step_in_container`
-alone accounted for 35,188 tokens across 7 calls: 60% of that pipeline's whole MCP
-traffic and the largest single line item in the system.
+session prompt. On the real 5-tool/5-step flagship pipeline, the container runner
+(`docker_builder.run_in_container`) alone accounted for 35,188 tokens across 7 calls:
+60% of that pipeline's whole MCP traffic and the largest single line item in the system.
 
 The lesson had already been learned ONE FUNCTION AWAY: the conda install path has
 capped its streams at `[-3000:]` for a long time. It never reached the verb an agent

@@ -20,7 +20,7 @@ compute_envs:
   agent_pipelines_target:
     path: "{run_dir}/compute/pipelines/"
     permissions: [file_name_only, upload, download, exec]
-    description: rendered pipelines run from here
+    description: built pipelines run from here
 projects:
 - name: cold_start
   description: the project a freshly set-up user is working in

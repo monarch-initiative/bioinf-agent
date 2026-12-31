@@ -56,8 +56,8 @@ from agent.skills.install_commands import STAGED as _STAGED
 # against) — build-essential/git/-dev headers are dropped from the shipped image.
 # The conda env bundles its OWN deps, so conda tools need nothing here; this set
 # covers the source/binary tiers compiled against the system libs in the build stage.
-# `time` ships in the RUNTIME set so run_step_in_container's GNU `time -v` path
-# works IN the shipped image (exact peak RSS for I7); without it, sub-second tools
+# `time` ships in the RUNTIME set so DockerBuilder.run_in_container's GNU `time -v`
+# path works IN the shipped image (exact peak RSS); without it, sub-second tools
 # fall back to a single docker-stats sample that reads 0.
 _RUNTIME_APT = "ca-certificates procps time zlib1g libbz2-1.0 liblzma5 libcurl4 libssl3"
 # A generator-declared runtime apt package name. `runtime_packages` reaches the
@@ -353,7 +353,7 @@ _COMMAND_NAME = re.compile(r"^[A-Za-z0-9_.+-]+$")
 
 def parse_command_names(out: str) -> list[str]:
     """The command names `package_commands_sh` printed, sorted and unique."""
-    return sorted({l.strip() for l in (out or "").splitlines() if _COMMAND_NAME.match(l.strip())})
+    return sorted({l.strip() for l in (out or "").splitlines() if _COMMAND_NAME.fullmatch(l.strip())})
 
 
 def docker_memory_gib() -> Optional[float]:
@@ -537,7 +537,7 @@ def emit_dockerfile(
     # missing.
     extra_runtime = sorted({
         pkg for s in longtail_steps for pkg in (s.get("runtime_packages") or [])
-        if _SAFE_APT_PKG.match(str(pkg))
+        if _SAFE_APT_PKG.fullmatch(str(pkg))
     })
     if extra_runtime:
         runtime_apt += " " + " ".join(extra_runtime)
@@ -1057,7 +1057,7 @@ class ContainerBuild:
         for tool in (probe_tools or []):
             if not tool or tool in banners:
                 continue
-            if not self._SAFE_TOOL.match(tool):
+            if not self._SAFE_TOOL.fullmatch(tool):
                 banners[tool] = ""   # unsafe token → no probe, no banner
                 continue
             parts: list[str] = []
@@ -1115,7 +1115,7 @@ class ContainerBuild:
             if r["returncode"] != 0:
                 continue
             text = (r.get("stdout") or "").strip().split("\n", 1)[0].strip()
-            if text and self._PROBE_VERSION.match(text):
+            if text and self._PROBE_VERSION.fullmatch(text):
                 out[tool] = text
         return out
 

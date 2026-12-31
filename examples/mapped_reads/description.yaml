@@ -1,0 +1,49 @@
+# The pipeline description the README's example builds. <resources> stands for the
+# checkout's resources/ directory (scripts/readme_example.py fills it in).
+name: mapped_reads
+about: Map paired reads to chr22 and count the confidently mapped ones, per sample and as one table.
+samples:
+  columns: {r1: file, r2: file, assay: value}
+  rows:
+    - sample: HG00096
+      r1: <resources>/core_test_data_hg38/short_read/paired_end/exome/HG00096_SRR1517830_10K_R1.fastq.gz
+      r2: <resources>/core_test_data_hg38/short_read/paired_end/exome/HG00096_SRR1517830_10K_R2.fastq.gz
+      assay: exome
+    - sample: NA12878
+      r1: <resources>/core_test_data_hg38/short_read/paired_end/wgs/NA12878_ERR001268_10K_R1.fastq.gz
+      r2: <resources>/core_test_data_hg38/short_read/paired_end/wgs/NA12878_ERR001268_10K_R2.fastq.gz
+      assay: wgs
+params:
+  index: {prefix: <resources>/core_test_data_hg38/genome/chr22.fa}
+  min_mapq: {value: "10"}
+  combine_script:
+    script:
+      name: combine.sh
+      text: |
+        #!/usr/bin/env bash
+        # combine.sh <directory holding every sample's .mapped.txt> <samples.csv>
+        set -euo pipefail
+        printf 'sample\tassay\tmapped_reads\n'
+        tail -n +2 "$2" | while IFS=, read -r sample r1 r2 assay; do
+          printf '%s\t%s\t%s\n' "$sample" "$assay" "$(cat "$1/$sample.mapped.txt")"
+        done
+stages:
+  align:
+    env: bwa
+    cpus: 2
+    run: bwa mem -t {cpus} {index} {r1} {r2} > {sample}.sam
+    out: {sam: "{sample}.sam"}
+  sort:
+    env: samtools
+    run: samtools sort -o {sample}.bam {align.sam} && samtools index {sample}.bam
+    out: {bam: ["{sample}.bam", "{sample}.bam.bai"]}
+  count:
+    env: samtools
+    run: samtools view -c -q {min_mapq} {sort.bam} > {sample}.mapped.txt
+    out: {mapped: "{sample}.mapped.txt"}
+  table:
+    per: cohort
+    env: samtools
+    run: bash {combine_script} {count.mapped} {samplesheet} > mapped_reads.tsv
+    out: {table: mapped_reads.tsv}
+results: [sort.bam, count.mapped, table.table]

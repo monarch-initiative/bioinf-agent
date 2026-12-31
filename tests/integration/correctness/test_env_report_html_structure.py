@@ -376,16 +376,16 @@ def test_adopt_html_escapes_image_ref():
 
 
 # ===========================================================================
-# TWO-ARTIFACT SPLIT — the env report is a PURE Layer-1 artifact. Validated
-# runs live in the Layer-2 run dashboard (test_run_dashboard_html_structure.py),
-# NOT accreted onto the env report. The env report must never carry run
-# evidence, and its public fn takes ONLY the record (no workflow_specs param).
+# TWO-ARTIFACT SPLIT — the env report is a PURE Layer-1 artifact. A pipeline's
+# proof run lives on the pipeline's own page (pipeline.html), NOT accreted onto
+# the env report. The env report must never carry run evidence, and its public
+# fn takes ONLY the record (no workflow_specs param).
 # ===========================================================================
 
 @pytest.mark.integration
 def test_env_report_is_env_only_no_runs_section():
-    """The env report never renders workflow run evidence — that is Layer 2's
-    RUN.html. A rebuild yields a new ENV.html; a seal never mutates this one."""
+    """The env report never renders run evidence — that is the pipeline's own
+    page. A rebuild yields a new ENV.html; building a pipeline never mutates this one."""
     html = render_env_report_html(_build_record())
     assert "Validated runs" not in html
     assert "Does it run?" not in html

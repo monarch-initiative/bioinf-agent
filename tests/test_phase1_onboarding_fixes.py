@@ -5,8 +5,8 @@ reports something the system does not know:
 
   * a backup of the command-and-control file escaped the ignore rule whose own
     comment says NEVER COMMIT;
-  * a detached container step that ran clean finished as a failed job, because
-    the job runner read a verdict off a key no tool is required to write.
+  * a detached command that ran clean in its image must finish as a green job,
+    so the job runner reads the verdict off the outcome class every tool writes.
 
 The configuration-menu half of that drive (a save that lost every staged edit
 when its destination directory did not exist; three surfaces announcing `valid`
@@ -71,25 +71,28 @@ def test_outcome_beats_a_stale_success_key():
     assert call_verdict(refused("x.no", success=True)) is False
 
 
-def test_run_step_in_container_states_its_outcome():
-    """Its return spreads `run_in_container`'s dict, which carries no verdict, so
-    the backgrounded form exited 1 for a step that ran clean — a red job for
-    work that succeeded, on the one primitive `validated == shipped` requires."""
+def test_run_command_states_its_outcome():
+    """`run_command` runs detached under `background=True`, and the job runner reads
+    the job's verdict off the outcome class: a command that ran clean in the frozen
+    image must finish as a green job, and one that failed as a red one."""
     import ast
 
     from agent.skills.outcomes import HELPER_NAMES
 
-    src = (ROOT / "agent" / "mcp_tools" / "run_tools.py").read_text()
+    src = (ROOT / "agent" / "mcp_tools" / "pipeline_tools.py").read_text()
     fn = next(n for n in ast.walk(ast.parse(src))
-              if isinstance(n, ast.FunctionDef) and n.name == "run_step_in_container")
+              if isinstance(n, ast.FunctionDef) and n.name == "run_command")
 
-    # The success path is the one that was silently red; both branches must carry
-    # an outcome class, which is the field call_verdict reads first.
-    tagged = {r.value.func.id for r in ast.walk(fn)
-              if isinstance(r, ast.Return) and isinstance(r.value, ast.Call)
-              and isinstance(r.value.func, ast.Name) and r.value.func.id in HELPER_NAMES}
+    # Both terminal branches carry an outcome class, which is the field
+    # call_verdict reads first. A return may pick its helper in a conditional
+    # expression, so every helper call inside a returned value counts.
+    tagged = {c.func.id for r in ast.walk(fn)
+              if isinstance(r, ast.Return) and r.value is not None
+              for c in ast.walk(r.value)
+              if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)
+              and c.func.id in HELPER_NAMES}
     assert "proven" in tagged and "broke" in tagged, (
-        f"the terminal returns of run_step_in_container must be outcome-tagged "
+        f"the terminal returns of run_command must be outcome-tagged "
         f"(found {sorted(tagged)})")
 
     payloads = [n for n in ast.walk(fn) if isinstance(n, ast.Dict)]

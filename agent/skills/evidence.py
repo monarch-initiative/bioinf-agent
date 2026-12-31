@@ -87,7 +87,7 @@ def perl_module_load(em, env_name: str, module: str) -> dict[str, Any]:
     a conda-style name. Module names are restricted to [A-Za-z0-9_:] (shell-safe),
     and a name outside that set is rejected rather than run."""
     import re as _re
-    if not _re.match(r"^[A-Za-z0-9_:]+$", module or ""):
+    if not _re.fullmatch(r"^[A-Za-z0-9_:]+$", module or ""):
         return {"strategy": "perl_module_load", "anchored": False,
                 "detail": f"invalid perl module name: {module!r}"}
     res = em.run_in_env(env_name, f"perl -M{module} -e1", timeout=60)

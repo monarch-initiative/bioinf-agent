@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "bioinf-agent"
 version = "0.1.0"
-description = "Installs bioinformatics tools into isolated conda envs, validates them INSIDE the image they ship, packages them as HPC-shippable containers, and emits a machine-verified spec."
+description = "Installs bioinformatics tools into isolated environments, validates them INSIDE the image they ship, packages them as HPC-shippable containers, and builds pipelines from them that are proven by running."
 readme = "README.md"
 # The agent RUNTIME floor: the oldest interpreter the code is written for. The server
 # runs on ./.conda_runtime, which scripts/setup.sh creates at 3.11 (matching CI) and

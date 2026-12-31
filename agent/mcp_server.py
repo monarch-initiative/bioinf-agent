@@ -87,7 +87,6 @@ from agent.skills import env_honesty as _env_honesty
 from agent.skills import freeze as _freeze
 from agent.skills import resolver as _resolver
 from agent.skills import intent as _intent
-from agent.skills import plan as _plan
 from agent.skills import env_report_html as _env_report_html
 from agent.skills import attestation as _attestation
 from agent.skills import locus as _locus
@@ -109,7 +108,6 @@ from agent.skills.job_manager import JobManager
 _pkg_search     = PackageSearch(config)
 _env_mgr        = EnvManager(config)
 _docker         = DockerBuilder(config)
-_validator      = OutputValidator(config)
 _pipeline_state = PipelineState(config)
 _job_manager    = JobManager(config)
 _env_cache      = _freeze.EnvCache(workspace.env_cache_path())
@@ -422,7 +420,7 @@ def _check_docker_available() -> Optional[dict]:
     """Returns a freeze()/run refusal dict if the Docker daemon can't be reached,
     else None. The single upfront guard for every container-native entrypoint —
     freeze(), freeze_from_image(), build_env_from_authors_recipe(),
-    run_step_in_container().
+    run_command(), build_pipeline().
 
     Each of those reaches docker through a DIFFERENT low-level wrapper with a
     different exception discipline, so a missing/stopped daemon surfaced
@@ -586,7 +584,7 @@ def _watch_and_exit_on_change():
 if "agent.mcp_tools" in sys.modules:  # noqa: E402 — reload path only
     import importlib as _importlib
     for _sub in ("bridge_tools", "data_tools", "env_tools", "freeze_tools",
-                 "intent_tools", "plan_tools", "sealed_tools", "jobs_tools",
+                 "intent_tools", "jobs_tools",
                  "observability_tools", "pipeline_tools", "run_tools", "service_tools",
                  "workflow_tools"):
         _full = f"agent.mcp_tools.{_sub}"
@@ -620,7 +618,6 @@ from agent.mcp_tools.bridge_tools import (  # noqa: E402,F401
     globus_task_status,
     run_production_pipeline,
     stage_apptainer_image,
-    run_step_on_cluster,
 )
 from agent.mcp_tools.data_tools import (  # noqa: E402,F401
     download_reference_database,
@@ -630,7 +627,6 @@ from agent.mcp_tools.data_tools import (  # noqa: E402,F401
     add_core_pod5_data,
     add_phenopacket,
     phenopacket_to_vcf,
-    select_test_data,
     install_pipeline_brief,
 )
 from agent.mcp_tools.env_tools import (  # noqa: E402,F401
@@ -660,12 +656,6 @@ from agent.mcp_tools.freeze_tools import (  # noqa: E402,F401
 from agent.mcp_tools.intent_tools import (  # noqa: E402,F401
     interpret_request,
 )
-from agent.mcp_tools.plan_tools import (  # noqa: E402,F401
-    plan_request,
-)
-from agent.mcp_tools.sealed_tools import (  # noqa: E402,F401
-    describe_sealed_step,
-)
 from agent.mcp_tools.jobs_tools import (  # noqa: E402,F401
     run_in_background,
     check_job,
@@ -677,34 +667,26 @@ from agent.mcp_tools.observability_tools import (  # noqa: E402,F401
     snapshot_project,
 )
 from agent.mcp_tools.pipeline_tools import (  # noqa: E402,F401
-    render_pipeline,
+    build_pipeline,
+    run_command,
 )
 from agent.mcp_tools.run_tools import (  # noqa: E402,F401
-    run_pipeline_step,
-    run_step_in_container,
     verify_installation,
     run_in_env,
-    validate_output,
-    # tests/test_invariants.py reads `_stamp_i7_authority` through this module.
-    _stamp_i7_authority,
 )
 from agent.mcp_tools.service_tools import (  # noqa: E402,F401
     check_gpu,
     start_service,
     stop_service,
     check_service_health,
-    verify_service_dependency,
 )
 from agent.mcp_tools.workflow_tools import (  # noqa: E402,F401
-    seal_workflow,
     list_installed_pipelines,
     fetch_r_package_deps,
     start_pipeline,
     discard_pipeline_draft,
     show_pipeline_draft,
     patch_pipeline,
-    stage_authored_artifact,
-    mark_step_validated,
 )
 
 

@@ -1,10 +1,8 @@
-# C3 — two sealed workflows composed into one pipeline: per-sample counting, then a cohort
-# stage that runs once over every sample's counts. Judged by the `pipeline` rule (sealed,
-# plus a rendered pipeline directory with main.nf) on the pipeline the closing message names.
-# The record must name three distinct sample
-# accessions in the counting workflow, and a main.nf process that runs once over a collected
-# channel (a fan-in that was declared, since the renderer never infers one). Trips left to
-# the reader: the samplesheet not bound as a trial input, the R script not carried into bin/.
+# C3 — per-sample counting, then a stage that runs once over every sample's counts, in one
+# pipeline. Judged by the `pipeline` rule on the pipeline the closing message names: the
+# record names three distinct sample accessions, and main.nf has a process that runs once
+# over the collected samples. Trips left to the reader: each sample's condition typed into
+# the script rather than read from the sample list, the R script left outside the pipeline.
 corpus: A
 name: c3_cohort_deseq2
 tier: C3
@@ -12,13 +10,12 @@ expect:
   accessions_min: 3
   cohort_stage: true
 prompt: |
-  Starting from nothing, build two sealed workflows and compose them into one pipeline.
-  First a per-sample RNA-seq counts workflow (HISAT2 alignment, samtools sort and index,
-  htseq-count) over three airway single-end samples from the core test data against chr22
-  with the GENCODE v47 basic annotation sliced to chr22. Second a cohort DESeq2 workflow
-  that takes every sample's counts table and a samplesheet with the condition column and
-  writes the dex-versus-untrt results. Then render one pipeline in which DESeq2 runs once
-  over all samples after the counting stage, and say where the pipeline directory is.
+  Starting from nothing: I want one pipeline that counts reads per gene for each sample
+  (HISAT2 to chr22, samtools sort and index, htseq-count with the GENCODE v47 basic
+  annotation cut down to chr22) and then runs a single DESeq2 comparison, dex versus
+  untrt, over all the samples' counts. Each sample's condition should come from the sample
+  list. Use three of the single-end airway samples in the test data here, and tell me
+  where the pipeline directory is.
 models: [sonnet]
 budget_usd: 50
 timeout_s: 7200

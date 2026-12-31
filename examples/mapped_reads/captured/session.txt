@@ -1,0 +1,41 @@
+freeze(
+    env_name="bwa",
+    tools=["bwa=0.7.18"],
+    evidence={"bwa": "bwa > /tmp/bwa.txt 2>&1; rc=$?; test $rc -eq 1 && grep -q 'Version: 0.7.18' /tmp/bwa.txt"})
+  -> proven · freeze.built
+     report   <workspace>/environments/bwa/bwa.ENV.html
+
+freeze(
+    env_name="samtools",
+    tools=["samtools=1.21"],
+    evidence={"samtools": "samtools --version"})
+  -> proven · freeze.built
+     report   <workspace>/environments/samtools/samtools.ENV.html
+
+run_command(
+    env="bwa",
+    command="bwa mem -t {cpus} {index} {r1} {r2} > {sample}.sam",
+    values={
+        "cpus": 2,
+        "index": "<resources>/core_test_data_hg38/genome/chr22.fa",
+        "r1": "<resources>/core_test_data_hg38/short_read/paired_end/exome/HG00096_SRR1517830_10K_R1.fastq.gz",
+        "r2": "<resources>/core_test_data_hg38/short_read/paired_end/exome/HG00096_SRR1517830_10K_R2.fastq.gz",
+        "sample": "HG00096"})
+  -> proven · command.ran
+     wrote    HG00096.sam
+
+build_pipeline(
+    description=<the description, examples/mapped_reads/description.yaml>)
+  -> proven · pipeline.built
+     dir      <workspace>/pipelines/mapped_reads
+     proof    passed: every one of the 7 task(s) completed with exit 0, and each of the 7 published result(s) is there and holds something
+     results  HG00096/HG00096.bam          1041338 bytes  sha256 bc82c42d1c98…
+              NA12878/NA12878.bam           887909 bytes  sha256 23e5cde14157…
+              HG00096/HG00096.bam.bai        29336 bytes  sha256 2e42e9a4fe43…
+              NA12878/NA12878.bam.bai        44536 bytes  sha256 aa6f614d2eb5…
+              HG00096/HG00096.mapped.txt         4 bytes  sha256 0f3d5add13e3…
+              NA12878/NA12878.mapped.txt         4 bytes  sha256 1ec71794be7b…
+              mapped_reads.tsv                  60 bytes  sha256 ebfb6f8b8d07…
+     run      laptop: cd <a copy of <workspace>/pipelines/mapped_reads> && source <checkout>/scripts/activate.sh && nextflow run main.nf -profile local -params-file params.yaml -resume
+              cluster: cd <a copy of it on the cluster> && sbatch launcher.sh
+              with_the_agent: run_production_pipeline(project, env, pipeline, run_dir, samplesheet=<your csv>)

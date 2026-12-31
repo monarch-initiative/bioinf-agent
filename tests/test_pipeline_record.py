@@ -1,470 +1,875 @@
-"""The pipeline record is derived from the seal and invents nothing."""
+"""Description → record: a pipeline as its author writes it, checked, and the record
+built from it.
+
+`pipeline_description.parse` reads the description's shape and refuses every field
+that does not fit in ONE refusal; `check` answers every mistake in a description that
+parses, each naming where it is; `build_record` turns a description that passes into
+the `PipelineRecord` the Nextflow generator, the page and the proof read. A stage
+`align` is the record's stage `ALIGN`; a placeholder is the upper case of the name it
+names (`{gtf}` → `{GTF}`); an earlier stage's output is bound to its file's name; and
+the record says nothing the description does not. Pinned on the fixtures' descriptions
+(`rnaseq_description`, `de_description`, `probe_description`).
+"""
 from __future__ import annotations
 
+import hashlib
+
 import pytest
-from pipeline_fixtures import (DIGEST, GTF, INDEX, REQUEST_KEY, SAMPLES, TEMPLATES,
-                               sealed_rnaseq_spec, sealed_spec_on_disk)
+from pipeline_fixtures import (DESEQ2_TEXT, DIGEST, ENV_NAME, ENVS, GTF, INDEX, MERGE_TEXT, REQUEST_KEY, RUN,
+                               RUN_THREADS, SAMPLES, de_description, de_record, probe_description, problems_of,
+                               record_of, rnaseq_description, rnaseq_record)
 
+from agent.skills import pipeline_description as pd
 from agent.skills import pipeline_record as pr
+from agent.skills.pipeline_render_nextflow import render_nextflow
+
+#: What every refused name is told.
+_NAME_RULE = "names are lower case, start with a letter and use only letters, digits and `_`"
+#: What a name the system already uses is told.
+_TAKEN = ("that name is taken (a built-in placeholder, a param every pipeline has, or a word the generated "
+          "Nextflow reserves); pick another")
+#: What a file's path is held to, the launch's own rule.
+_PATH_RULE = "is not an absolute path of letters, digits and `._/+-`"
 
 
-def _record(**kw):
-    return pr.derive_pipeline_record(sealed_rnaseq_spec(), name="rnaseq_counts", **kw)
+def _refusal(description) -> pr.PipelineRefusal:
+    """The refusal `parse` raises for a description whose shape does not fit."""
+    with pytest.raises(pr.PipelineRefusal) as e:
+        pd.parse(description)
+    return e.value
 
 
-class TestShapeAndParams:
-    def test_three_trials_make_a_three_row_samplesheet(self):
-        rec = _record()
+# ── parse: the shape ──────────────────────────────────────────────────────────
+
+
+class TestParse:
+    def test_unknown_keys_anywhere_are_refused_in_one_refusal_naming_every_field(self):
+        desc = rnaseq_description()
+        desc["extra"] = 1
+        desc["stages"]["hisat2"]["cmd"] = "hisat2"
+        desc["params"]["gtf"]["path"] = GTF
+        desc["samples"]["columns"]["reads"]["type"] = "file"
+        e = _refusal(desc)
+        assert e.code == "pipeline.description_invalid"
+        for problem in ("extra: Extra inputs are not permitted",
+                        "stages.hisat2.cmd: Extra inputs are not permitted",
+                        "params.gtf.path: Extra inputs are not permitted",
+                        "samples.columns.reads.type: Extra inputs are not permitted"):
+            assert problem in e.problems, e.problems
+        assert e.error.startswith(f"the description has {len(e.problems)} problem(s): ")
+        assert all(p in e.error for p in e.problems)
+        assert e.remedy.startswith("fix each and build again; the shape is: name: <lower_case_name> · ")
+
+    def test_an_unknown_key_in_a_script_given_as_text_is_refused(self):
+        desc = de_description()
+        desc["params"]["merge_script"]["script"]["mode"] = "755"
+        assert "params.merge_script.script.mode: Extra inputs are not permitted" in _refusal(desc).problems
+
+    def test_a_description_that_is_not_a_mapping_is_refused_with_the_shape(self):
+        e = _refusal(["name", "stages"])
+        assert e.code == "pipeline.description_invalid"
+        assert e.error == "the description must be a mapping with name, samples, stages and results, got list"
+        assert e.remedy == "the shape is: " + " · ".join(pd.SHAPE)
+
+    def test_a_missing_field_and_a_misspelt_scope_are_refused(self):
+        desc = rnaseq_description()
+        del desc["results"]
+        desc["stages"]["samtools"]["per"] = "cohrt"
+        assert _refusal(desc).problems == ["stages.samtools.per: Input should be 'sample' or 'cohort'",
+                                           "results: Field required"]
+
+
+# ── check: every mistake, at once ─────────────────────────────────────────────
+
+
+class TestCheck:
+    def test_every_problem_is_answered_at_once(self):
+        """Six unrelated mistakes, six problems: `check` does not stop at the first, and
+        `build_record` refuses with the same list."""
+        desc = rnaseq_description()
+        desc["name"] = "RNAseq"
+        desc["stages"]["htseq_count"]["run"] = RUN["htseq_count"].replace("{gtf}", "{gff}")
+        desc["stages"]["hisat2"]["cpus"] = 0
+        desc["samples"]["rows"][1]["reads"] = "reads/SRR1039509.fastq.gz"
+        desc["results"] = ["hisat2.bam", "htseq_count.table"]
+        problems = problems_of(desc)
+        assert problems == [
+            "name 'RNAseq': lower case, starting with a letter, letters digits and `_`, at most 64 characters "
+            "(it names the directory and the cluster job)",
+            f"samples.rows[2].reads: 'reads/SRR1039509.fastq.gz' {_PATH_RULE}",
+            "stage hisat2: cpus must be 1 or more",
+            "stage htseq_count: {gff} is not a column, a param or a built-in (sample, cpus, samplesheet); "
+            "declare it or fix the name",
+            "results: 'htseq_count.table' is not an output; the outputs are "
+            "['hisat2.bam', 'htseq_count.counts', 'samtools.bai']",
+            "param gtf: no stage uses {gtf}",
+        ]
+        with pytest.raises(pr.PipelineRefusal) as e:
+            record_of(desc)
+        assert e.value.code == "pipeline.description_invalid" and e.value.problems == problems
+        assert e.value.error.startswith("the description has 6 problem(s): name 'RNAseq': ")
+
+    def test_the_fixture_descriptions_have_no_problem(self):
+        assert problems_of(rnaseq_description()) == []
+        assert problems_of(rnaseq_description(threads=True)) == []
+        assert problems_of(de_description()) == []
+        assert problems_of(de_description(scripts_by_path=True)) == []
+
+
+class TestNames:
+    def test_names_are_lower_case_words(self):
+        problems = problems_of(probe_description(
+            {"Align": {"run": "cat {r1} {r_2} {2ref} > a.txt", "out": {"Txt": "a.txt"}}},
+            columns={"r-1": "file", "r1": "file"}, rows=[{"sample": "s1", "r-1": "/a", "r1": "/b"}],
+            params={"2ref": {"value": "x"}}))
+        for problem in (f"column 'r-1': {_NAME_RULE}", f"param '2ref': {_NAME_RULE}", f"stage 'Align': {_NAME_RULE}",
+                        f"stage Align output 'Txt': {_NAME_RULE}"):
+            assert problem in problems, problems
+        name = "x" * 65
+        assert problems_of(rnaseq_description(name=name)) == [
+            f"name {name!r}: lower case, starting with a letter, letters digits and `_`, at most 64 characters "
+            f"(it names the directory and the cluster job)"]
+
+    def test_a_built_in_or_reserved_name_is_refused(self):
+        problems = problems_of(probe_description(
+            {"workflow": {"run": "x {sample} {outdir} > o.txt", "out": {"txt": "o.txt"}}},
+            columns={"outdir": "value", "sample": "value"}, params={"cpus": {"value": "4"}},
+            rows=[{"sample": "s1", "outdir": "o"}]))
+        for problem in (f"column 'outdir': {_TAKEN}", f"column 'sample': {_TAKEN}", f"param 'cpus': {_TAKEN}",
+                        f"stage 'workflow': {_TAKEN}"):
+            assert problem in problems, problems
+
+    def test_a_column_or_a_param_named_cpus_is_refused(self):
+        """`{cpus}` is the stage's CPU request; a column or a param cannot take its name."""
+        desc = rnaseq_description(threads=True)
+        desc["samples"]["columns"]["cpus"] = "value"
+        for row in desc["samples"]["rows"]:
+            row["cpus"] = "4"
+        desc["params"]["cpus"] = {"value": "4"}
+        problems = problems_of(desc)
+        assert f"column 'cpus': {_TAKEN}" in problems and f"param 'cpus': {_TAKEN}" in problems, problems
+
+    def test_a_column_a_param_and_a_stage_cannot_share_a_name(self):
+        problems = problems_of(probe_description(
+            {"gtf": {"run": "x {gtf} {reads} > o.txt", "out": {"txt": "o.txt"}}},
+            columns={"reads": "file", "gtf": "file"}, rows=[{"sample": "s1", "reads": "/r", "gtf": "/g"}],
+            params={"reads": {"file": "/x"}, "gtf": {"file": "/y"}}))
+        assert problems == ["param reads: a column has that name; one placeholder is one thing",
+                            "param gtf: a column has that name; one placeholder is one thing",
+                            "stage gtf: a column or param has that name; name them apart"]
+
+
+class TestPlaceholders:
+    def test_a_placeholder_nothing_declares_is_named(self):
+        desc = rnaseq_description()
+        desc["stages"]["hisat2"]["run"] = RUN["hisat2"].replace("{reads}", "{reads} {nope}")
+        assert problems_of(desc) == [
+            "stage hisat2: {nope} is not a column, a param or a built-in (sample, cpus, samplesheet); "
+            "declare it or fix the name"]
+
+    def test_a_placeholder_in_upper_case_or_malformed_is_not_a_placeholder(self):
+        desc = rnaseq_description()
+        desc["stages"]["hisat2"]["run"] = RUN["hisat2"].replace("{reads}", "{reads} {R1} {hisat2.bam.bai}")
+        assert problems_of(desc) == [
+            "stage hisat2: {R1} is not a placeholder; write `{name}` or `{stage.output}` in lower case",
+            "stage hisat2: {hisat2.bam.bai} is not a placeholder; write `{name}` or `{stage.output}` in lower case"]
+
+
+class TestStageReads:
+    def test_a_stage_reads_only_earlier_stages_known_stages_and_their_outputs(self):
+        desc = rnaseq_description()
+        desc["stages"]["samtools"]["run"] = "samtools index {hisat2.bam} {htseq_count.counts} {star.bam}"
+        assert problems_of(desc) == [
+            "stage samtools: {htseq_count.counts} names stage htseq_count, which comes later (a stage reads only "
+            "the stages before it)",
+            "stage samtools: {star.bam} names no stage; the stages before it are ['hisat2']"]
+
+    def test_a_read_of_a_stage_whose_name_is_refused_is_checked_like_any_other_read(self):
+        """`import` is a word the generated Nextflow reserves. The name is the one problem:
+        the stage after it reads an EARLIER stage, and is not told it reads a later one."""
+        def described(read: str) -> dict:
+            return probe_description({
+                "import": {"run": "samtools import -0 {reads} -o {sample}.bam", "out": {"ubam": "{sample}.bam"}},
+                "flagstat": {"run": f"samtools flagstat {read} > {{sample}}.txt", "out": {"stats": "{sample}.txt"}}},
+                columns={"reads": "file"}, rows=[{"sample": "s1", "reads": "/r"}])
+        assert problems_of(described("{import.ubam}")) == [f"stage 'import': {_TAKEN}"]
+        assert problems_of(described("{import.bam}")) == [
+            f"stage 'import': {_TAKEN}", "stage flagstat: stage import has no output 'bam'; it writes ['ubam']"]
+
+    def test_a_stage_naming_its_own_output_is_told_to_write_the_file_by_name(self):
+        desc = rnaseq_description()
+        desc["stages"]["hisat2"]["run"] = RUN["hisat2"] + " && ls {hisat2.bam}"
+        assert problems_of(desc) == [
+            "stage hisat2: {hisat2.bam} is this stage's own output; its own command writes the file by name, "
+            "and `{stage.output}` is how a later stage reads it"]
+
+    def test_an_output_a_stage_does_not_write_is_refused_naming_what_it_writes(self):
+        desc = rnaseq_description()
+        desc["stages"]["samtools"]["run"] = "samtools index {hisat2.missing}"
+        assert problems_of(desc) == ["stage samtools: stage hisat2 has no output 'missing'; it writes ['bam']"]
+
+    def test_a_per_sample_stage_cannot_read_a_cohort_stages_output(self):
+        desc = de_description()
+        desc["stages"]["report"] = {"env": ENV_NAME, "run": "cp {deseq2.table} {sample}.de.tsv",
+                                    "out": {"copy": "{sample}.de.tsv"}}
+        assert problems_of(desc) == [
+            "stage report: {deseq2.table} is written once for the cohort, and a per-sample stage cannot read it; "
+            "pass a shared file as a param instead"]
+
+
+class TestCohortStages:
+    def test_a_cohort_stage_cannot_use_the_sample_or_a_column(self):
+        desc = de_description()
+        desc["stages"]["merge_counts"]["run"] = "Rscript {merge_script} {htseq_count.counts} {sample} {reads} m.tsv"
+        desc["stages"]["merge_counts"]["out"] = {"matrix": "m.tsv"}
+        desc["stages"]["deseq2"]["run"] = desc["stages"]["deseq2"]["run"].replace("{merge_counts.matrix}", "m.tsv")
+        desc["stages"]["deseq2"]["out"]["table"] = "{sample}.deseq2_results.tsv"
+        assert problems_of(desc) == [
+            "stage merge_counts: {sample} is per sample, but a cohort stage runs once; it reads {samplesheet} or "
+            "another stage's output",
+            "stage merge_counts: {reads} is per sample, but a cohort stage runs once; it reads {samplesheet} or "
+            "another stage's output",
+            "stage deseq2 output table: a cohort stage writes once; {sample} has no value there"]
+
+    def test_a_collected_output_is_named_after_the_sample_or_a_pattern(self):
+        desc = de_description()
+        desc["stages"]["merge_counts"]["run"] = "Rscript {merge_script} {htseq_count.counts} {hisat2.bam} m.tsv"
+        desc["stages"]["merge_counts"]["out"] = {"matrix": "counts_matrix.tsv"}
+        assert problems_of(desc) == [
+            "stage merge_counts: {hisat2.bam} is 'aligned.bam' for every sample, so the collected copies would "
+            "overwrite each other; put {sample} in that file's name in stage hisat2"]
+        pattern = de_description()
+        pattern["stages"]["htseq_count"]["out"]["counts"] = "*.counts.tsv"
+        assert problems_of(pattern) == []
+
+    def test_a_list_output_cannot_be_collected(self):
+        desc = de_description()
+        desc["stages"]["hisat2"]["run"] = ("hisat2 -p 4 -x {hisat2_index} -U {reads} | samtools sort -o {sample}.bam "
+                                           "&& samtools index {sample}.bam")
+        desc["stages"]["hisat2"]["out"]["bam"] = ["{sample}.bam", "{sample}.bam.bai"]
+        desc["stages"]["merge_counts"]["run"] += " {hisat2.bam}"
+        assert problems_of(desc) == [
+            "stage merge_counts: {hisat2.bam} is 2 files per sample; a cohort stage collects ONE output per sample, "
+            "so give the file it needs its own output name in stage hisat2"]
+
+
+class TestOutputs:
+    def test_an_output_file_name_is_bare(self):
+        desc = rnaseq_description()
+        desc["stages"]["hisat2"]["out"]["bam"] = "sub/aligned.bam"
+        assert ("stage hisat2 output bam: 'sub/aligned.bam' must be a bare file name in the stage's working "
+                "directory (letters, digits, `_.-`, `*` or `?` for a pattern, placeholders)") in problems_of(desc)
+
+    def test_an_output_file_name_is_written_once_in_the_whole_description(self):
+        desc = rnaseq_description()
+        desc["stages"]["samtools"]["out"]["bai"] = "aligned.bam"
+        assert problems_of(desc) == [
+            "stage samtools output bai: 'aligned.bam' is also written by hisat2.bam; every output file has its "
+            "own name"]
+
+    def test_an_output_file_name_holds_only_the_sample_or_a_values_placeholder(self):
+        desc = rnaseq_description()
+        desc["stages"]["htseq_count"]["out"]["counts"] = "{gtf}.{hisat2.bam}.{R1}.counts.tsv"
+        assert problems_of(desc) == [
+            "stage htseq_count output counts: {R1} is not a placeholder; write `{sample}` or a value's name in "
+            "lower case",
+            "stage htseq_count output counts: a file name may hold {sample} or a value's placeholder, not {gtf}",
+            "stage htseq_count output counts: a file name may hold {sample} or a value's placeholder, not "
+            "{hisat2.bam}"]
+        value = rnaseq_description()
+        value["stages"]["htseq_count"]["out"]["counts"] = "{sample}.{stranded}.counts.tsv"
+        assert problems_of(value) == []
+
+    @pytest.mark.parametrize("name, value", [("{sample}.{tag}.counts.tsv", "sub/x"), ("{tag}", "..")])
+    def test_a_value_in_a_file_name_is_checked_as_the_name_it_makes(self, name, value):
+        """A value may hold a `/` in a command; in a file name it would write somewhere else."""
+        desc = rnaseq_description()
+        desc["params"]["tag"] = {"value": value}
+        desc["stages"]["htseq_count"]["out"]["counts"] = name
+        assert problems_of(desc) == [
+            f"stage htseq_count output counts: {{tag}} is {value!r}, so {name!r} would not be a bare file name; "
+            f"a value used in a file name holds no `/`"]
+
+    def test_a_columns_value_in_a_file_name_is_checked_in_every_row(self):
+        desc = de_description()
+        desc["stages"]["htseq_count"]["out"]["counts"] = "{sample}.{donor}.counts.tsv"
+        desc["samples"]["rows"][1]["donor"] = "N/A"
+        assert ("stage htseq_count output counts: {donor} is 'N/A', so '{sample}.{donor}.counts.tsv' would not be "
+                "a bare file name; a value used in a file name holds no `/`") in problems_of(desc)
+
+
+class TestCommands:
+    @pytest.mark.parametrize("run, problem", [
+        ("samtools index {hisat2.bam}\nsamtools idxstats {hisat2.bam}",
+         "run is ONE command line (join commands with `&&` or a pipe; longer logic belongs in a script passed as "
+         "a param)"),
+        ("samtools index {hisat2.bam}\rsamtools idxstats {hisat2.bam}", "run is ONE command line"),
+        ("samtools index {hisat2.bam} $HOME", "run contains a `$`"),
+        ("samtools index {hisat2.bam} \\", "run contains a backslash"),
+        ('samtools index """ {hisat2.bam}', "run contains three double quotes"),
+        ("   ", "run is empty"),
+    ])
+    def test_a_stage_runs_one_command_line_nextflow_carries_as_written(self, run, problem):
+        desc = rnaseq_description()
+        desc["stages"]["samtools"]["run"] = run
+        problems = problems_of(desc)
+        assert any(p.startswith(f"stage samtools: {problem}") for p in problems), problems
+        if "contains" in problem:
+            assert (f"stage samtools: {problem}, which Nextflow rewrites before the command runs; move that logic "
+                    f"into a script and call it ({{script: …}} under params)") in problems
+
+    def test_a_path_on_this_machine_written_into_a_command_is_refused_naming_it(self, tmp_path, monkeypatch):
+        """A file the pipeline reads is declared and named by its placeholder: a path under
+        this machine's workspace, test data, conda envs or the user's home, written into the
+        command, makes a pipeline that runs nowhere else. A path inside the image is left alone."""
+        from pathlib import Path
+
+        from agent.skills import workspace
+        home = tmp_path / "home"
+        zones = {"workspace_root": tmp_path / "ws", "resources_root": tmp_path / "res",
+                 "conda_envs_dir": tmp_path / "envs"}
+        for fn, where in zones.items():
+            monkeypatch.setattr(workspace, fn, lambda where=where: where)
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+        for written in (f"{zones['workspace_root']}/common_data/chr22.gtf", f"{zones['resources_root']}/reads.fq",
+                        f"{zones['conda_envs_dir']}/x/bin/tool", f"{home}/Desktop/panel.bed"):
+            desc = rnaseq_description()
+            desc["stages"]["samtools"]["run"] = RUN["samtools"] + f" && samtools view -L {written} {{hisat2.bam}}"
+            assert problems_of(desc) == [
+                f"stage samtools: run names a path on this machine ({written}); a pipeline that carries a "
+                f"machine path runs nowhere else. Declare it under params ({{file: …}} or {{prefix: …}}) or as "
+                f"a column, and write its {{name}}"], written
+        desc = rnaseq_description()
+        desc["stages"]["samtools"]["run"] = RUN["samtools"] + " && ls /opt/tool/db /usr/local/share/x > /dev/null"
+        assert problems_of(desc) == []
+
+    @pytest.mark.parametrize("extra, fragment", [
+        ("pip install pysam==0.22 && ", "pip install"),
+        ("micromamba install -y -c bioconda bcftools && ", "micromamba install"),
+        ("cp fix.py /usr/lib/python3/site-packages/tool/fix.py && ", "cp fix.py /usr/lib/python3/site-packages/tool/fix.py"),
+    ])
+    def test_a_command_that_changes_the_image_before_running_the_tool_is_refused(self, extra, fragment):
+        """A stage runs in the frozen image as it is; what a command installs or writes into
+        the image at run time is not in the image that was frozen, and a cluster's image is
+        read-only."""
+        desc = rnaseq_description()
+        desc["stages"]["samtools"]["run"] = extra + RUN["samtools"]
+        assert problems_of(desc) == [
+            f"stage samtools: run modifies the image before running the tool (`{fragment}`); a stage runs in the "
+            f"frozen image as it is, and on a cluster that image is read-only. Build the fix into the environment "
+            f"and freeze that"]
+
+
+class TestValues:
+    def test_a_value_yaml_read_as_a_bool_or_a_float_is_refused_with_the_advice_to_quote_it(self):
+        desc = rnaseq_description()
+        desc["params"]["stranded"]["value"] = 1e-5
+        desc["samples"]["columns"]["strand"] = "value"
+        for row, cell in zip(desc["samples"]["rows"], (False, "no", "yes")):
+            row["strand"] = cell
+        desc["stages"]["htseq_count"]["run"] = RUN["htseq_count"].replace("{stranded}", "{strand} {stranded}")
+        assert problems_of(desc) == [
+            "samples.rows[1].strand: False was read as a bool; put the text in quotes so the command gets what "
+            "you wrote",
+            "param stranded: 1e-05 was read as a float; put the text in quotes so the command gets what you wrote"]
+        whole = rnaseq_description()
+        whole["params"]["stranded"]["value"] = 10                     # a whole number reads back as written
+        assert problems_of(whole) == [] and record_of(whole).param("STRANDED").default == "10"
+
+    def test_a_value_with_characters_a_command_line_would_read_is_refused(self):
+        desc = rnaseq_description()
+        desc["params"]["stranded"]["value"] = "yes && rm"
+        desc["samples"]["columns"]["lane"] = "value"
+        for row, cell in zip(desc["samples"]["rows"], ("L1", "L1;L2", "L3")):
+            row["lane"] = cell
+        desc["stages"]["hisat2"]["run"] += " --rg {lane}"
+        assert problems_of(desc) == [
+            "samples.rows[2].lane: 'L1;L2' is pasted into a command; use letters, digits and `_./+:,=@%-` only",
+            "param stranded: 'yes && rm' is pasted into a command; use letters, digits and `_./+:,=@%-` only "
+            "(longer text belongs in a file the command reads)"]
+
+
+class TestUnused:
+    def test_a_column_or_param_no_stage_uses_is_refused(self):
+        desc = rnaseq_description()
+        desc["samples"]["columns"].update({"lane": "file", "donor": "value"})
+        for row in desc["samples"]["rows"]:
+            row.update({"lane": "/data/lane", "donor": "d1"})
+        desc["params"]["unused"] = {"value": "x"}
+        assert problems_of(desc) == [
+            "column lane: no stage uses {lane}",
+            "column donor: no stage uses {donor}; a column a script reads from the samplesheet needs a stage that "
+            "takes {samplesheet}",
+            "param unused: no stage uses {unused}"]
+
+    def test_a_value_column_no_command_names_is_read_through_the_samplesheet_and_noted(self):
+        rec = de_record()
+        assert rec.notes == ["column donor: no command names it; DESEQ2 read(s) it from the samplesheet",
+                             "column condition: no command names it; DESEQ2 read(s) it from the samplesheet"]
+        donor = next(c for c in rec.samplesheet.columns if c.name == "donor")
+        assert (donor.placeholder, donor.value_kind, donor.read_by) == ("donor", "value", ["DESEQ2"])
+        assert "DONOR" not in [p.name for p in rec.params]
+        without_sheet = de_description()
+        without_sheet["stages"]["deseq2"]["run"] = without_sheet["stages"]["deseq2"]["run"].replace(" {samplesheet}", "")
+        assert problems_of(without_sheet) == [
+            "column donor: no stage uses {donor}; a column a script reads from the samplesheet needs a stage that "
+            "takes {samplesheet}",
+            "column condition: no stage uses {condition}; a column a script reads from the samplesheet needs a "
+            "stage that takes {samplesheet}"]
+
+
+class TestRows:
+    def test_a_row_names_exactly_the_declared_columns_and_a_unique_well_formed_sample(self):
+        desc = rnaseq_description()
+        rows = desc["samples"]["rows"]
+        rows[0]["lane"] = "L1"
+        del rows[1]["reads"]
+        rows[2]["sample"] = rows[0]["sample"]
+        rows.append({"sample": "_x", "reads": "/data/x.fq.gz"})
+        assert problems_of(desc) == [
+            "samples.rows[1]: has ['lane'], not declared under samples.columns",
+            "samples.rows[2]: missing ['reads']",
+            "samples.rows[3].sample: 'SRR1039508' names two rows",
+            "samples.rows[4].sample: '_x' must start with a letter or digit and use only letters, digits, `.`, "
+            "`_`, `-`"]
+
+    @pytest.mark.parametrize("cell", ["", "reads/SRR1039509.fastq.gz", "/data/a b.fastq.gz",
+                                      "/data/x.fastq.gz;touch", "/data/[ab].fastq.gz"])
+    def test_a_file_cell_is_an_absolute_path_a_command_line_carries_as_one_word(self, cell):
+        """An empty file cell is no optional input: the stage would run without its file.
+        The staged file's name is pasted into the command, so the path is held to the rule
+        a launch holds it to."""
+        desc = rnaseq_description()
+        desc["samples"]["rows"][1]["reads"] = cell
+        assert problems_of(desc) == [f"samples.rows[2].reads: {cell!r} {_PATH_RULE}"]
+
+    def test_a_columns_with_entry_is_an_ending_every_rows_file_has(self):
+        desc = rnaseq_description()
+        desc["samples"]["columns"]["reads"] = {"kind": "file", "with": [{".fastq.gz": ".md5"}, ".tbi"]}
+        desc["samples"]["rows"][2]["reads"] = "/data/reads/SRR1039512.fq"
+        assert problems_of(desc) == [
+            "samples.rows[3].reads: `with` replaces the ending '.fastq.gz', which '/data/reads/SRR1039512.fq' "
+            "does not have"]
+
+    @pytest.mark.parametrize("cell", ["/data/a,b.fq.gz", '/data/"a".fq.gz', "/data/a.fq.gz "])
+    def test_a_cell_samples_csv_cannot_carry_is_refused(self, cell):
+        desc = rnaseq_description()
+        desc["samples"]["rows"][0]["reads"] = cell
+        assert problems_of(desc) == [f"samples.rows[1].reads: {cell!r} holds a comma, quote, line break or outer "
+                                     f"space, which samples.csv cannot carry"]
+
+    def test_no_rows_is_refused(self):
+        desc = rnaseq_description()
+        desc["samples"]["rows"] = []
+        assert problems_of(desc) == [
+            "samples.rows is empty: give at least one row, the sample(s) the pipeline is proven on"]
+
+
+class TestParams:
+    def test_a_param_is_exactly_one_of_file_prefix_value_script(self):
+        desc = rnaseq_description()
+        desc["params"]["gtf"] = {"file": GTF, "value": "x"}
+        desc["params"]["stranded"] = {"about": "nothing given"}
+        assert problems_of(desc) == ["param stranded: give exactly one of file, prefix, value, script",
+                                     "param gtf: give exactly one of file, prefix, value, script"]
+
+    def test_with_is_only_beside_a_file(self):
+        desc = rnaseq_description()
+        desc["params"]["hisat2_index"]["with"] = [".fai"]
+        desc["params"]["stranded"]["with"] = [".x"]
+        desc["samples"]["columns"]["strand"] = {"kind": "value", "with": [".tbi"]}
+        for row in desc["samples"]["rows"]:
+            row["strand"] = "no"
+        desc["stages"]["htseq_count"]["run"] += " {strand}"
+        assert problems_of(desc) == ["column strand: `with` names files beside a file; strand is a value",
+                                     "param hisat2_index: `with` names files beside a `file`",
+                                     "param stranded: `with` names files beside a `file`"]
+
+    def test_a_with_entry_is_an_ending_the_file_has(self):
+        desc = probe_description({"a": {"run": "x {g} > o.txt", "out": {"o": "o.txt"}}},
+                                 params={"g": {"file": "/r/x.fasta",
+                                               "with": [{".fa": ".dict"}, "a/b", {".a": ".b", ".c": ".d"}]}})
+        assert problems_of(desc) == [
+            "param g: `with` replaces the ending '.fa', which '/r/x.fasta' does not have",
+            "param g: `with` entry 'a/b' is not a file-name ending",
+            "param g: `with` takes an ending to append (\".fai\") or one {old ending: new ending} pair per entry, "
+            "got {'.a': '.b', '.c': '.d'}"]
+
+    def test_a_file_or_prefix_param_is_an_absolute_path(self):
+        desc = rnaseq_description()
+        desc["params"]["gtf"]["file"] = "chr22.gtf"
+        desc["params"]["hisat2_index"]["prefix"] = "idx/chr22"
+        assert problems_of(desc) == [f"param hisat2_index: 'idx/chr22' {_PATH_RULE}",
+                                     f"param gtf: 'chr22.gtf' {_PATH_RULE}"]
+        spaced = rnaseq_description()
+        spaced["params"]["gtf"]["file"] = "/ref/my annotation.gtf"
+        assert problems_of(spaced) == [f"param gtf: '/ref/my annotation.gtf' {_PATH_RULE}"]
+
+    def test_a_script_is_an_absolute_path_or_a_name_and_its_text_and_bin_holds_one_per_name(self):
+        assert problems_of(de_description(scripts_by_path=True)) == [] and problems_of(de_description()) == []
+        desc = probe_description(
+            {"a": {"run": "Rscript {s1} {s2} {s3} {s4} > o.txt", "out": {"o": "o.txt"}}},
+            params={"s1": {"script": "plot.R"}, "s2": {"script": "/w/run.R"},
+                    "s3": {"script": {"name": "run.R", "text": "x"}}, "s4": {"script": {"name": "../x.R", "text": "y"}}})
+        assert problems_of(desc) == [
+            "param s1: script 'plot.R' is not an absolute path; or give {script: {name: <file name>, "
+            "text: <the script>}}",
+            "param s4: script name '../x.R' must be a bare file name of letters, digits, `_`, `.`, `-`",
+            "params ['s2', 's3']: two scripts are named 'run.R'; bin/ holds one file per name"]
+
+
+class TestSizing:
+    def test_cpus_mem_and_time_are_checked(self):
+        desc = rnaseq_description(sized={"hisat2": {"cpus": 0, "mem": "8GB", "time": "4h"},
+                                         "samtools": {"cpus": -2, "gpus": -1}})
+        assert problems_of(desc) == ["stage hisat2: cpus must be 1 or more",
+                                     "stage hisat2: mem '8GB' must look like 8G or 12000M",
+                                     "stage hisat2: time '4h' must look like HH:MM:SS or D-HH:MM:SS",
+                                     "stage samtools: cpus must be 1 or more",
+                                     "stage samtools: gpus cannot be negative"]
+        assert problems_of(rnaseq_description(sized={"hisat2": {"cpus": 8, "mem": "12000M",
+                                                                "time": "1-04:00:00"}})) == []
+
+    @pytest.mark.parametrize("bad, problem", [
+        ("four", "stages.hisat2.cpus: Input should be a valid integer, unable to parse string as an integer"),
+        (4.5, "stages.hisat2.cpus: Input should be a valid integer, got a number with a fractional part"),
+    ])
+    def test_a_cpus_request_that_is_not_a_whole_number_is_refused(self, bad, problem):
+        assert _refusal(rnaseq_description(threads=True, sized={"hisat2": {"cpus": bad}})).problems == [problem]
+
+
+class TestResults:
+    def test_results_name_outputs_once_and_are_not_empty(self):
+        empty = rnaseq_description()
+        empty["results"] = []
+        assert problems_of(empty) == [
+            "results is empty: name the outputs to publish under results/, as <stage>.<output>"]
+        bad = rnaseq_description()
+        bad["results"] = ["hisat2.bam", "hisat2.sam", "nope", "hisat2.bam"]
+        outputs = "['hisat2.bam', 'htseq_count.counts', 'samtools.bai']"
+        assert problems_of(bad) == [f"results: 'hisat2.sam' is not an output; the outputs are {outputs}",
+                                    f"results: 'nope' is not an output; the outputs are {outputs}",
+                                    "results: an output is listed twice"]
+
+    def test_a_description_with_no_stages_is_refused(self):
+        desc = rnaseq_description()
+        desc["stages"], desc["params"], desc["results"] = {}, {}, ["hisat2.bam"]
+        problems = problems_of(desc)
+        assert "stages is empty: a pipeline has at least one" in problems
+        assert "results: 'hisat2.bam' is not an output; the outputs are []" in problems
+
+
+# ── build_record: the record of a description that passes ────────────────────
+
+
+class TestSamplesAndParams:
+    def test_the_rows_make_the_samplesheet_after_the_row_key(self):
+        rec = rnaseq_record()
         assert [c.name for c in rec.samplesheet.columns] == ["sample", "reads"]
-        assert rec.samplesheet.columns[0].placeholder == "SAMPLE"      # the how-to's own identifier
+        assert rec.samplesheet.columns[0].placeholder == "SAMPLE"
         assert "row key" in rec.samplesheet.columns[0].description
         assert [r["sample"] for r in rec.samplesheet.rows] == SAMPLES
         assert rec.samplesheet.rows[0]["reads"].endswith("SRR1039508_10K_R1.fastq.gz")
         # a per-sample value is a samplesheet cell, never a param default
         assert rec.param("READS").default is None and rec.param("SAMPLE").default is None
 
-    def test_per_sample_vs_shared_is_read_off_the_trials(self):
-        rec = _record()
+    def test_a_column_is_per_sample_and_a_param_is_shared_with_its_written_value(self):
+        rec = rnaseq_record()
         assert rec.param("READS").kind == "per_sample"
         assert rec.param("SAMPLE").kind == "per_sample"
         assert rec.param("STRANDED").kind == "shared"
         assert rec.param("STRANDED").default == "reverse"
         assert rec.param("STRANDED").value_kind == "value"
         assert rec.param("GTF").kind == "shared" and rec.param("GTF").default == GTF
-        assert "differs across the 3 trials" in rec.param("READS").reason
-        assert "identical across the 3 trials" in rec.param("STRANDED").reason
 
-    def test_a_shared_input_made_by_an_unmatched_step_is_provenance(self):
-        rec = _record()
+    def test_a_prefix_a_file_and_a_value_keep_their_kind_and_their_authors_words(self):
+        rec = rnaseq_record()
         idx = rec.param("HISAT2_INDEX")
-        assert idx.kind == "shared" and idx.default == INDEX
-        assert idx.source == "sealed_step:1"
-        assert idx.value_kind == "prefix"                 # chr22.1.ht2 … chr22.8.ht2 share it
+        assert (idx.kind, idx.value_kind, idx.default, idx.description) == (
+            "shared", "prefix", INDEX, "HISAT2 index prefix")
         assert rec.param("GTF").value_kind == "path"
         assert rec.param("STRANDED").value_kind == "value"
-        assert [p.produces_param for p in rec.provenance_steps] == ["HISAT2_INDEX"]
-        assert rec.unmatched_steps == []
+        assert rec.param("READS").description == "single-end reads"
 
-    def test_a_shared_input_that_is_an_index_prefix_on_disk_is_a_prefix_traced_to_its_reference(self, tmp_path):
-        """c3: the index was built once and registered as a reference database by its
-        directory, and the how-to binds the prefix `…/chr22`. The record stages the family,
-        not a file, and the render reads it as every file named after it."""
-        from agent.skills.pipeline_render_nextflow import render_nextflow
-        rec = pr.derive_pipeline_record(sealed_spec_on_disk(tmp_path), name="rnaseq_counts")
-        idx = rec.param("HISAT2_INDEX")
-        assert idx.value_kind == "prefix" and idx.source == "reference_database:hisat2_chr22"
-        assert rec.provenance_steps == [] and rec.unmatched_steps == []
-        assert any("HISAT2_INDEX: a prefix" in n and "chr22.1.ht2" in n for n in rec.notes), rec.notes
+    def test_a_prefix_param_is_staged_as_the_family_of_files_named_after_it(self):
+        rec = rnaseq_record()
+        assert rec.param("HISAT2_INDEX").value_kind == "prefix"
         main = render_nextflow(rec)["main.nf"]
         assert 'files("${params.hisat2_index}*")' in main and "${file(params.hisat2_index).name}" in main
-        bare = pr.derive_pipeline_record(sealed_spec_on_disk(tmp_path / "bare", reference=False), name="rnaseq_counts")
-        assert bare.param("HISAT2_INDEX").value_kind == "prefix" and bare.param("HISAT2_INDEX").source == "usage_input"
 
-    def test_one_trial_makes_a_one_row_samplesheet_and_reads_are_per_sample_by_format(self):
-        rec = pr.derive_pipeline_record(sealed_rnaseq_spec(["SRR1039508"]), name="one")
+    def test_one_row_makes_a_one_row_samplesheet(self):
+        rec = rnaseq_record(["SRR1039508"], name="one")
         assert [c.name for c in rec.samplesheet.columns] == ["sample", "reads"]
-        assert rec.samplesheet.rows == [{"sample": "SRR1039508",
-                                         "reads": "/data/reads/SRR1039508_10K_R1.fastq.gz"}]
+        assert rec.samplesheet.rows == [{"sample": "SRR1039508", "reads": "/data/reads/SRR1039508_10K_R1.fastq.gz"}]
         assert rec.param("READS").kind == "per_sample"
-        assert "fastq" in rec.param("READS").reason
         assert rec.param("STRANDED").kind == "shared"
         assert all(s.scope == "per_sample" for s in rec.stages)
 
-    def test_caller_overrides_are_honoured_and_stated(self):
-        rec = _record(shared=["READS"])
-        assert rec.param("READS").kind == "shared"
-        assert rec.param("READS").reason == "set by caller"
-        with pytest.raises(pr.PipelineDerivationError) as e:
-            _record(per_sample=["NOPE"])
-        assert e.value.code == "pipeline.unknown_placeholder"
+    def test_the_description_is_kept_verbatim(self):
+        desc = de_description()
+        rec = record_of(desc)
+        assert rec.description == de_description()
+        assert rec.name == "rnaseq_counts_de" and rec.version == "1"
 
 
 class TestStages:
-    def test_default_is_one_stage_per_howto_command(self):
-        rec = _record()
-        assert [s.name for s in rec.stages] == ["HISAT2", "SAMTOOLS", "HTSEQ_COUNT"]
-        assert [s.commands for s in rec.stages] == [[t] for t in TEMPLATES]
-        assert all(s.scope == "per_sample" for s in rec.stages)
-        # every row's step backs its stage
-        assert rec.stage("HISAT2").sealed_steps == [2, 5, 8]
-        assert rec.stage("HTSEQ_COUNT").sealed_steps == [4, 7, 10]
+    def test_each_stage_becomes_its_upper_case_name_with_its_command_bound(self):
+        rec = rnaseq_record()
+        assert [(s.name, s.index, s.scope) for s in rec.stages] == [
+            ("HISAT2", 0, "per_sample"), ("SAMTOOLS", 1, "per_sample"), ("HTSEQ_COUNT", 2, "per_sample")]
+        assert [s.commands for s in rec.stages] == [
+            ["hisat2 -p 4 -x {HISAT2_INDEX} -U {READS} | samtools sort -o aligned.bam"],
+            ["samtools index aligned.bam"],
+            ["htseq-count -s {STRANDED} -f bam aligned.bam {GTF} > {SAMPLE}.counts.tsv"]]
+        assert [s.tool for s in rec.stages] == ["hisat2", "samtools", "htseq-count"]
 
-    def test_artifacts_flow_by_name_between_stages(self):
-        rec = _record()
+    def test_a_cohort_stage_reading_a_per_sample_output_collects_every_samples_copy(self):
+        rec = de_record()
+        merge = rec.stage("MERGE_COUNTS")
+        assert (merge.index, merge.scope) == (3, "cohort")
+        assert merge.commands == ["Rscript {MERGE_SCRIPT} {HTSEQ_COUNT_COUNTS} counts_matrix.tsv"]
+        assert merge.inputs == [
+            pr.StageInput(name="HTSEQ_COUNT_COUNTS", origin="collect", from_stage="HTSEQ_COUNT",
+                          artifact="{SAMPLE}.counts.tsv"),
+            pr.StageInput(name="MERGE_SCRIPT", origin="param", from_stage=None, artifact=None)]
+
+    def test_artifacts_flow_by_name_between_stages_and_results_decide_what_is_published(self):
+        rec = rnaseq_record()
         align = rec.stage("HISAT2")
-        assert [o.artifact for o in align.outputs] == ["aligned.bam"]
-        assert align.outputs[0].observed == "aligned.bam"
-        assert align.outputs[0].consumed_by == ["HTSEQ_COUNT", "SAMTOOLS"]
-        assert align.outputs[0].declared_pattern == "aligned.bam"   # matches the declared glob
+        assert [(o.name, o.artifact) for o in align.outputs] == [("bam", "aligned.bam")]
+        assert align.outputs[0].consumed_by == ["SAMTOOLS", "HTSEQ_COUNT"]
         idx = rec.stage("SAMTOOLS")
         assert [i.name for i in idx.inputs] == ["aligned.bam"]
         assert idx.inputs[0].from_stage == "HISAT2"
-        assert [o.artifact for o in idx.outputs] == ["aligned.bam.bai"]
-        assert idx.outputs[0].declared_pattern is None     # observed, declared by nobody — still an output
-        # results/ gets what the how-to declares, the BAM's index travelling with it
+        assert [(o.name, o.artifact) for o in idx.outputs] == [("bai", "aligned.bam.bai")]
+        # results: [hisat2.bam, htseq_count.counts] — the index is written, not published
         assert [(o.artifact, o.published) for s in rec.stages for o in s.outputs] == [
-            ("aligned.bam", True), ("aligned.bam.bai", True), ("{SAMPLE}.counts.tsv", True)]
+            ("aligned.bam", True), ("aligned.bam.bai", False), ("{SAMPLE}.counts.tsv", True)]
 
-    @pytest.mark.parametrize("files", [["{OUTPUT_DIR}/{SAMPLE}.counts.tsv"], ["{SAMPLE}.counts.tsv"],
-                                       ["{OUT_DIR}/*.counts.tsv"]])
-    def test_a_declared_pattern_is_read_as_the_self_test_reads_it_and_only_it_is_published(self, files):
-        """Spelled through the output directory or not, with the sample's slot or a glob:
-        the counts are the result; the BAM and its index stay in the work directory."""
-        spec = sealed_rnaseq_spec().model_dump()
-        spec["usage"]["outputs"] = [{"name": "OUTPUT_DIR", "files": files}]
-        rec = pr.derive_pipeline_record(type(sealed_rnaseq_spec()).model_validate(spec), name="x")
+    @pytest.mark.parametrize("counts", ["{sample}.counts.tsv", "*.counts.tsv"])
+    def test_only_the_outputs_results_names_are_published(self, counts):
+        """Named after the sample or by a pattern: the counts are the result; the BAM and
+        its index stay in the work directory."""
+        desc = rnaseq_description()
+        desc["stages"]["htseq_count"]["out"]["counts"] = counts
+        desc["results"] = ["htseq_count.counts"]
+        rec = record_of(desc)
         assert [(o.artifact, o.published) for s in rec.stages for o in s.outputs] == [
-            ("aligned.bam", False), ("aligned.bam.bai", False), ("{SAMPLE}.counts.tsv", True)]
+            ("aligned.bam", False), ("aligned.bam.bai", False), (counts.replace("{sample}", "{SAMPLE}"), True)]
 
-    @pytest.mark.parametrize("files", [[], ["nothing_*.txt"]])
-    def test_a_how_to_that_declares_no_output_the_run_wrote_publishes_everything(self, files):
-        spec = sealed_rnaseq_spec().model_dump()
-        spec["usage"]["outputs"] = [{"name": "OUTPUT_DIR", "files": files}] if files else []
-        rec = pr.derive_pipeline_record(type(sealed_rnaseq_spec()).model_validate(spec), name="x")
-        assert all(o.published for s in rec.stages for o in s.outputs)
-        assert ("usage.outputs pattern 'nothing_*.txt' names no output a stage writes; every output is published"
-                in rec.notes) == bool(files)
-
-    @pytest.mark.parametrize("files, published", [
-        # a pattern names files INSIDE a tree, by path or by name: the tree that holds them
-        # (the FDR stage's copy of phenologs_results, not the phenologs stage's) is published
-        (["phenologs_results/*/*_fdr_table.tsv"], ["phenologs_results@FDR"]),
-        (["*_fdr_table.tsv", "summary.txt"], ["phenologs_results@FDR", "summary.txt"]),
-        (["*.tsv.gz"], ["random_trials"]),
-    ])
-    def test_a_tree_is_published_when_a_pattern_names_a_file_in_it(self, files, published):
-        from pipeline_fixtures import sealed_tree_spec
-        spec = sealed_tree_spec().model_dump()
-        spec["usage"]["outputs"] = [{"name": "OUTPUT_DIR", "files": files}]
-        rec = pr.derive_pipeline_record(type(sealed_tree_spec()).model_validate(spec), name="x")
-        last = {o.artifact: s.name for s in rec.stages for o in s.outputs}    # each tree's last writer
-        got = [o.artifact + ("@FDR" if s.name == last[o.artifact] and o.artifact == "phenologs_results" else "")
-               for s in rec.stages for o in s.outputs if o.published]
-        assert got == published, [(s.name, o.artifact, o.published) for s in rec.stages for o in s.outputs]
-
-    def test_an_output_no_sealed_step_observed_is_matched_by_its_name(self):
-        """No step backs the count command, so its output is read off `> {OUTPUT_DIR}/…`:
-        the declared `*.counts.tsv` is matched against the artifact's own name."""
-        spec = sealed_rnaseq_spec().model_dump()
-        spec["pipeline_steps"] = [st for st in spec["pipeline_steps"] if st["tool"] != "htseq-count"]
-        rec = pr.derive_pipeline_record(type(sealed_rnaseq_spec()).model_validate(spec), name="x")
-        count = rec.stage("HTSEQ_COUNT").outputs[0]
-        assert (count.observed, count.declared_pattern, count.published) == (None, "*.counts.tsv", True)
-
-    def test_an_index_that_replaces_its_files_extension_travels_with_it(self):
-        assert pr._sidecar_of("x.bai", {"x.bam": 0}) == "x.bam"
-        assert pr._sidecar_of("{SAMPLE}.bai", {"{SAMPLE}.bam": 0}) == "{SAMPLE}.bam"
-        assert pr._sidecar_of("ref.dict", {"ref.fasta": 0}) == "ref.fasta"
-        assert pr._sidecar_of("x.bai", {"y.bam": 0}) is None
-
-    def test_a_pattern_that_names_nothing_is_noted_beside_the_ones_that_do(self):
-        spec = sealed_rnaseq_spec().model_dump()
-        spec["usage"]["outputs"] = [{"name": "OUTPUT_DIR", "files": ["{OUTPUT_DIR}/aligned.bam", "nothing.txt"]}]
-        rec = pr.derive_pipeline_record(type(sealed_rnaseq_spec()).model_validate(spec), name="x")
-        assert [(o.artifact, o.published) for s in rec.stages for o in s.outputs] == [
-            ("aligned.bam", True), ("aligned.bam.bai", True), ("{SAMPLE}.counts.tsv", False)]
-        assert "usage.outputs pattern 'nothing.txt' names no output a stage writes; nothing is published for it" in rec.notes
-
-    def test_the_count_stage_sees_params_columns_artifacts_and_sidecars(self):
-        rec = _record()
+    def test_the_count_stage_sees_params_columns_and_artifacts(self):
+        rec = rnaseq_record()
         count = rec.stage("HTSEQ_COUNT")
         by_name = {i.name: i for i in count.inputs}
         assert by_name["STRANDED"].origin == "param"
         assert by_name["GTF"].origin == "param"
         assert by_name["SAMPLE"].origin == "column"
         assert by_name["aligned.bam"].origin == "stage" and by_name["aligned.bam"].from_stage == "HISAT2"
-        assert by_name["aligned.bam.bai"].from_stage == "SAMTOOLS"   # the sidecar travels with its parent
+        assert "aligned.bam.bai" not in by_name                 # a stage reads what its command names
         assert [o.artifact for o in count.outputs] == ["{SAMPLE}.counts.tsv"]
-        assert count.outputs[0].observed == "SRR1039508.counts.tsv"
-        assert count.outputs[0].declared_pattern == "*.counts.tsv"
         assert rec.param("STRANDED").used_by == ["HTSEQ_COUNT"]
+        assert rec.param("SAMPLE").used_by == ["HTSEQ_COUNT"]          # through the output's file name
 
-    def test_every_stage_names_the_image_the_seal_observed(self):
-        rec = _record()
+    def test_files_that_travel_together_are_all_staged_for_the_stage_that_names_them(self):
+        desc = probe_description(
+            {"align": {"run": "bwa mem {ref} {r1} | samtools sort -o {sample}.bam && samtools index {sample}.bam",
+                       "out": {"bam": ["{sample}.bam", "{sample}.bam.bai"]}},
+             "flagstat": {"run": "samtools flagstat {align.bam} > {sample}.flagstat.txt",
+                          "out": {"stats": "{sample}.flagstat.txt"}}},
+            columns={"r1": "file"}, rows=[{"sample": "s1", "r1": "/data/s1.fq.gz"}],
+            params={"ref": {"prefix": "/refs/chr22.fa"}})
+        rec = record_of(desc)
+        flagstat = rec.stage("FLAGSTAT")
+        assert flagstat.commands == ["samtools flagstat {SAMPLE}.bam > {SAMPLE}.flagstat.txt"]
+        assert [(i.name, i.origin, i.from_stage) for i in flagstat.inputs if i.origin == "stage"] == [
+            ("{SAMPLE}.bam", "stage", "ALIGN"), ("{SAMPLE}.bam.bai", "stage", "ALIGN")]
+        assert [(o.name, o.artifact, o.consumed_by, o.published) for o in rec.stage("ALIGN").outputs] == [
+            ("bam", "{SAMPLE}.bam", ["FLAGSTAT"], True), ("bam", "{SAMPLE}.bam.bai", ["FLAGSTAT"], True)]
+
+    def test_every_stage_names_the_image_of_its_frozen_environment(self):
+        rec = rnaseq_record()
         for s in rec.stages:
             assert s.image_digest == DIGEST
+            assert s.image == ENVS[ENV_NAME]["image"]
             assert s.request_key == REQUEST_KEY
-            assert s.sif_sha256 is None
         assert rec.env_digests == [DIGEST]
 
-    def test_resources_are_measured_maxima_with_their_authority_and_never_the_request(self):
-        rec = _record()
-        r = rec.stage("HISAT2").resources
-        assert r.measured_authority == "authoritative"
-        assert r.measured_peak_rss_mb == pytest.approx(1570.0)   # the largest row
-        assert r.requested_by == "default" and r.cpus is None and r.mem is None
-        rec2 = _record(resources={"HISAT2": {"cpus": 8, "mem": "32G", "time": "4:00:00"}})
-        r2 = rec2.stage("HISAT2").resources
+    def test_a_stage_is_requested_as_the_description_sizes_it(self):
+        r = rnaseq_record().stage("HISAT2").resources
+        assert (r.cpus, r.mem, r.time, r.gpus, r.requested_by) == (None, None, None, 0, "default")
+        rec = rnaseq_record(sized={"hisat2": {"cpus": 8, "mem": "32G", "time": "4:00:00"}})
+        r2 = rec.stage("HISAT2").resources
         assert (r2.cpus, r2.mem, r2.time, r2.requested_by) == (8, "32G", "4:00:00", "caller")
-        assert rec2.stage("SAMTOOLS").resources.requested_by == "default"
+        assert rec.stage("SAMTOOLS").resources.requested_by == "default"
 
-    def test_caller_can_merge_consecutive_commands_into_one_stage(self):
-        rec = _record(stages=[[0, 1], [2]], stage_names=["ALIGN", "COUNT"])
-        assert [s.name for s in rec.stages] == ["ALIGN", "COUNT"]
-        assert rec.stage("ALIGN").commands == TEMPLATES[:2]
-        assert [o.artifact for o in rec.stage("ALIGN").outputs] == ["aligned.bam", "aligned.bam.bai"]
-        assert {i.name for i in rec.stage("COUNT").inputs if i.origin == "stage"} == {"aligned.bam", "aligned.bam.bai"}
-        assert rec.stage("ALIGN").sealed_steps == [2, 3, 5, 6, 8, 9]
-
-    def test_a_bad_grouping_is_refused_with_the_rule(self):
-        with pytest.raises(pr.PipelineDerivationError) as e:
-            _record(stages=[[0, 2], [1]])
-        assert e.value.code == "pipeline.bad_stage_groups"
+    def test_a_stage_naming_an_environment_that_is_not_frozen_is_refused(self):
+        with pytest.raises(pr.PipelineRefusal) as e:
+            de_record(envs={ENV_NAME: ENVS[ENV_NAME]})
+        assert e.value.code == "pipeline.env_not_frozen"
+        assert e.value.error == ("stage(s) name environment(s) ['rnaseq_de'], which are not frozen here; the frozen "
+                                 "ones are ['rnaseq_cli']")
+        assert e.value.remedy == "freeze the environment first, or name one that is frozen"
 
 
-class TestRefusals:
-    def test_an_artifact_nobody_produces_is_an_orphan(self):
-        bad = TEMPLATES[:1] + ["samtools index {OUTPUT_DIR}/missing.bam"]
-        spec = sealed_rnaseq_spec(templates=bad)
-        with pytest.raises(pr.PipelineDerivationError) as e:
-            pr.derive_pipeline_record(spec, name="x")
-        assert e.value.code == "pipeline.orphan_artifact"
-        assert "missing.bam" in e.value.error and e.value.remedy
+class TestScripts:
+    def test_a_script_given_by_path_is_carried_with_its_text_and_where_it_was_read(self):
+        rec = de_record(scripts_by_path=True)
+        assert [(sc.param, sc.name, sc.read_from, sc.content, sc.sha256) for sc in rec.scripts] == [
+            ("MERGE_SCRIPT", "merge_counts.R", "/data/de/scripts/merge_counts.R", MERGE_TEXT,
+             hashlib.sha256(MERGE_TEXT.encode()).hexdigest()),
+            ("DESEQ2_SCRIPT", "deseq2.R", "/data/de/scripts/deseq2.R", DESEQ2_TEXT,
+             hashlib.sha256(DESEQ2_TEXT.encode()).hexdigest())]
+        p = rec.param("DESEQ2_SCRIPT")
+        assert (p.kind, p.value_kind, p.default, p.used_by) == ("shared", "path", "bin/deseq2.R", ["DESEQ2"])
 
-    def test_no_howto_is_a_refusal_naming_the_remedy(self):
-        spec = sealed_rnaseq_spec()
-        spec.usage = None
-        with pytest.raises(pr.PipelineDerivationError) as e:
-            pr.derive_pipeline_record(spec, name="x")
-        assert e.value.code == "pipeline.no_howto" and "usage" in e.value.remedy
+    def test_a_script_given_as_text_has_no_path_it_was_read_from(self):
+        rec = de_record()
+        assert [(sc.name, sc.read_from, sc.content) for sc in rec.scripts] == [
+            ("merge_counts.R", None, MERGE_TEXT), ("deseq2.R", None, DESEQ2_TEXT)]
+        assert rec.param("MERGE_SCRIPT").default == "bin/merge_counts.R"
 
-    def test_declared_trials_are_the_fallback_when_nothing_was_proven(self):
-        rec = pr.derive_pipeline_record(sealed_rnaseq_spec(proven=False), name="x")
-        assert len(rec.samplesheet.rows) == 3 and "declared trials" in rec.notes[0]
+    def test_a_script_given_by_path_whose_text_was_not_handed_in_is_refused(self):
+        with pytest.raises(pr.PipelineRefusal) as e:
+            de_record(scripts_by_path=True, scripts={})
+        assert e.value.code == "pipeline.script_unread"
+        assert e.value.error == "param merge_script: the text of /data/de/scripts/merge_counts.R was not read"
+        assert e.value.remedy == ("the script must be a readable text file on this machine, or be given as "
+                                  "{name, text}")
+
+
+class TestIndexFiles:
+    def test_with_names_index_files_on_the_param_and_the_column_and_the_generator_stages_them(self):
+        desc = probe_description(
+            {"haplotypecaller": {"run": "gatk HaplotypeCaller -R {ref} -I {bam} -O {sample}.g.vcf",
+                                 "out": {"gvcf": "{sample}.g.vcf"}}},
+            columns={"bam": {"kind": "file", "with": [".bai"]}},
+            rows=[{"sample": s, "bam": f"/data/{s}.bam"} for s in ("p1", "p2")],
+            params={"ref": {"file": "/refs/chr22.fa", "with": [".fai", {".fa": ".dict"}]}})
+        rec = record_of(desc)
+        assert rec.param("REF").index_files == [pr.IndexFile(strip="", add=".fai"),
+                                                pr.IndexFile(strip=".fa", add=".dict")]
+        bam = next(c for c in rec.samplesheet.columns if c.name == "bam")
+        assert bam.index_files == rec.param("BAM").index_files == [pr.IndexFile(strip="", add=".bai")]
+        main = render_nextflow(rec)["main.nf"]
+        assert ("[file(params.ref + '.fai', checkIfExists: true), "
+                "file(params.ref.replaceFirst(/\\.fa$/, '.dict'), checkIfExists: true)]") in main
+        assert "[file(r.bam + '.bai', checkIfExists: true)]" in main
 
 
 class TestSamplesheet:
-    def test_one_rendering_header_then_the_trial_rows(self):
-        rec = _record()
-        csv = pr.render_samplesheet(rec)
-        lines = csv.splitlines()
+    def test_one_rendering_header_then_the_rows(self):
+        rec = rnaseq_record()
+        lines = pr.render_samplesheet(rec).splitlines()
         assert lines[0] == "sample,reads"
         assert lines[1] == "SRR1039508,/data/reads/SRR1039508_10K_R1.fastq.gz"
         assert len(lines) == 4
-        one = pr.derive_pipeline_record(sealed_rnaseq_spec(["SRR1039508"]), name="one")
+        one = rnaseq_record(["SRR1039508"], name="one")
         assert pr.render_samplesheet(one) == "sample,reads\nSRR1039508,/data/reads/SRR1039508_10K_R1.fastq.gz\n"
+
+
+def _round_trip(rec: pr.PipelineRecord, tmp_path) -> pr.PipelineRecord:
+    path = tmp_path / pr.RECORD_FILENAME
+    path.write_text(pr.record_yaml(rec))
+    return pr.load_pipeline_record(path)
 
 
 class TestRecordOnDisk:
     def test_round_trips_through_yaml(self, tmp_path):
-        rec = _record()
-        path = pr.write_pipeline_record(rec, tmp_path / "rnaseq_counts")
-        assert path.name == pr.RECORD_FILENAME
-        back = pr.load_pipeline_record(path)
-        assert back == rec
+        rec = rnaseq_record()
+        assert _round_trip(rec, tmp_path) == rec
 
     def test_the_defaults_table_states_every_unsaid_thing_with_its_source(self):
-        rec = _record()
-        keys = {d.key for d in rec.defaults}
-        assert {"stage_cut", "publish", "resume", "errors", "cache", "queue_size", "submit_rate",
-                "run_records", "cleanup", "sheet_preflight", "resources"} <= keys
-        assert {d.key: d.value for d in rec.defaults}["queue_size"] == "500 jobs queued or running at once on the cluster"
-        assert {d.key: d.value for d in rec.defaults}["submit_rate"] == "100/1min: at most 100 SLURM submissions a minute"
-        assert {d.source for d in rec.defaults} <= {"default", "caller", "seal"}
-        # a failing sample must not kill the other samples' in-flight work
-        assert {d.key: d.value for d in rec.defaults}["errors"] == (
-            "finish: a failure submits nothing new and in-flight tasks complete; `-resume` re-runs what failed; "
+        rec = rnaseq_record()
+        assert [d.key for d in rec.defaults] == ["publish", "resume", "errors", "cache", "queue_size", "submit_rate",
+                                                 "run_records", "cleanup", "sheet_preflight", "resources"]
+        values = {d.key: d.value for d in rec.defaults}
+        assert values["queue_size"] == "500 jobs queued or running at once on the cluster"
+        assert values["submit_rate"] == "100/1min: at most 100 SLURM submissions a minute"
+        assert {d.source for d in rec.defaults} <= {"default", "caller"}
+        # as nextflow.config sets it (errorStrategy: 'ignore' for a task that began, 'finish' for one that
+        # never did; failOnIgnore)
+        assert values["errors"] == (
+            "a sample that fails stops only itself: every other sample runs to the end and the run then ends "
+            "as failed; a task that never started (its job refused by the scheduler, or cancelled in the queue) "
+            "stops the run, what is running finishing first; `-resume` runs what failed and what follows it; "
             "no retries")
-        assert {d.key: d.value for d in rec.defaults}["run_records"] == (
+        assert values["run_records"] == (
             "one directory per run, runs/<timestamp>/, never overwritten: params.json (every param as resolved), "
             "samples.csv as read, trace.txt (every task), report.html, timeline.html")
-        rec2 = _record(stages=[[0, 1, 2]])
-        srcs = {d.key: d.source for d in rec2.defaults}
-        assert srcs["stage_cut"] == "caller" and srcs["publish"] == "default"
+        srcs = {d.key: d.source for d in rec.defaults}
+        assert srcs["publish"] == "caller" and srcs["resources"] == "default"
+        sized = rnaseq_record(sized={"hisat2": {"cpus": 8}})
+        assert {d.key: d.source for d in sized.defaults}["resources"] == "caller"
 
 
-def _bind_threads(spec, i: int, value: str):
-    """Rebind the thread slot in trial `i` — in the proven transcript the record reads
-    and in the declared trials it falls back on."""
-    uv = spec.usage_verification
-    trials = uv["trials"] if isinstance(uv, dict) else uv.trials
-    t = trials[i]
-    (t["substitutions"] if isinstance(t, dict) else t.substitutions)["THREADS"] = value
-    spec.usage.trials[i].substitutions["THREADS"] = value
+class TestCpus:
+    """`{cpus}` is the stage's CPU request: a `cpus` param bound to `task.cpus`, never a
+    column or a params.yaml value, so the command and the request cannot disagree."""
 
-
-class TestThreadSlot:
-    """A how-to input declared `format: threads` is a `cpus` param: bound to the stage's
-    CPU request, never a column or a params.yaml value, with the sealed count as the
-    request unless the caller sizes the stage."""
-
-    def test_a_threads_input_is_a_cpus_param_and_the_stage_that_uses_it_requests_the_sealed_count(self):
-        rec = pr.derive_pipeline_record(sealed_rnaseq_spec(threads=True), name="t")
-        p = rec.param("THREADS")
-        assert (p.kind, p.value_kind, p.default, p.source, p.format) == ("cpus", "value", "4", "literal", "threads")
-        assert p.reason == "declared format 'threads': the stage's CPU request, 4 in the sealed run"
+    def test_cpus_is_a_cpus_param_bound_to_the_request_of_the_stage_that_names_it(self):
+        rec = rnaseq_record(threads=True)
+        p = rec.param("CPUS")
+        assert (p.kind, p.value_kind, p.default) == ("cpus", "value", None)
         assert p.used_by == ["HISAT2"]
         assert [c.name for c in rec.samplesheet.columns] == ["sample", "reads"]       # not a column
         r = rec.stage("HISAT2").resources
-        assert (r.cpus, r.mem, r.time, r.requested_by, r.threads_slot) == (4, None, None, "seal", "THREADS")
-        assert {i.name: i.origin for i in rec.stage("HISAT2").inputs}["THREADS"] == "request"
+        assert (r.cpus, r.mem, r.time, r.requested_by, r.threads_slot) == (None, None, None, "default", "CPUS")
+        assert {i.name: i.origin for i in rec.stage("HISAT2").inputs}["CPUS"] == "request"
         for name in ("SAMTOOLS", "HTSEQ_COUNT"):
             rr = rec.stage(name).resources
             assert (rr.cpus, rr.requested_by, rr.threads_slot) == (None, "default", None)
-        assert "THREADS: cpus (declared format 'threads': the stage's CPU request, 4 in the sealed run)" in rec.notes
-        assert rec.stage("HISAT2").commands == [TEMPLATES[0].replace("-p 4", "-p {THREADS}")]
+        assert rec.stage("HISAT2").commands == [
+            RUN_THREADS["hisat2"].replace("{cpus}", "{CPUS}").replace("{hisat2_index}", "{HISAT2_INDEX}")
+            .replace("{reads}", "{READS}")]
 
-    def test_a_caller_request_wins_over_the_sealed_count_and_the_slot_stays(self):
-        rec = pr.derive_pipeline_record(sealed_rnaseq_spec(threads=True), name="t", resources={"HISAT2": {"cpus": 8}})
-        r = rec.stage("HISAT2").resources
-        assert (r.cpus, r.requested_by, r.threads_slot) == (8, "caller", "THREADS")
-        rec = pr.derive_pipeline_record(sealed_rnaseq_spec(threads=True), name="t", resources={"HISAT2": {"mem": "32G"}})
-        r = rec.stage("HISAT2").resources
-        assert (r.cpus, r.mem, r.requested_by, r.threads_slot) == (4, "32G", "caller", "THREADS")
+    def test_a_sized_stage_requests_its_cpus_and_keeps_the_placeholder(self):
+        r = rnaseq_record(threads=True, sized={"hisat2": {"cpus": 8}}).stage("HISAT2").resources
+        assert (r.cpus, r.requested_by, r.threads_slot) == (8, "caller", "CPUS")
+        r = rnaseq_record(threads=True, sized={"hisat2": {"mem": "32G"}}).stage("HISAT2").resources
+        assert (r.cpus, r.mem, r.requested_by, r.threads_slot) == (None, "32G", "caller", "CPUS")
 
-    def test_without_the_declaration_a_literal_count_stays_in_the_command_and_nothing_is_a_slot(self):
-        rec = _record()
+    def test_a_literal_count_stays_in_the_command_and_nothing_is_bound_to_the_request(self):
+        rec = rnaseq_record()
         assert all(p.kind != "cpus" for p in rec.params)
         assert all(s.resources.threads_slot is None and s.resources.requested_by == "default" for s in rec.stages)
-        assert rec.stage("HISAT2").commands == [TEMPLATES[0]] and "-p 4" in TEMPLATES[0]
+        assert "-p 4" in rec.stage("HISAT2").commands[0]
 
-    def test_a_count_that_is_not_a_positive_whole_number_is_refused(self):
-        for bad in ("four", "0", "4.5", "-2"):
-            spec = sealed_rnaseq_spec(threads=True)
-            _bind_threads(spec, 0, bad)
-            with pytest.raises(pr.PipelineDerivationError) as e:
-                pr.derive_pipeline_record(spec, name="t")
-            assert e.value.code == "pipeline.threads_not_a_count", bad
-            assert f"['{bad}']" in e.value.error and "positive whole number" in e.value.remedy
+    def test_samplesheet_is_a_samplesheet_param_handed_to_the_stage_that_names_it(self):
+        rec = de_record()
+        p = rec.param("SAMPLESHEET")
+        assert (p.kind, p.value_kind, p.default, p.used_by) == ("samplesheet", "path", None, ["DESEQ2"])
+        assert [(i.name, i.origin) for i in rec.stage("DESEQ2").inputs if i.name == "SAMPLESHEET"] == [
+            ("SAMPLESHEET", "samplesheet")]
+        assert all(p.kind != "samplesheet" for p in rnaseq_record().params)
 
-    def test_counts_that_differ_across_trials_are_refused(self):
-        spec = sealed_rnaseq_spec(threads=True)
-        _bind_threads(spec, 1, "8")
-        with pytest.raises(pr.PipelineDerivationError) as e:
-            pr.derive_pipeline_record(spec, name="t")
-        assert e.value.code == "pipeline.threads_vary"
-        assert "['4', '8']" in e.value.error and e.value.remedy == "bind the same thread count in every trial"
-
-    def test_a_caller_naming_the_slot_as_a_column_or_a_param_is_refused(self):
-        for kw in ({"per_sample": ["THREADS"]}, {"shared": ["THREADS"]}):
-            with pytest.raises(pr.PipelineDerivationError) as e:
-                pr.derive_pipeline_record(sealed_rnaseq_spec(threads=True), name="t", **kw)
-            assert e.value.code == "pipeline.threads_kind", kw
-            assert "drop it from per_sample= / shared=" in e.value.remedy
-
-    def test_the_slot_round_trips_through_yaml(self, tmp_path):
-        rec = pr.derive_pipeline_record(sealed_rnaseq_spec(threads=True), name="t")
-        assert pr.load_pipeline_record(pr.write_pipeline_record(rec, tmp_path / "t")) == rec
+    def test_the_cpus_param_round_trips_through_yaml(self, tmp_path):
+        rec = rnaseq_record(threads=True)
+        assert _round_trip(rec, tmp_path) == rec
 
 
 class TestClusterFields:
-    def test_env_name_and_sif_path_ride_on_every_stage_of_that_env(self):
-        rec = _record(env_names={REQUEST_KEY: "rnaseq_cli"},
-                      sif_paths={REQUEST_KEY: "/cluster/containers/rnaseq_cli_48ac8c5b25d2.sif"})
+    def test_the_env_name_and_the_sif_path_ride_on_every_stage_of_that_env(self):
+        rec = rnaseq_record(sif_paths={REQUEST_KEY: "/cluster/containers/rnaseq_cli_48ac8c5b25d2.sif"},
+                            compute_env="hpc", modules=["apptainer/1.5.0"])
         for st in rec.stages:
-            assert st.env_name == "rnaseq_cli"
+            assert st.env_name == ENV_NAME
             assert st.sif_path == "/cluster/containers/rnaseq_cli_48ac8c5b25d2.sif"
+        assert (rec.compute_env, rec.modules) == ("hpc", ["apptainer/1.5.0"])
 
     def test_without_a_cluster_the_fields_are_stated_absent(self):
-        rec = _record()
-        assert all(st.env_name is None and st.sif_path is None for st in rec.stages)
+        rec = rnaseq_record()
+        assert all(st.env_name == ENV_NAME and st.sif_path is None for st in rec.stages)
+        assert (rec.compute_env, rec.modules) == (None, [])
 
 
 class TestLocalRuntime:
     def test_how_this_machine_provides_nextflow_rides_on_the_record(self, tmp_path):
         rt = pr.LocalRuntime(activate="/checkout/scripts/activate.sh", nextflow="/checkout/.conda_runtime/bin/nextflow")
-        rec = _record(local_runtime=rt)
+        rec = rnaseq_record(local_runtime=rt)
         assert rec.local_runtime == rt
-        back = pr.load_pipeline_record(pr.write_pipeline_record(rec, tmp_path / "p"))
-        assert back.local_runtime == rt
+        assert _round_trip(rec, tmp_path).local_runtime == rt
 
     def test_an_absent_nextflow_is_stated_not_guessed(self):
         rt = pr.LocalRuntime(activate="/checkout/scripts/activate.sh", nextflow=None)
-        assert _record(local_runtime=rt).local_runtime.nextflow is None
-        assert _record().local_runtime is None
-
-
-class TestDirectoryArtifacts:
-    """A tool whose commands take one project directory and write trees into it: the
-    artifacts are the top-level directories, a bare output slot consumes everything written
-    before it, and a stage that writes into a directory it consumed stages a copy."""
-
-    @staticmethod
-    def _rec():
-        from pipeline_fixtures import sealed_tree_spec
-        return pr.derive_pipeline_record(sealed_tree_spec(), name="phenologs")
-
-    def test_a_tree_written_under_the_output_slot_is_one_directory_artifact(self):
-        rec = self._rec()
-        first = rec.stages[0]
-        assert [o.artifact for o in first.outputs] == ["species_data"]
-        assert first.outputs[0].directory is True
-        assert first.outputs[0].observed == "species_data"
-        assert first.outputs[0].declared_pattern == "species_data/*"
-        # the link the command made and removed is not an artifact: nothing was observed under it
-        assert all("monarch_kg" not in o.artifact for s in rec.stages for o in s.outputs)
-
-    def test_a_bare_output_slot_consumes_every_artifact_written_before_it(self):
-        rec = self._rec()
-        trials, phen, fdr = rec.stages[1], rec.stages[2], rec.stages[3]
-        assert trials.consumes_workdir and phen.consumes_workdir and fdr.consumes_workdir
-        assert [(i.name, i.from_stage) for i in trials.inputs if i.origin == "stage"] == [("species_data", "LN")]
-        assert [(i.name, i.from_stage) for i in phen.inputs if i.origin == "stage"] == \
-            [("species_data", "LN"), ("random_trials", "TRIALS")]
-        assert [o.artifact for o in trials.outputs] == ["random_trials"] and trials.outputs[0].directory
-        assert rec.stages[0].outputs[0].consumed_by == ["FDR", "PHENOLOGS", "REPORT", "TRIALS"]
-
-    def test_a_stage_that_writes_into_a_directory_it_consumed_stages_a_copy_and_hands_on_the_new_version(self):
-        rec = self._rec()
-        phen, fdr, report = rec.stages[2], rec.stages[3], rec.stages[4]
-        assert not phen.stage_in_copy and fdr.stage_in_copy and not report.stage_in_copy
-        assert [(i.name, i.from_stage) for i in fdr.inputs if i.name == "phenologs_results"] == \
-            [("phenologs_results", "PHENOLOGS")]
-        assert [o.artifact for o in phen.outputs] == ["phenologs_results"]
-        assert phen.outputs[0].consumed_by == ["FDR"]              # the version before the rewrite
-        assert [o.artifact for o in fdr.outputs] == ["phenologs_results"]
-        assert fdr.outputs[0].directory and fdr.outputs[0].consumed_by == ["REPORT"]
-        # the consumer after the rewrite reads the rewritten directory, never the stale one
-        assert [(i.name, i.from_stage) for i in report.inputs if i.name == "phenologs_results"] == \
-            [("phenologs_results", "FDR")]
-        assert [o.artifact for o in report.outputs] == ["summary.txt"] and not report.outputs[0].directory
-
-    def test_a_stage_that_rewrites_what_its_own_earlier_command_wrote_stages_no_copy(self):
-        from pipeline_fixtures import sealed_tree_spec
-        rec = pr.derive_pipeline_record(sealed_tree_spec(), name="phenologs",
-                                        stages=[[0], [1], [2, 3], [4]])
-        merged = rec.stages[2]
-        assert merged.commands == [rec.stages[2].commands[0], rec.stages[2].commands[1]]
-        assert not merged.stage_in_copy           # phenologs_results is rewritten INSIDE the stage
-        assert [o.artifact for o in merged.outputs] == ["phenologs_results"]
-        assert merged.outputs[0].consumed_by == [rec.stages[3].name]
-        assert [(i.name, i.from_stage) for i in rec.stages[3].inputs if i.name == "phenologs_results"] == \
-            [("phenologs_results", merged.name)]
-
-    def test_a_nested_path_under_the_slot_names_its_top_level_directory(self):
-        assert pr.artifact_tokens("cp {X} {OUTPUT_DIR}/kg/nodes.tsv && tool -o {OUTPUT_DIR}/out.tsv",
-                                  {"OUTPUT_DIR"}) == ["kg", "out.tsv"]
-
-    def test_the_record_round_trips_with_the_directory_flag(self, tmp_path):
-        rec = self._rec()
-        p = tmp_path / "pipeline.yaml"
-        pr.save_record(rec, p) if hasattr(pr, "save_record") else p.write_text(rec.model_dump_json())
-        text = p.read_text()
-        assert "directory" in text
-        loaded = pr.PipelineRecord.model_validate_json(text) if text.lstrip().startswith("{") else pr.load_record(p)
-        assert loaded.stages[0].outputs[0].directory is True
-
-
-def test_the_render_says_which_values_a_value_parameter_was_proven_with():
-    rec = pr.derive_pipeline_record(sealed_rnaseq_spec(), name="rnaseq_counts")
-    assert any(n.startswith("STRANDED: shared") and "the sealed run bound it to ['reverse'] only" in n
-               for n in rec.notes), rec.notes
-    assert not any(n.startswith("SAMPLE:") and "ran it with" in n for n in rec.notes)
-    declared = pr.derive_pipeline_record(sealed_rnaseq_spec(proven=False), name="rnaseq_counts")
-    assert not any("ran it with" in n for n in declared.notes), "declared trials never ran"
-
-
-def test_an_empty_value_leaves_the_sealed_steps_matched():
-    """`-s {STRANDED}` with STRANDED="" runs as `-s -o …`: the value is literal text,
-    collapsed with the text around it, so the stage still finds its sealed steps."""
-    rec = pr.derive_pipeline_record(sealed_rnaseq_spec(stranded=""), name="rnaseq_counts")
-    assert all(s.sealed_steps for s in rec.stages), [(s.name, s.sealed_steps) for s in rec.stages]
-
-
-def test_an_optional_file_input_is_refused_at_render_not_rendered_unrunnable():
-    spec = sealed_rnaseq_spec().model_dump()
-    trials = spec["usage_verification"]["trials"]
-    trials[1]["substitutions"]["GTF"] = ""
-    with pytest.raises(pr.PipelineDerivationError) as e:
-        pr.derive_pipeline_record(type(sealed_rnaseq_spec()).model_validate(spec), name="rnaseq_counts")
-    assert e.value.code == "pipeline.optional_path" and "GTF" in e.value.error
+        assert rnaseq_record(local_runtime=rt).local_runtime.nextflow is None
+        assert rnaseq_record().local_runtime is None

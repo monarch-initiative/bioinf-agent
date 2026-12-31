@@ -19,8 +19,8 @@ Instead the flow is two-call, and the runtime is the sole source of facts:
      the result (the tool must run in the shipped image).
 
 So no install shape is pre-known; the agent reads the tool's OWN build instructions,
-and provenance + grounding + the contract make open-ended generation safe. This is
-the low-level mirror of seal_workflow: compose freely, gate with a finite contract.
+and provenance + grounding + the contract make open-ended generation safe: compose
+freely, gate with a finite contract.
 
 Pure core (file ranking, extracted-verification, submission validation); the clone
 + file read live in the caller so this stays unit-testable.
@@ -250,7 +250,7 @@ def package_manager_lines(commands: list[dict]) -> list[dict]:
         manager = ""
         for seg in _SEGMENT_SPLIT.split(cmd):
             words = [w for w in seg.strip().split() if w]
-            while words and (words[0] == "sudo" or _ENV_ASSIGNMENT.match(words[0])):
+            while words and (words[0] == "sudo" or _ENV_ASSIGNMENT.fullmatch(words[0])):
                 words.pop(0)
             if not words:
                 continue

@@ -1,5 +1,5 @@
 """
-pipeline_page_html — the EXPLAIN page of a rendered pipeline: the one page a human
+pipeline_page_html — the EXPLAIN page of a built pipeline: the one page a human
 reads before running it on real data, rendered PURELY from the typed
 `PipelineRecord` (agent/skills/pipeline_record.py).
 
@@ -7,14 +7,14 @@ The page has one fixed shape: the header banner, the picture (what runs, per
 sample; a cohort stage once over every sample, its fan-in drawn dashed), the directory (a box naming the files you copy in on the left and what a run
 adds on the right, beside one line per directory saying what it is and where it is
 set), an example samples.csv, how to run it locally, how to run it on the cluster,
-the stages, the footer. A pipeline
+the stages, the description it was built from, the footer. A pipeline
 directory offers ONE way to run — every row of samples.csv, with Nextflow — and the
 page shows it at each locus as the steps a person follows without thinking: change
 directory, make nextflow available (locally: source the checkout's runtime env; on the
 cluster: the launcher loads the modules), run. It speaks the files' own vocabulary —
-`params.gtf`, the `reads` column, `results/<sample>/` — never the seal's
+`params.gtf`, the `reads` column, `results/<sample>/` — never the record's
 `{PLACEHOLDER}`s, and the command it shows per stage is the line main.nf runs, bound
-by the Nextflow renderer itself (`bound_commands`), so the page and the files cannot
+by the Nextflow generator itself (`bound_commands`), so the page and the files cannot
 disagree. What params.yaml holds is read in params.yaml itself (every value carries
 its comment there), so the page names its keys and does not repeat them.
 
@@ -22,17 +22,16 @@ Honesty guarantees, made structural:
   • PURE — reads only the record. No clock, no disk, no network.
   • ESCAPED — every value passes through the shared escaper, in the HTML and inside
     the SVG; a command, a path or a description can never inject markup.
-  • ABSENCE IS STATED — a None renders as "unrecorded" / "never observed" / "not
-    requested" / a note that says where the value will come from; it is never
-    rounded up to a number or a path.
+  • ABSENCE IS STATED — a None renders as "unrecorded" / "not requested" / a note
+    that says where the value will come from; it is never rounded up to a number or
+    a path.
   • DETERMINISTIC — same record → same bytes. The picture is laid out arithmetically
     from label lengths: no layout library, no font metrics read.
 
 Self-contained: the shared shell's CSS plus the picture's own (scoped inside the
 <svg>), one inline SVG, and a few lines of inline JS that only toggle CSS classes on
 hover — with JS off the page reads the same, minus the highlighting. Same shell,
-banner and palette as the ENV report and the RUN dashboard, so the three pages are
-one family. One public fn: render_pipeline_page; `picture_layout` is the picture's
+banner and palette as the ENV report, so the two pages are one family. One public fn: render_pipeline_page; `picture_layout` is the picture's
 geometry and `directory_tree` the directory's entries, exposed so a test can measure
 them.
 """
@@ -41,30 +40,20 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Optional
 
+import yaml
+
 from agent.skills.env_report_html import _close_page, _created_line, _e, _empty, _header_banner, _open_page
 from agent.models.core_data import SLOT_RE, short_digest
 from agent.skills.pipeline_record import (DEFAULT_STAGE_REQUEST, SCRIPT_DIR, PipelineParam, PipelineRecord,
                                           PipelineStage, StageResources)
-from agent.skills.pipeline_render_nextflow import (OUTDIR_PARAM, RUN_RECORDS, SAMPLESHEET_PARAM, bound_commands,
-                                                   run_lines)
+from agent.skills.pipeline_render_nextflow import (OUTDIR_PARAM, RUN_HPC, RUN_RECORDS, SAMPLESHEET_PARAM,
+                                                   bound_commands, run_lines)
 
 #: The standing footer, verbatim — the claim the page makes and the one it does not.
-FOOTER = ("This page shows a pipeline derived from a sealed run; it proves the render is "
-          "mechanical and traceable, never that the analysis is biologically right.")
+FOOTER = ("This page shows a pipeline generated from a written description and run once over its example "
+          "rows; it proves the generation is mechanical and that the run completed, never that the analysis "
+          "is biologically right.")
 
-#: `StageResources.measured_authority` → how it is shown. Every state the record can
-#: carry has its own rendering; a state that rendered like another state would BE that
-#: state to the reader. An unknown value falls back to its raw word in warning colour
-#: rather than to a KeyError or a neighbour's badge.
-_AUTHORITY_HTML = {
-    "authoritative": '<span class="ok">authoritative</span>',
-    "not_authoritative": '<span class="warn">NOT authoritative</span>',
-    "unrecorded": '<span class="muted">authority unrecorded</span>',
-    "mixed": '<span class="warn">mixed authority</span>',
-    "none": '<span class="muted">no sealed step measured this stage</span>',
-}
-#: The states under which a measurement must not be used to size a request.
-_UNTRUSTED_AUTHORITY = ("not_authoritative", "unrecorded", "mixed")
 #: A value's kind, in words.
 _VALUE_KIND = {"path": "a path", "prefix": "a prefix — a family of files named after it",
                "value": "a value"}
@@ -159,8 +148,7 @@ def _display(record: PipelineRecord, artifact: str) -> str:
 
 def _results_dir(stage: PipelineStage) -> str:
     """Where a stage's outputs land: one directory per row, shared by every stage of
-    that row — the layout the sealed how-to ran in. A cohort stage runs once, so it
-    publishes flat."""
+    that row. A cohort stage runs once, so it publishes flat."""
     return "results/<sample>/" if stage.scope == "per_sample" else "results/"
 
 
@@ -283,7 +271,6 @@ def picture_layout(record: PipelineRecord) -> _Layout:
             n = _Node(id=f"c:{c.placeholder}", kind="column", name=c.placeholder, line1=c.name,
                       line2=f"column · {c.value_kind}",
                       tooltip=f"samples.csv column {c.name} · {c.value_kind}"
-                              + (f" · {c.format}" if c.format else "")
                               + (f" — {c.description}" if c.description else "")
                               + (f" — read by {', '.join(c.read_by)} through the samplesheet" if c.read_by else ""))
         cols.append(n)
@@ -296,19 +283,7 @@ def picture_layout(record: PipelineRecord) -> _Layout:
                + (f" — {p.description}" if p.description else ""))
         params.append(_Node(id=f"p:{p.name}", kind="param", name=p.name, line1=_key(p),
                             line2=p.value_kind, tooltip=tip))
-    looked_up: list[_Node] = []
-    for p in record.params:
-        if p.kind != "resolved":
-            continue
-        r = next(x for x in record.resolved if x.placeholder == p.name)
-        looked_up.append(_Node(id=f"p:{p.name}", kind="param", name=p.name, line1=p.name.lower(),
-                               line2="looked up at run time",
-                               tooltip=f"{p.name} · the first line of {r.artifact} as {r.stage} writes it, on every "
-                                       f"launch; it names results/<sample>/ and is no params.yaml entry"
-                                       + (f" — {p.description}" if p.description else "")))
     groups: list[tuple[str, list[_Node]]] = [("samples.csv", cols), ("params.yaml", params)]
-    if looked_up:
-        groups.append(("looked up at run time", looked_up))
     left_nodes = [n for _, ns in groups for n in ns]
     left_by_name = {n.name: n for n in left_nodes}
     left_w = max([_node_w(n) for n in left_nodes]
@@ -335,8 +310,7 @@ def picture_layout(record: PipelineRecord) -> _Layout:
     collect_pairs: set[tuple[str, str]] = set()
     for st in record.stages:
         for i in st.inputs:
-            if i.origin in ("stage", "collect", "resolve") and i.from_stage:
-                # a looked-up value flows as the file that holds it (resolve=)
+            if i.origin in ("stage", "collect") and i.from_stage:
                 pair_artifacts.setdefault((i.from_stage, st.name), []).append(i.artifact or i.name)
                 if i.origin == "collect":
                     collect_pairs.add((i.from_stage, st.name))
@@ -358,14 +332,11 @@ def picture_layout(record: PipelineRecord) -> _Layout:
         r = st.resources
         if r.requested_by == "default":
             req = "unsized (default cluster request)"
-        elif r.requested_by == "seal":
-            req = f"cluster request cpus {r.cpus}, the sealed thread count · mem and time default · gpus {r.gpus}"
         else:
             req = f"cluster request cpus {r.cpus} · mem {r.mem} · time {r.time} · gpus {r.gpus}"
         runs = "once per sample" if st.scope == "per_sample" else "once over the cohort"
         n.tooltip = (f"stage {st.index + 1} {st.name} · {st.tool} · runs {runs} · "
-                     f"image {short_digest(st.image_digest) or 'unrecorded'} · {req} · "
-                     f"measured authority {r.measured_authority}")
+                     f"image {short_digest(st.image_digest) or 'unrecorded'} · {req}")
         n.w, n.h = _node_w(n, 12.5), _STAGE_H
         stage_node[st.name] = n
     row_w = [sum(stage_node[s.name].w for s in row) + _STAGE_HGAP * (len(row) - 1) for row in rows]
@@ -401,10 +372,7 @@ def picture_layout(record: PipelineRecord) -> _Layout:
             shown = _display(record, o.artifact)
             outs.append(_Node(id=f"o:{st.name}/{o.artifact}", kind="output", name=o.artifact,
                               line1=shown, line2=d,
-                              tooltip=f"{d}{shown} · published by {st.name}"
-                                      + (f" · declared as {o.declared_pattern}" if o.declared_pattern else "")
-                                      + (f" · observed as {o.observed} in the sealed run" if o.observed
-                                         else " · never observed in the sealed run"),
+                              tooltip=f"{d}{shown} · published by {st.name} as its output {o.name}",
                               extra={"data-stage": st.name}))
     right_w = max([_node_w(n) for n in outs] + [_tw(_TITLE_RIGHT, _TITLE_PT),
                                                 _tw("(nothing published)", _SUB_PT)])
@@ -435,7 +403,7 @@ def picture_layout(record: PipelineRecord) -> _Layout:
     # ── edges: column / param → stage (never the row key) ────────────────
     for st in record.stages:
         s = stage_node[st.name]
-        ins = [i for i in st.inputs if i.origin in ("param", "column", "resolve")
+        ins = [i for i in st.inputs if i.origin in ("param", "column")
                and i.name in left_by_name and i.name != key.placeholder]
         if any(i.origin == "samplesheet" for i in st.inputs):
             # a stage reading the sheet itself is wired from the columns it reads through it
@@ -770,37 +738,26 @@ def _header(record: PipelineRecord) -> str:
     rows_word = f"{n} example row{'s' if n != 1 else ''}"
     n_st = len(record.stages)
     pill = f'<span class="pill na">{rows_word} · {n_st} stage{"s" if n_st != 1 else ""}</span>'
-    path = f"<code>{_e(record.sealed_workflow_path)}</code>" if record.sealed_workflow_path else _muted("path unrecorded")
     digests = "<br>".join(_digest_cell(d) for d in record.env_digests) or _muted("unrecorded")
     if len(record.env_digests) == 1:
         digests += ' <span class="muted">— every stage runs inside it</span>'
-    rendered = f"sealed workflow <b>{_e(record.sealed_workflow)}</b> — {path}"
-    sha = _code(record.sealed_workflow_sha256)
-    for cw in record.cohort_workflows:
-        cpath = f"<code>{_e(cw.sealed_workflow_path)}</code>" if cw.sealed_workflow_path else _muted("path unrecorded")
-        rendered += (f"<br>cohort stages from sealed workflow <b>{_e(cw.sealed_workflow)}</b> — {cpath}")
-        sha += f"<br>{_code(cw.sealed_workflow_sha256)} <span class=\"muted\">— {_e(cw.sealed_workflow)}</span>"
-    if record.cohort_workflows:
-        sha = f"{_code(record.sealed_workflow_sha256)} <span class=\"muted\">— {_e(record.sealed_workflow)}</span>" \
-              + sha[len(_code(record.sealed_workflow_sha256)):]
+    about = record.description.get("about")
+    built = (f"a written description, kept in <code>{_RECORD_DIR}</code> and shown at the foot of this page"
+             + (f" — {_e(about)}" if isinstance(about, str) and about.strip() else ""))
 
     def stage_word(s: PipelineStage) -> str:
         return f"<code>{_e(s.name)}</code>" + (' <span class="muted">(cohort)</span>' if s.scope == "cohort" else "")
     rows = [
-        ("Rendered from", rendered),
-        ("Sealed workflow sha256", sha),
-        ("Created", _e(_created_line(record.created_at))),   # as the ENV and RUN reports print theirs
+        ("Built from", built),
+        ("Created", _e(_created_line(record.created_at))),   # as the ENV report prints its own
         ("Image", digests),
         ("Stages", f"{n_st} in execution order: " + " → ".join(stage_word(s) for s in _ordered(record))),
-        ("Samples", f"{rows_word} in <code>samples.csv</code> — "
-                    + ("the sealed run's own" if record.samplesheet.rows_from == "proven" else
-                       '<span class="warn">the values the how-to was declared with; the seal did '
-                       'not run on them</span>')
-                    + "; replace them with yours"),
+        ("Samples", f"{rows_word} in <code>samples.csv</code> — the rows "
+                    f"{'the proof ran' if record.proof is not None else 'of the description'}; replace them with yours"),
     ]
     if record.scripts:
         rows.append(("Scripts", ", ".join(f"<code>{_e(SCRIPT_DIR)}/{_e(sc.name)}</code>" for sc in record.scripts)
-                     + " — authored scripts the how-to runs, carried verbatim from the seal; edit them there"))
+                     + " — the scripts the stages run, carried verbatim; edit them there"))
     if record.compute_env:
         mods = " ".join(f"<code>{_e(m)}</code>" for m in record.modules)
         rows.append(("Cluster", f"<b>{_e(record.compute_env)}</b> — "
@@ -808,27 +765,63 @@ def _header(record: PipelineRecord) -> str:
     return _header_banner(f"Pipeline — {_e(record.name)}", pill, rows)
 
 
+def _size_words(n: int) -> str:
+    for unit, scale in (("GB", 1024 ** 3), ("MB", 1024 ** 2), ("kB", 1024)):
+        if n >= scale:
+            return f"{n / scale:.1f} {unit}"
+    return f"{n} B"
+
+
 def _proof_section(record: PipelineRecord) -> str:
-    """The render's own run over the sealed samples: the verdict, the task table and
-    where the run's records are. A record without a proof says so."""
+    """The pipeline's own run over its example rows: the verdict, the task table, what
+    it published and where the run's records are. A record without a proof says so."""
     pf = record.proof
     if pf is None:
         return _section("proof", "Proven", "",
-                        '<span class="pill na">not proven</span> this directory was rendered without the proof run')
+                        '<span class="pill na">no proof on this page</span> it was written before the '
+                        "pipeline's proof run and does not say how that run ended; the directory a build keeps "
+                        "carries the run here")
     n = len(pf.samples)
     done = sum(1 for t in pf.tasks if t.status == "COMPLETED" and t.exit == "0")
-    pill = (f'<span class="pill ok">✓ ran over the {n} sealed sample{"s" if n != 1 else ""}</span>' if pf.verdict == "passed"
+    pill = (f'<span class="pill ok">✓ ran over the {n} example row{"s" if n != 1 else ""}</span>' if pf.verdict == "passed"
             else f'<span class="pill bad">✗ {_e(pf.verdict)}</span>')
+    on_cluster = pf.locus == "cluster"
+    if on_cluster:
+        ran = (f"{pf.duration_s:.0f} s from its submission to the end of the manager job (queue time included), "
+               f"with the files in this directory as written, on <b>{_e(record.compute_env)}</b> as SLURM job "
+               f"<code>{_e(pf.job_id)}</code> (<code>{_e(RUN_HPC)}</code>: Nextflow, <code>-profile slurm</code>, "
+               f"each stage in its staged <code>.sif</code>)")
+    else:
+        ran = (f"in {pf.duration_s:.0f} s, with the files in this directory as written (Nextflow, "
+               f"<code>-profile local</code>, docker)")
     lead = (f"{pill} on {_e(_created_line(record.created_at))}: {done} of {pf.tasks_expected} task(s) completed, "
-            f"in {pf.duration_s:.0f} s, with the files in this directory as rendered (Nextflow, <code>-profile local</code>, "
-            f"docker). {_e(pf.reason)}")
+            f"{ran}. {_e(pf.reason)}")
     rows = [[f"<code>{_e(t.name)}</code>", _e(t.status), _e(t.exit), _e(t.realtime), _e(t.peak_rss),
              _code(t.container)] for t in pf.tasks]
     table = _table(["task", "status", "exit", "time", "peak rss", "container"], rows) if rows else _empty("no task ran")
-    records = (f'<p class="note">The run\'s records are under <code>{_e(pf.run_record)}/</code> in this directory '
-               f'(trace.txt, report.html, timeline.html, nextflow.log); it ran in <code>{_e(pf.run_dir)}</code>.</p>'
-               f'<pre>{_e(pf.launch)}</pre>')
-    return _section("proof", "Proven", "this pipeline, run once over the sealed samples", f"<p>{lead}</p>{table}{records}")
+    published = [[f"<code>{_e(OUTDIR_PARAM[1])}/{_e(r.path)}</code>", f"<code>{_e(r.stage)}</code> · {_e(r.output)}",
+                  _e(_size_words(r.size_bytes)),
+                  (f'<span title="{_e(r.sha256)}">{_e(r.sha256[:16])}…</span>' if r.sha256
+                   else _muted("not hashed on the cluster" if on_cluster else "a directory, or above the hash cap"))]
+                 for r in pf.results]
+    compare = ('Nothing is hashed on the cluster\'s login node, so each result is recorded as present, with its '
+               'size.' if on_cluster else
+               'Run the same rows again and <code>sha256sum</code> says whether a result is byte-for-byte the same; '
+               'many tools write a date or an unordered table, so a difference is a question, not a verdict.')
+    results = (f'<p class="note">What the run published, as it was then. {compare}</p>'
+               + _table(["published result", "from", "size", "sha256"], published)) if published else ""
+    if on_cluster:
+        records = (f'<p class="note">The run\'s records, pulled back from the cluster, are under '
+                   f'<code>{_e(pf.run_record)}/</code> in this directory (trace.txt, report.html, timeline.html, '
+                   f'nextflow.log, the manager job\'s .out and .err); it ran in <code>{_e(pf.run_dir)}</code> on '
+                   f'<b>{_e(record.compute_env)}</b>, where its <code>work/</code> and <code>results/</code> are.</p>'
+                   f'<pre>{_e(pf.launch)}</pre>')
+    else:
+        records = (f'<p class="note">The run\'s records are under <code>{_e(pf.run_record)}/</code> in this directory '
+                   f'(trace.txt, report.html, timeline.html, nextflow.log); it ran in <code>{_e(pf.run_dir)}</code>.</p>'
+                   f'<pre>{_e(pf.launch)}</pre>')
+    return _section("proof", "Proven", "this pipeline, run once over its example rows",
+                    f"<p>{lead}</p>{table}{results}{records}")
 
 
 def _ticks_to_code(text: str) -> str:
@@ -845,8 +838,8 @@ def _directory_section(record: PipelineRecord) -> str:
     notes = ('<ul class="notes"><li><code>runs/&lt;timestamp&gt;/</code> directories are created and populated by '
              'two blocks of code, one in <code>nextflow.config</code> and one in <code>main.nf</code>. Together they '
              "document each run's settings automatically.</li>"
-             f'<li><code>{_PAGE}</code> (this page) and <code>{_RECORD_DIR}</code> (the record it was rendered from) '
-             'stay with the template.</li></ul>')
+             f'<li><code>{_PAGE}</code> (this page) and <code>{_RECORD_DIR}</code> (the record it was generated from, '
+             'holding the description) stay with the template.</li></ul>')
     rows = directory_tree(record)
     return _section("directory", "Run directory overview", "scripting files and run outputs",
                     _DIR_STYLE + intro + '<div class="dirwrap">' + _directory_box(rows) + _directory_legend(rows)
@@ -862,13 +855,11 @@ def _samplesheet_section(record: PipelineRecord) -> str:
     words = []
     for c in sheet.columns:
         bits = [c.description or _VALUE_KIND.get(c.value_kind, c.value_kind)]
-        if c.format:
-            bits.append(c.format)
         if c.read_by:
             bits.append(f"read by {', '.join(c.read_by)} through the samplesheet")
         words.append(f"<code>{_e(c.name)}</code> — {_e(' · '.join(bits))}")
     note = '<p class="note">' + "; ".join(words) + ". One row per sample, paths absolute.</p>"
-    return _section("samplesheet", "Example samples.csv", "one sample: the header and the sealed run's first row",
+    return _section("samplesheet", "Example samples.csv", "one sample: the header and the first row the proof ran",
                     f"<pre>{_e(chr(10).join(lines))}</pre>" + note)
 
 
@@ -935,6 +926,7 @@ def _run_local_section(record: PipelineRecord) -> str:
 def _run_hpc_section(record: PipelineRecord) -> str:
     env = record.compute_env
     imgs = _images(record)
+    proven_there = record.proof is not None and record.proof.locus == "cluster" and record.proof.verdict == "passed"
     notes: list[str] = []
     for st in imgs:
         label = short_digest(st.image_digest) or st.image or ""
@@ -943,21 +935,21 @@ def _run_hpc_section(record: PipelineRecord) -> str:
         docker = f"the docker image <code>{_e(st.image)}</code>" if st.image else "the frozen image"
         ask = f"ask the agent to convert {docker} to a <code>.sif</code> and ship it to {on}."
         if st.sif_path:
-            # line one is the fact; line two is its standing — staged, with the staged file's
-            # sha256, or no staging on record, with the one thing to do about it
+            # line one is the fact; line two is its standing: no staging on record, with
+            # the one thing to do about it
             notes.append(f'<p class="note">The <code>slurm</code> profile in <code>nextflow.config</code> runs '
                          f'the <code>.sif</code>{which} at <code>{_e(st.sif_path)}</code>.</p>')
-            if st.sif_sha256:
-                notes.append(f'<p class="note">Staged there by <code>stage_apptainer_image</code> — sha256 '
-                             f'<code>{_e(st.sif_sha256)}</code>.</p>')
+            if proven_there:
+                notes.append(f'<p class="note">It was there on {_e(_created_line(record.created_at))}: the proof '
+                             f'ran its stages in it.</p>')
             else:
-                notes.append(f'<p class="warn-note">No staging of it is recorded with the seal; if it is '
+                notes.append(f'<p class="warn-note">Whether it is staged there is not recorded here; if it is '
                              f'not on the cluster yet, {ask}</p>')
         else:
             notes.append(f'<p class="warn-note">The <code>slurm</code> profile\'s <code>container</code> in '
                          f'<code>nextflow.config</code> is empty{which}; the workflow refuses to start until it '
-                         f'is set. Re-render with <code>env=</code> naming the cluster, or {ask} Then set '
-                         f'<code>container</code> to the <code>.sif</code> it reports.</p>')
+                         f'is set. Build the pipeline again with <code>compute_env=</code> naming the cluster, '
+                         f'or {ask} Then set <code>container</code> to the <code>.sif</code> it reports.</p>')
     if record.modules:
         mods = " ".join(f"<code>{_e(m)}</code>" for m in record.modules)
         submit = (f"Submit. <code>launcher.sh</code> loads {mods} and runs Nextflow as a small manager "
@@ -965,7 +957,7 @@ def _run_hpc_section(record: PipelineRecord) -> str:
     else:
         submit = ("Submit. <code>launcher.sh</code> runs Nextflow as a small manager job — make apptainer "
                   "and nextflow available first"
-                  + ("" if env else ", it was rendered without a cluster named and loads no modules")
+                  + ("" if env else ", it was built without a cluster named and loads no modules")
                   + "; every stage of every sample is its own SLURM job.")
     passthrough = (f" Flags after <code>{_LAUNCHER}</code> go through to Nextflow: "
                    f"<code>{_e(_override_example(record))}</code> overrides <code>params.yaml</code> for this run.")
@@ -988,10 +980,6 @@ def _request_html(r: StageResources) -> str:
         cpus = d.get("cpus")
         return (f'<span class="warn">unsized</span> <span class="muted">(DEFAULT {_e(d.get("time"))} · '
                 f'{_e(d.get("mem"))} · {_e(cpus)} cpu{"s" if cpus != 1 else ""}{_e(gpus)})</span>')
-    if r.requested_by == "seal":
-        words = (f"— the command's thread count, as the sealed run used it; mem and time DEFAULT "
-                 f"{d.get('mem')} · {d.get('time')}{gpus}")
-        return f'cpus {_e(r.cpus)} <span class="muted">{_e(words)}</span>'
     cpus = (f"cpus {r.cpus}" + (" (the command's thread count)" if r.threads_slot else "")
             if r.cpus is not None else "cpus not requested")
     parts = [cpus, f"mem {r.mem}" if r.mem else "mem not requested",
@@ -999,19 +987,18 @@ def _request_html(r: StageResources) -> str:
     return _e(" · ".join(parts))
 
 
-def _measured_html(r: StageResources) -> str:
-    auth = _AUTHORITY_HTML.get(r.measured_authority) or f'<span class="warn">{_e(r.measured_authority)}</span>'
-    if all(v is None for v in (r.measured_wall_seconds, r.measured_peak_rss_mb, r.measured_max_cpu_percent)):
-        return auth if r.measured_authority == "none" else f"{_muted('no measurement')} — {auth}"
-    nums = " · ".join([
-        f"wall {r.measured_wall_seconds:.1f} s" if r.measured_wall_seconds is not None else "wall unrecorded",
-        f"peak RSS {r.measured_peak_rss_mb:.0f} MB" if r.measured_peak_rss_mb is not None else "peak RSS unrecorded",
-        f"CPU {r.measured_max_cpu_percent:.0f}%" if r.measured_max_cpu_percent is not None else "CPU unrecorded"])
-    return f"{_e(nums)} — {auth}"
+def _proof_run_html(record: PipelineRecord, st: PipelineStage) -> str:
+    """What the stage's tasks took in the proof run, as Nextflow's trace states it."""
+    tasks = record.proof.tasks_of(st.name) if record.proof else []
+    if not tasks:
+        return _muted("no task on record")
+    shown = [f"{t.realtime or 'time unrecorded'} · {t.peak_rss or 'memory unrecorded'}" for t in tasks[:4]]
+    more = f" · and {len(tasks) - 4} more" if len(tasks) > 4 else ""
+    return _e("; ".join(shown) + more)
 
 
 def _command_cell(record: PipelineRecord, st: PipelineStage) -> str:
-    """The line(s) main.nf runs for the stage — bound by the renderer, never retyped."""
+    """The line(s) main.nf runs for the stage — bound by the generator, never retyped."""
     try:
         lines = bound_commands(record, st)
     except ValueError as e:
@@ -1027,7 +1014,7 @@ def _stages_section(record: PipelineRecord) -> str:
     single = len(imgs) == 1
     cohort = any(s.scope == "cohort" for s in stages)
     headers = (["Stage", "Tool"] + (["Runs"] if cohort else []) + ["Command, as main.nf runs it"]
-               + ([] if single else ["Image"]) + ["Cluster request", "Measured"])
+               + ([] if single else ["Image"]) + ["Cluster request", "In the proof run"])
     rows: list[list[str]] = []
     for st in stages:
         row = [f"<code>{_e(st.name)}</code>", _e(st.tool)]
@@ -1038,20 +1025,33 @@ def _stages_section(record: PipelineRecord) -> str:
         row.append(_command_cell(record, st))
         if not single:
             row.append(_image_cell(st))
-        row += [_request_html(st.resources), _measured_html(st.resources)]
+        row += [_request_html(st.resources), _proof_run_html(record, st)]
         rows.append(row)
     body = ("<style>" + _STAGES_STYLE + (_RUNS_NOWRAP if cohort else "") + "</style>"
             + (f'<p class="note">Every stage runs inside {_image_cell(imgs[0])}.</p>' if single else ""))
     body += _table(headers, rows)
     body += ('<p class="note">The request is the cluster\'s (the <code>slurm</code> profile). A local run '
              'asks each stage for its cpus only, at most this machine\'s, with no memory or time limit.</p>')
-    untrusted = [st.name for st in stages if st.resources.measured_authority in _UNTRUSTED_AUTHORITY]
-    if untrusted:
-        body += (f'<p class="warn-note">{_e(", ".join(untrusted))}: measured under emulation, or of unrecorded '
-                 'or mixed authority. Compute resource allocation for these stages (cpus, memory, walltime) '
-                 'should not be estimated from these measurements; measure on hardware matching the '
-                 'image.</p>')
+    if record.proof is not None and record.proof.locus == "cluster":
+        body += (f'<p class="note">The last column is each task\'s time and peak memory in the proof run: on '
+                 f'<b>{_e(record.compute_env)}</b>, in the staged <code>.sif</code>, over the example rows. It is '
+                 f'what those rows took there; size a request for real data from a run on real data, whose '
+                 f'<code>runs/&lt;stamp&gt;/trace.txt</code> records the same columns.</p>')
+    else:
+        body += ('<p class="note">The last column is each task\'s time and peak memory in the proof run: this '
+                 'machine, the example rows, and under emulation when the image is built for another '
+                 'architecture. It is not a basis for sizing a cluster request on real data.</p>')
     return _section("stages", "Stages", "one row per stage, in execution order", body)
+
+
+def _description_section(record: PipelineRecord) -> str:
+    """The pipeline as its author wrote it: the source of every file in the directory."""
+    text = yaml.safe_dump(record.description, sort_keys=False, default_flow_style=False, allow_unicode=True,
+                          width=10 ** 6)
+    note = ('<p class="note">Everything above was generated from this text and nothing else. To change the '
+            'pipeline itself (a stage, a command, what is published), change the description and build again; '
+            'to run it on other data, edit <code>samples.csv</code> and <code>params.yaml</code>.</p>')
+    return _section("description", "The description", "the pipeline as it was written", note + f"<pre>{_e(text)}</pre>")
 
 
 def render_pipeline_page(record: PipelineRecord) -> str:
@@ -1067,6 +1067,7 @@ def render_pipeline_page(record: PipelineRecord) -> str:
         _run_local_section(record),
         _run_hpc_section(record),
         _stages_section(record),
+        _description_section(record),
         _close_page(f'<p class="gen">{_e(FOOTER)}</p>'),
     ]
     return "\n".join(P)

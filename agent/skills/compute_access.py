@@ -90,7 +90,8 @@ PERMISSIONS: frozenset[str] = frozenset({
                          # run output into scratch). Distinct from `upload`,
                          # which is the agent's single-shot push primitive —
                          # the cluster job itself doesn't "upload"; it writes-
-                         # in-place during execution. Phase 2.
+                         # in-place during execution. Phase 2. Also where a
+                         # pipeline run may read its inputs (`pipeline_input`).
 })
 
 # Which permission an operation requires. Match is EXACT — a dir with `upload`
@@ -103,16 +104,17 @@ OPERATION_REQUIRES: dict[str, str] = {
     # primitives. The operation name IS the required token.
     "upload":   "upload",
     "download": "download",
-    # run_step_on_cluster runs the validation/seal job inside the agent's
-    # scratch sandbox. Goes through the env-level agent_scratch_target
-    # (via check_env_target_capability), NOT project.directories[].
-    "run_step_on_cluster":        "exec",
     # run_production_pipeline lands a PRODUCTION run in a directory the
     # project grants (or an env zone): the dir must declare `exec` so the
     # run — a background nextflow locally, an sbatched manager on the
     # cluster — may write its outputs in-place during execution (distinct
     # from the agent's single-shot `upload`, checked separately).
     "run_production_pipeline":     "exec",
+    # A pipeline run READS its inputs where a job may work: every path a samplesheet
+    # cell or a shared parameter names lies in a zone or a granted directory that
+    # carries `exec`. A directory granted for its names (`file_name_only`) or for
+    # the agent's own transfers (`upload`, `download`) is not one a job may read.
+    "pipeline_input":              "exec",
 }
 
 # The batch scheduler a compute env runs jobs through, declared via `job_manager`.
@@ -237,9 +239,9 @@ def _validate(data: dict, path: Path) -> None:
 #                              falls back to scp_head_node, and GB-scale .sif
 #                              pushes go over the HEAD NODE — the exact thing the
 #                              wire-protocol choice exists to avoid.
-#   `agent_scratch_targets:` → no scratch target, so run_step_on_cluster refuses
-#                              much later with "env has no scratch target" and
-#                              nothing points at the typo that caused it.
+#   `agent_scratch_targets:` → no scratch target, so a transfer into the agent's
+#                              scratch is refused much later as a path in no zone,
+#                              and nothing points at the typo that caused it.
 # A silently-ignored key is a config that doesn't do what it says. Fail closed at
 # LOAD, naming the key — the cost of a typo should be an error message, not a
 # head-node transfer. Keep in step with the keys the code actually reads.
@@ -248,7 +250,7 @@ _ENV_ALLOWED_KEYS: frozenset[str] = frozenset({
     "job_manager", "slurm", "data_transfer",
     "agent_scratch_target", "agent_common_data_target", "container_upload_target",
     # Where rendered pipelines are copied to run on this env, and where their run
-    # records land. The record of an env (ENV/RUN reports, sealed specs) has no
+    # records land. The record of an env (ENV report, recipes, attestation) has no
     # zone of its own: it sits beside the image under container_upload_target/<env>/.
     "agent_pipelines_target",
     # Container-runtime module names for the CLUSTER production path
@@ -393,7 +395,7 @@ def _validate_project(proj: object, idx: int, project_names: set[str],
     name = proj.get("name")
     if not isinstance(name, str) or not name:
         raise ConfigError(f"{path}: projects[{idx}].name must be a non-empty string")
-    if not PROJECT_NAME_RE.match(name):
+    if not PROJECT_NAME_RE.fullmatch(name):
         bad = sorted({ch for ch in name if not re.match(r"[A-Za-z0-9._-]", ch)})
         detail = (f"has illegal character(s) {bad!r}" if bad
                   else f"may not start with {name[0]!r}")
@@ -941,8 +943,8 @@ def check_permission(project: dict, compute_env_name: str, path: str,
 
     NOTE: scratch + common_data zones are env-level (declared on the
     compute_env, not on the project). They do NOT route through this
-    function — use `check_env_target_capability` instead. Cluster
-    validation (the agent's own sandbox) goes through scratch auth;
+    function — use `check_env_target_capability` instead. The agent's
+    own sandbox goes through scratch auth;
     `check_permission` is exclusively for project-declared
     `directories[]` paths."""
     if operation not in OPERATION_REQUIRES:

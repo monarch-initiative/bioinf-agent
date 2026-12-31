@@ -5,8 +5,9 @@ Post container-native pivot, image *building* lives in env_freeze /
 container_build (install + validate INSIDE the ship image). What remains here is
 the run/ship surface that operates on an already-built image:
 
-  - run_in_container(): the validation-locus pivot — run a workflow step INSIDE
-    the shipped image and capture outputs + resource_usage (I7) via GNU `time -v`
+  - run_in_container(): the validation-locus pivot — run a command INSIDE the
+    shipped image (run_command, freeze's evidence) and capture outputs +
+    resource_usage via GNU `time -v`
     (in-container) with a host `docker stats` fallback.
   - save_archive(): `docker save` an image to a tarball (Apptainer docker-archive
     delivery; used by freeze()).
@@ -38,7 +39,7 @@ class DockerBuilder:
     # The honest model: the artifact we ship is the artifact we validate. Instead
     # of running on the host (a different arch) and shipping a separately-built
     # image, run the workflow step in the SHIPPED image and capture its outputs +
-    # resources. Resource usage (I7) is sampled from the HOST via `docker stats`
+    # resources. Resource usage is sampled from the HOST via `docker stats`
     # so it works for ANY image — our recipe builds AND adopted biocontainers —
     # with no in-container dependency (mirrors the host psutil monitor's sampling).
     # -----------------------------------------------------------------------
@@ -76,7 +77,7 @@ class DockerBuilder:
         [(host, container), …], and capture {returncode, stdout, stderr,
         resource_usage, resource_method}.
 
-        Resource capture is two-tier so I7 is honest for any run length AND any
+        Resource capture is two-tier so the numbers are honest for any run length AND any
         image: GNU `time -v` (getrusage → exact peak RSS even for sub-second
         tools) writes to a private scratch mount when the image has it (our
         recipe images always do); host-side `docker stats` polling is the
@@ -174,10 +175,9 @@ class DockerBuilder:
                 wall = accurate["wall_seconds"]
 
         # Capped for the same reason and by the same helper as the host runner — see
-        # env_manager._STDOUT_KEEP_CHARS. This is the path `run_step_in_container` takes,
-        # and on the 5-tool flagship pipeline it was 35,188 tokens across 7 calls: 60% of
-        # that whole pipeline's MCP traffic, and the single largest line item anywhere in
-        # the system. The full stream spills to data/step_logs/ and the note names it.
+        # env_manager._STDOUT_KEEP_CHARS. `run_command` and freeze's evidence runs take
+        # this path. The full stream spills to the scratch zone's step_logs/ and the
+        # note names it.
         from agent.skills.env_manager import (_STDERR_KEEP_CHARS, _STDOUT_KEEP_CHARS,
                                               cap_stream)
         _logs = workspace.scratch_dir("step_logs")

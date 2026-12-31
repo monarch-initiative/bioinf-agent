@@ -40,10 +40,10 @@ import time
 from datetime import datetime, timezone
 from collections import Counter
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Mapping, Optional
 
 from agent.skills import compute_access
-from agent.skills.outcomes import refused, broke, loop
+from agent.skills.outcomes import refused, broke
 from agent.skills.snapshot import _SEEN_FN, _login_shell, _ssh_argv, _ssh_failure_hint
 
 
@@ -119,7 +119,7 @@ def classify_sacct_row(row: dict) -> tuple[str, str]:
     A killed job is not harmless just because nothing downstream noticed. It
     dies mid-write, so its outputs are TRUNCATED rather than absent: a TIMEOUT
     during a BAM write leaves a file that exists, is non-empty, and validates.
-    That is the shape that seals green.
+    That is the shape an existence-and-size check passes.
 
     SUCCEEDED therefore requires BOTH a COMPLETED state and a `0:0` exit code.
     A COMPLETED row carrying a non-zero rc is a contradiction, and the honest
@@ -155,7 +155,7 @@ def _validate_job_id(job_id: str) -> str:
             f"job_id must be a string, got {type(job_id).__name__}")
     if not job_id:
         raise ValueError("job_id is required (got empty string)")
-    if not _JOB_ID_RE.match(job_id):
+    if not _JOB_ID_RE.fullmatch(job_id):
         raise ValueError(
             f"job_id {job_id!r} is malformed — expected digits with "
             f"an optional `_<task>` suffix (refused before any ssh)")
@@ -212,8 +212,17 @@ def cluster_job_status(project_name: str,
     `runs/<stamp>/trace.txt` with its status, exit code, runtime, peak memory and
     SLURM job id, plus every task submitted and not finished yet with the
     scheduler's state for it (PENDING and why, RUNNING where and for how long),
-    a count per status, and a verdict over the tasks. The manager's own row is
-    never reported as the work.
+    a count per status and per stage, and a verdict over the tasks. A run of more
+    than TASKS_LISTED tasks lists that many (`_listed`); the counts and the verdict
+    are over all of them. The manager's own row is
+    never reported as the work. A task that failed carries `log_end`, the end of
+    its own `.command.log` (the first few do): what it printed, and the scheduler's
+    line when it killed the task for memory; `scheduler_state` when the scheduler's
+    state for its job says more than the task could (OUT_OF_MEMORY, CANCELLED,
+    NODE_FAIL); and `exit_means` when its exit status is the time limit's. The run
+    goes on without it, so the verdict is `failed`
+    once the run is over. When Nextflow reported an error that stopped the run,
+    `nextflow_error` is its report, from the manager's log (`error_report`).
 
     `wait_s` blocks up to that many seconds (capped at 540, under the stream
     watchdog) until something changes: a job's state, or a task starting or
@@ -222,7 +231,7 @@ def cluster_job_status(project_name: str,
 
     Pure-read: each look runs, in a login shell, `sacct -j <id> -P --noheader -X -o
     <fields>` over ssh, and for a pipeline one more hop for its records and
-    one sacct call for its tasks in flight; returns a list of row-dicts (one
+    one sacct call for its tasks in flight and those that failed; returns a list of row-dicts (one
     per job, plus one per array-task for array jobs).
 
     Authorization: project must have a `compute_env_access` entry for
@@ -266,7 +275,7 @@ def cluster_job_status(project_name: str,
             return refused("cluster.not_ssh_env", error=
                 f"cluster_job_status only supports ssh compute envs; "
                 f"got type={env_type!r} on env {compute_env_name!r}")
-        if run_dir and not _ABS_SAFE_PATH_RE.match(run_dir):
+        if run_dir and not _ABS_SAFE_PATH_RE.fullmatch(run_dir):
             return refused("cluster.unsafe_run_dir", error=
                 f"run_dir {run_dir!r} is not an absolute safe path (refused before ssh)")
         if run_dir:
@@ -297,6 +306,8 @@ def cluster_job_status(project_name: str,
             look_s = time.monotonic() - looked
         if wait_s and "error" not in out:
             out["waited_s"] = round(time.monotonic() - started)
+        if isinstance(out.get("pipeline"), dict):
+            out["pipeline"] = _listed(out["pipeline"])      # the wait above watched every task
         return out
 
     except (ValueError, compute_access.PermissionDenied,
@@ -389,6 +400,85 @@ def _progress(status: dict) -> tuple:
 #: Trace statuses a run can leave a task in, in Nextflow's own vocabulary. A task a
 #: resumed run reused is CACHED: done, as much as one it ran.
 TASK_DONE, TASK_FAILED = frozenset({"COMPLETED", "CACHED"}), "FAILED"
+#: Where Nextflow's report of an error starts in what a run printed, how much of the
+#: report an answer carries, and how many bytes of a manager's log are read for it.
+ERROR_MARK, ERROR_TEXT_CAP, _ERROR_BYTES = "ERROR ~", 4000, 65536
+#: How many failed tasks' own logs one look reads, and how much of the end of each.
+FAILED_LOGS, LOG_END_BYTES = 5, 2000
+#: How many tasks one answer lists. A run has a task per stage and sample, so past
+#: this the counts carry the answer and the list holds the tasks someone acts on.
+TASKS_LISTED = 50
+#: The exit status of a task stopped at its time limit, and what an answer says of it.
+#: Nextflow's SLURM job header has the scheduler signal the job 30 seconds before the
+#: limit (`--signal B:USR2@30`) and its wrapper ends the task on that signal (128 + 12),
+#: so the job is over before the scheduler would kill it: the scheduler calls it FAILED,
+#: never TIMEOUT, and the task's own log holds no word of it.
+TIME_LIMIT_EXIT = "140"
+TIME_LIMIT_MEANS = ("the task reached its time limit: exit 140 is how Nextflow ends a task the scheduler "
+                    "signals 30 seconds before the limit, so the stage's `time:` was too short for it")
+
+
+def _by_stage(tasks: list[dict]) -> dict[str, dict[str, int]]:
+    """{stage: {status: how many of its tasks}}, the stages in the order their first
+    task appears. Nextflow names a task `<PROCESS> (<tag>)`."""
+    stages: dict[str, Counter] = {}
+    for t in tasks:
+        stages.setdefault(str(t.get("name", "")).split(" (", 1)[0], Counter())[t.get("status", "")] += 1
+    return {name: dict(counts) for name, counts in stages.items()}
+
+
+def _listed(pipeline: dict) -> dict:
+    """A run's `pipeline` block as an answer carries it: every task of a run of up to
+    TASKS_LISTED, else that many (the failed first, then those not finished, then the
+    finished, those this launch ran before those it reused, each kept in the run's own
+    order) and `tasks_listed` saying so. A relaunch reuses nearly every task: the few it
+    ran are the sample that was put right.
+    `task_summary` and `stage_summary` count every task either way."""
+    tasks = pipeline.get("tasks")
+    if not isinstance(tasks, list) or len(tasks) <= TASKS_LISTED:
+        return pipeline
+
+    def rank(task: dict) -> int:
+        status = task.get("status")
+        return 0 if status == TASK_FAILED else 1 if status not in TASK_DONE else 3 if status == "CACHED" else 2
+    trace = f"{pipeline['run_records']}/trace.txt" if pipeline.get("run_records") else "the run's trace.txt"
+    return {**{k: v for k, v in pipeline.items() if k != "tasks"},
+            "tasks_listed": (f"{TASKS_LISTED} of {len(tasks)} tasks: the failed first, then those not "
+                             f"finished, then those that ran, then those reused from an earlier launch; "
+                             f"every finished task is in {trace}"),
+            "tasks": sorted(tasks, key=rank)[:TASKS_LISTED]}
+
+
+#: The line Nextflow ends its report of an error with.
+_REPORT_END_RE = re.compile(r"(?m)^[ \t]*-- Check '[^'\n]*' file for details[ \t]*$")
+
+
+def error_report(text: str) -> str:
+    """Nextflow's own report of an error, out of what a run printed: from the line that
+    marks it to the line that ends it (to the end of the text when that line is not
+    there), "" when the run reported none. It reports what stops a run: a file the
+    samplesheet names that is not there, a param with no value, a job the scheduler
+    refused. A task that fails stops no run of a rendered pipeline, and Nextflow gives
+    it one line; what it printed is in its own log (`log_end`). While what is running
+    finishes, Nextflow prints the report again with every update of its progress: a
+    report is carried once, and the progress between two of them not at all.
+    A report longer than ERROR_TEXT_CAP is cut in the middle, and says so: its start
+    names what failed, and the reason is at the end."""
+    at = text.find(ERROR_MARK)
+    if at < 0:
+        return ""
+    reports: list[str] = []
+    for block in text[at:].split(ERROR_MARK)[1:]:
+        end = _REPORT_END_RE.search(block)
+        report = (ERROR_MARK + (block[:end.end()] if end else block)).strip()
+        if report not in reports:
+            reports.append(report)
+    said = "\n\n".join(reports)
+    if len(said) <= ERROR_TEXT_CAP:
+        return said
+    head = ERROR_TEXT_CAP * 3 // 8
+    return (f"{said[:head]}\n[... {len(said) - ERROR_TEXT_CAP} characters left out ...]\n"
+            f"{said[head - ERROR_TEXT_CAP:]}")
 
 
 def _build_pipeline_run_cmd(run_dir: str, job_id: str) -> str:
@@ -407,7 +497,27 @@ def _build_pipeline_run_cmd(run_dir: str, job_id: str) -> str:
               f'echo TRACE_BEGIN; cat {q(run_dir)}/"$stamp"/trace.txt; echo; echo TRACE_END; fi; '
               f'if [ -n "$stamp" ] && seen {q(run_dir)}/"$stamp"/nextflow.log; then '
               f'echo SUBMITTED_BEGIN; grep -o "submitted process .* > jobId: [0-9]*; workDir: [^ ]*" '
-              f'{q(run_dir)}/"$stamp"/nextflow.log; echo SUBMITTED_END; fi; exit 0')
+              f'{q(run_dir)}/"$stamp"/nextflow.log; echo SUBMITTED_END; fi; '
+              # the manager's log from the line Nextflow marks an error on, for the run read
+              # above: the last one the log opens. LC_ALL=C: what follows quotes a task's
+              # own output, not always text, and awk stops at such a byte under some locales
+              f"echo ERROR_BEGIN; LC_ALL=C awk '/^run records: /{{e=\"\"; p=0}} /{ERROR_MARK}/{{p=1}} "
+              f"p{{e = e $0 \"\\n\"}} END{{printf \"%s\", e}}' \"$out\" "
+              f"| head -c {_ERROR_BYTES}; echo; echo ERROR_END; "
+              # the end of each failed task's own log, for the first few: what the task printed
+              # and the scheduler's line when it killed the task for memory are there, and
+              # Nextflow's log gives a task it set aside one line. The trace's header names the
+              # two columns, and a log is put on a task only by the work directory it names
+              f"if [ -n \"$stamp\" ]; then awk -F '\\t' 'NR==1{{for(i=1;i<=NF;i++){{if($i==\"status\")s=i; "
+              f"if($i==\"workdir\")w=i}}; next}} s && w && $s==\"{TASK_FAILED}\""
+              f"{{print $w}}' {q(run_dir)}/\"$stamp\"/trace.txt 2>/dev/null | head -n {FAILED_LOGS} "
+              f"| while IFS= read -r wd; do echo \"LOG_BEGIN $wd\"; "
+              f"tail -c {LOG_END_BYTES} \"$wd/.command.log\" 2>/dev/null; echo; echo LOG_END; done; fi; "
+              # the end of the manager job's own .err, which SLURM writes beside its .out: what a
+              # manager that never reached Nextflow said (a module that is not there) is only there
+              f"echo MANAGER_ERR_BEGIN; tail -c {LOG_END_BYTES} \"${{out%.out}}.err\" 2>/dev/null; echo; "
+              f"echo MANAGER_ERR_END; "
+              f"exit 0")
     return _login_shell(script)
 
 
@@ -416,32 +526,37 @@ _SUBMITTED_RE = re.compile(
     r"submitted process (?P<name>.+) > jobId: (?P<native_id>\d+); workDir: (?P<workdir>\S+)")
 
 
-def _in_flight(env: dict, submitted: list[str], finished: set, *,
-               timeout: int, deadline: Optional[float] = None) -> tuple[list[dict], str]:
+def _in_flight(env: dict, submitted: list[str], finished: set, failed: list[str], *,
+               timeout: int, deadline: Optional[float] = None) -> tuple[list[dict], dict[str, str], str]:
     """The tasks submitted and not in the trace yet (it lists a task once it
-    finishes), and why the scheduler could not be asked about them, if it could
-    not. A task is PENDING (with why) or RUNNING (where, how long) as the scheduler
-    says; otherwise SUBMITTED, Nextflow's word for a task it has handed over and
-    not yet collected, with the scheduler's own state beside it when it has one
-    (a job it reports over, before Nextflow has checked the task's outputs)."""
+    finishes), the scheduler's state for each job in `failed` (the job ids of tasks
+    the trace calls failed: the scheduler names a death the task could not report),
+    and why the scheduler could not be asked, if it could not: one sacct call for
+    both. A task in flight is PENDING (with why) or RUNNING (where, how long) as the
+    scheduler says; otherwise SUBMITTED, Nextflow's word for a task it has handed
+    over and not yet collected, with the scheduler's own state beside it when it has
+    one (a job it reports over, before Nextflow has checked the task's outputs, or
+    one it killed outright: Nextflow waits some minutes for an exit status first)."""
     live = {m["native_id"]: m.groupdict() for m in map(_SUBMITTED_RE.search, submitted)
             if m and m["native_id"] not in finished}
-    if not live:
-        return [], ""
+    asked = [*live, *(jid for jid in failed if jid not in live)]
+    if not asked:
+        return [], {}, ""
     rows: dict = {}
     unread = ""
     hop = _hop_s(timeout, deadline)
     try:
-        res = subprocess.run(_ssh_argv(env, _build_sacct_cmd(",".join(live))),
+        res = subprocess.run(_ssh_argv(env, _build_sacct_cmd(",".join(asked))),
                              capture_output=True, text=True, timeout=hop)
         if res.returncode == 0:
             rows = {r["job_id"]: r for r in _parse_sacct_output(res.stdout)}
         else:
-            unread = f"sacct for the tasks in flight failed (rc={res.returncode}): {(res.stderr or '').strip()[:200]}"
+            unread = f"sacct for the run's tasks failed (rc={res.returncode}): {(res.stderr or '').strip()[:200]}"
     except subprocess.TimeoutExpired:
         if hop < timeout:
             raise
-        unread = f"sacct for the tasks in flight timed out after {timeout}s"
+        unread = f"sacct for the run's tasks timed out after {timeout}s"
+    states = {jid: normalize_state(rows[jid].get("state")) for jid in failed if jid in rows}
     tasks = []
     for jid, task in live.items():
         row = rows.get(jid, {})
@@ -458,7 +573,7 @@ def _in_flight(env: dict, submitted: list[str], finished: set, *,
         if state == "PENDING" and row.get("reason"):
             view["reason"] = row["reason"]
         tasks.append(view)
-    return tasks, unread
+    return tasks, states, unread
 
 
 _TRACE_RECORD_RE = re.compile(r"^\d+\t")      # a record opens with its task_id
@@ -487,14 +602,44 @@ def _parse_trace(text: str) -> list[dict]:
     return rows
 
 
-def _task_view(row: dict) -> dict:
+def _task_view(row: dict, log_ends: Mapping[str, str], states: Optional[Mapping[str, str]] = None) -> dict:
     """One task as the caller reads it: the work, never the manager. The work
     directory rides along only for a task that did not complete — that is where
-    `.command.log` and `.command.err` are."""
+    `.command.log` and `.command.err` are — and, for a failed task, what says why
+    beyond its exit status: `scheduler_state`, the scheduler's state for its job
+    (`states`, by job id) when that is not the task's own status (a death the task
+    could not report: OUT_OF_MEMORY, CANCELLED, NODE_FAIL); `exit_means` for the
+    exit status that is the time limit's; and `log_end`, the end of that
+    `.command.log`, when it was read."""
     view = {k: row.get(k, "") for k in ("name", "native_id", "status", "exit", "realtime", "peak_rss")}
     if row.get("status") not in TASK_DONE:
         view["workdir"] = row.get("workdir", "")
+        state = (states or {}).get(view["native_id"], "")
+        if state and state != view["status"]:
+            view["scheduler_state"] = state
+        if view["status"] == TASK_FAILED and view["exit"] == TIME_LIMIT_EXIT:
+            view["exit_means"] = TIME_LIMIT_MEANS
+        if view["workdir"] in log_ends:
+            view["log_end"] = log_ends[view["workdir"]]
     return view
+
+
+def _log_ends(lines: list[str]) -> dict[str, str]:
+    """{work directory: the end of that task's own log}, from the remote script's
+    `LOG_BEGIN <work directory>` … `LOG_END` blocks; a log that holds nothing is left out."""
+    ends: dict[str, str] = {}
+    wd: Optional[str] = None
+    held: list[str] = []
+    for ln in lines:
+        if ln.startswith("LOG_BEGIN "):
+            wd, held = ln[len("LOG_BEGIN "):], []
+        elif ln == "LOG_END" and wd is not None:
+            if "\n".join(held).strip():
+                ends[wd] = "\n".join(held).strip()
+            wd = None
+        elif wd is not None:
+            held.append(ln)
+    return ends
 
 
 def _pipeline_verdict(tasks: list[dict], manager_rows: list[dict]) -> str:
@@ -504,14 +649,18 @@ def _pipeline_verdict(tasks: list[dict], manager_rows: list[dict]) -> str:
     queued manager from one at work. `unobserved`: the manager ended and no task of
     it is on record in the run directory, so nothing says what the run did; or the
     scheduler holds no row for the manager and no task is in flight, so nothing says
-    whether the run is over."""
+    whether the run is over. A run goes on after a task fails (the rendered config sets
+    the task aside and runs every other sample to the end), so a failed task makes the
+    run `failed` once the run is over and `running` until then: `task_summary` counts
+    the failed ones meanwhile."""
     statuses = [t.get("status") for t in tasks]
-    if any(s == TASK_FAILED for s in statuses):
-        return "failed"
+    failed = any(s == TASK_FAILED for s in statuses)
     if not manager_rows:
-        return "running" if any(s not in TASK_DONE for s in statuses) else "unobserved"
+        if any(s not in TASK_DONE and s != TASK_FAILED for s in statuses):
+            return "running"
+        return "failed" if failed else "unobserved"
     manager_over = _over(manager_rows)
-    if manager_over and any(r.get("verdict") == DIED for r in manager_rows):
+    if manager_over and (failed or any(r.get("verdict") == DIED for r in manager_rows)):
         return "failed"
     if tasks and all(s in TASK_DONE for s in statuses) and manager_over:
         return "succeeded"
@@ -536,7 +685,8 @@ def _read_pipeline_run(env: dict, run_dir: str, job_id: str, manager_rows: list[
     argv = _ssh_argv(env, _build_pipeline_run_cmd(run_dir, job_id))
     hop = _hop_s(timeout, deadline)
     try:
-        res = subprocess.run(argv, capture_output=True, text=True, timeout=hop)
+        # a task's own output is in what this hop reads, and is not always text
+        res = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=hop)
     except subprocess.TimeoutExpired:
         if hop < timeout:
             raise
@@ -559,22 +709,35 @@ def _read_pipeline_run(env: dict, run_dir: str, job_id: str, manager_rows: list[
         }.get(verdict, "the manager job ended and left no log here: check that run_dir is "
                        "the directory it was launched in" if manager_rows else
                        "the scheduler holds no record of the job either: check the job id and run_dir")
-        return {"run_dir": run_dir, "verdict": verdict, "tasks": [], "task_summary": {},
+        return {"run_dir": run_dir, "verdict": verdict, "tasks": [], "task_summary": {}, "stage_summary": {},
                 "note": f"no manager log (<pipeline>-{job_id}.out) under {run_dir}/runs/ or beside its "
                         f"launcher.sh: {note}"}
     stamp = next((ln.split("=", 1)[1] for ln in lines if ln.startswith("STAMP=")), "")
     out_log = next((ln.split("=", 1)[1] for ln in lines if ln.startswith("OUT=")), "")
     trace_rows = _parse_trace("\n".join(_block(lines, "TRACE")))
-    in_flight, unread = _in_flight(env, _block(lines, "SUBMITTED"),
-                                   {r.get("native_id") for r in trace_rows}, timeout=timeout,
-                                   deadline=deadline)
-    tasks = [_task_view(r) for r in trace_rows] + in_flight
+    # the failed tasks an answer can list; a task that was never submitted has no job id
+    failed = [r["native_id"] for r in trace_rows if r.get("status") == TASK_FAILED
+              and _JOB_ID_RE.fullmatch(r.get("native_id") or "")][:TASKS_LISTED]
+    in_flight, states, unread = _in_flight(env, _block(lines, "SUBMITTED"),
+                                           {r.get("native_id") for r in trace_rows}, failed,
+                                           timeout=timeout, deadline=deadline)
+    ends = _log_ends(lines)
+    tasks = [_task_view(r, ends, states) for r in trace_rows] + in_flight
     summary = dict(Counter(t.get("status", "") for t in tasks))
+    said = error_report("\n".join(_block(lines, "ERROR")))
+    # A manager that died with no failed task and no report from Nextflow has said why
+    # nowhere but in its own .err (it never reached Nextflow, or Nextflow itself was
+    # killed). Any other run's .err holds only notices, and is left out.
+    manager_err = "\n".join(_block(lines, "MANAGER_ERR")).strip()
+    unexplained = (any(r.get("verdict") == DIED for r in manager_rows) and not said
+                   and TASK_FAILED not in summary)
     # the verdict and the summary lead: the task list is as long as the run
     return {"run_dir": run_dir, "verdict": _pipeline_verdict(tasks, manager_rows),
-            "task_summary": summary, "manager_log": out_log, "stamp": stamp,
+            "task_summary": summary, "stage_summary": _by_stage(tasks), "manager_log": out_log, "stamp": stamp,
             "run_records": f"{run_dir}/{stamp}" if stamp else None,
-            **({"scheduler_unread": unread} if unread else {}), "tasks": tasks}
+            **({"scheduler_unread": unread} if unread else {}),
+            **({"nextflow_error": said} if said else {}),
+            **({"manager_err_end": manager_err} if unexplained and manager_err else {}), "tasks": tasks}
 
 
 # ---------------------------------------------------------------------------
@@ -605,25 +768,42 @@ def jobs_in_dir(lines: list[str]) -> tuple[list[str], Optional[str]]:
 
 
 # ---------------------------------------------------------------------------
-# remote_paths_exist — loud input precondition for run_step_on_cluster
+# remote_paths_exist — the paths a launch names, checked at the cluster
 # ---------------------------------------------------------------------------
 #
-# run_step_on_cluster uploads only the 3 rendered workflow files; it does NOT
-# stage input DATA (unlike run_step_in_container, which bind-mounts local
-# paths). So a declared input that isn't already on the cluster fails DEEP
-# inside the Nextflow run — an opaque, wasted SLURM submission. This does a
-# single ssh `seen` batch BEFORE sbatch so the caller gets the offending
-# path immediately instead. Fail-loud, no auto-staging (the user's rails say
-# where data may go; we don't invent an upload).
+# A path that is not on the cluster fails deep inside the Nextflow run, an opaque
+# and wasted SLURM submission. One ssh batch before sbatch names the missing
+# path instead. Nothing is staged here: where data may go is the user's to say.
 
 # An absolute path made only of filesystem-safe chars. Anything else is
 # refused BEFORE it reaches the shell — no metacharacter can ride in.
 _ABS_SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9_./+\-]{1,4096}$")
 
 
+#: The bytes of checks one ssh hop carries. The whole remote script is ONE argument of
+#: a Linux command line, which holds 128 KiB: a samplesheet of a few hundred long
+#: paths does not fit one hop, and a count of paths says nothing of their length.
+_CHECK_HOP_BYTES = 96_000
+
+
+def _check_hops(checks: list[str]) -> Iterator[list[str]]:
+    """`checks`, in order, in runs that each fit one hop joined by `; `."""
+    hop: list[str] = []
+    size = 0
+    for check in checks:
+        if hop and size + len(check) + 2 > _CHECK_HOP_BYTES:
+            yield hop
+            hop, size = [], 0
+        hop.append(check)
+        size += len(check) + 2
+    if hop:
+        yield hop
+
+
 def remote_paths_exist(env: dict, paths: list[str], *,
                        timeout: int = 120) -> dict:
-    """Check that every path in `paths` EXISTS on `env` (one ssh hop).
+    """Check that every path in `paths` EXISTS on `env`, in as few ssh hops as the
+    checks fit (`_CHECK_HOP_BYTES` each); `timeout` is one hop's.
 
     Returns {ok: True, checked: [...]} when all present; {error, missing_paths?}
     otherwise. Paths must be absolute + safe-token (validated before any ssh).
@@ -631,225 +811,33 @@ def remote_paths_exist(env: dict, paths: list[str], *,
     clean = [str(p) for p in (paths or []) if p]
     if not clean:
         return {"ok": True, "checked": []}
-    bad = [p for p in clean if not _ABS_SAFE_PATH_RE.match(p)]
+    bad = [p for p in clean if not _ABS_SAFE_PATH_RE.fullmatch(p)]
     if bad:
         return refused("cluster.unsafe_input_path", error=
             f"input path(s) are not absolute safe paths (refused before ssh): "
             f"{bad[:5]}")
-    checks = _SEEN_FN + "; ".join(
-        f'seen {shlex.quote(p)} || echo MISSING:{shlex.quote(p)}'
-        for p in clean)
-    inner = _login_shell(checks)
-    argv = _ssh_argv(env, inner)
-    try:
-        res = subprocess.run(argv, capture_output=True, text=True,
-                             timeout=timeout)
-    except subprocess.TimeoutExpired as e:
-        return broke("cluster.input_check_timeout", error=
-            f"remote input existence check timed out after {e.timeout}s")
-    if res.returncode != 0:
-        hint = _ssh_failure_hint(res.stderr or "", env.get("host", "?"))
-        return broke("cluster.input_check_ssh_failed", error=
-            f"remote input check ssh failed (rc={res.returncode}): "
-            f"{(res.stderr or '').strip()[:300]}",
-            **({"hint": hint} if hint else {}))
-    missing = [ln.split("MISSING:", 1)[1]
-               for ln in (res.stdout or "").splitlines()
-               if ln.startswith("MISSING:")]
+    missing: list[str] = []
+    for hop in _check_hops([f'seen {shlex.quote(p)} || echo MISSING:{shlex.quote(p)}' for p in clean]):
+        argv = _ssh_argv(env, _login_shell(_SEEN_FN + "; ".join(hop)))
+        try:
+            res = subprocess.run(argv, capture_output=True, text=True,
+                                 timeout=timeout)
+        except subprocess.TimeoutExpired as e:
+            return broke("cluster.input_check_timeout", error=
+                f"remote input existence check timed out after {e.timeout}s")
+        if res.returncode != 0:
+            hint = _ssh_failure_hint(res.stderr or "", env.get("host", "?"))
+            return broke("cluster.input_check_ssh_failed", error=
+                f"remote input check ssh failed (rc={res.returncode}): "
+                f"{(res.stderr or '').strip()[:300]}",
+                **({"hint": hint} if hint else {}))
+        missing += [ln.split("MISSING:", 1)[1]
+                    for ln in (res.stdout or "").splitlines()
+                    if ln.startswith("MISSING:")]
     if missing:
         return refused("cluster.inputs_missing", error=
             f"{len(missing)} declared input(s) do not exist on the cluster: "
-            f"{missing[:5]}. run_step_on_cluster does NOT stage input DATA — "
-            f"upload them into scratch (or point at data already on the "
-            f"cluster) before calling.",
+            f"{missing[:5]}. A launch stages no input data: upload them (or "
+            f"point at data already on the cluster) before calling.",
             missing_paths=missing)
     return {"ok": True, "checked": clean}
-
-
-# ---------------------------------------------------------------------------
-# cluster_job_resources — I7 evidence (wall_seconds + peak_rss_mb)
-# ---------------------------------------------------------------------------
-#
-# The job-summary row (returned by cluster_job_status's `-X` query) is
-# correct for state + exit code, but SLURM doesn't populate MaxRSS at
-# the summary level — that lives on the batch step (`<job_id>.batch`).
-# We do a SECOND sacct query that omits `-X` and reads the batch row's
-# Elapsed + MaxRSS + AveCPU, then return them in the shape
-# (`wall_seconds`, `peak_rss_mb`, `max_cpu_percent`) that the I7
-# invariant in spec_writer expects — drop-in compatible with
-# run_pipeline_step's psutil-monitor output.
-
-
-_RES_KEYS = {"JobID": "job_id", "Elapsed": "elapsed", "MaxRSS": "max_rss", "AveCPU": "ave_cpu",
-             "TotalCPU": "total_cpu"}
-_RES_FIELDS = tuple(_RES_KEYS)
-
-
-def _build_sacct_resource_cmd(job_id: str) -> str:
-    fields = ",".join(_RES_FIELDS)
-    inner = f"sacct -j {shlex.quote(job_id)} -P --noheader -o {fields}"
-    return _login_shell(inner)
-
-
-def _parse_hhmmss(t: str) -> float:
-    """Parse SLURM's Elapsed (`HH:MM:SS` or `D-HH:MM:SS`) into seconds."""
-    if not isinstance(t, str) or not t:
-        return 0.0
-    days = 0
-    if "-" in t:
-        d, t = t.split("-", 1)
-        days = int(d)
-    parts = t.split(":")
-    if len(parts) != 3:
-        return 0.0
-    try:
-        h, m, s = int(parts[0]), int(parts[1]), float(parts[2])
-        return days * 86400 + h * 3600 + m * 60 + s
-    except (ValueError, TypeError):
-        return 0.0
-
-
-def _parse_max_rss_mb(rss: str) -> Optional[float]:
-    """Parse SLURM's MaxRSS (`123456K` / `1.5G`) into MB, or None when sacct accounted
-    NOTHING (empty / any spelling of zero / unparseable).
-
-    None vs 0.0 is the honesty distinction: collapsing "we don't know" to 0.0 makes
-    it indistinguishable from a real observation of zero — and no process that
-    actually ran has a zero peak RSS, so on a cluster without cgroup memory
-    accounting that fabricates a 0.0 that I7 then seals as honest cost data.
-    Callers must translate None into an explicit `sacct_error`, never into a number.
-
-    The zero test is NUMERIC and happens after the parse, because a cluster with no
-    memory accounting writes `0K` / `0M` / `0.00M`, not `0`. A string-literal
-    comparison (`"" | "0"`) accepts `0K` — the shape a real SLURM actually emits —
-    and parses it to 0.0 with no error marker, sealing straight through I7 the very
-    defect this function exists to close. Compare the value, never its spelling."""
-    if not isinstance(rss, str) or not rss.strip():
-        return None
-    rss = rss.strip()
-    suffix = rss[-1] if rss[-1].isalpha() else ""
-    num = rss[:-1] if suffix else rss
-    try:
-        v = float(num)
-    except (ValueError, TypeError):
-        return None
-    mult = {"K": 1 / 1024, "M": 1, "G": 1024, "T": 1024 * 1024}.get(
-        suffix.upper(), 1 / 1024 if not suffix else 1)
-    mb = round(v * mult, 1)
-    # <= 0 is not a measurement. A negative is nonsense; a zero means unaccounted.
-    return mb if mb > 0 else None
-
-
-def cluster_job_resources(project_name: str,
-                          compute_env_name: str,
-                          job_id: str,
-                          *,
-                          access_path: Optional[str] = None,
-                          timeout: int = 60) -> dict:
-    """Fetch resource_usage for a completed SLURM job in the shape the
-    I7 invariant in spec_writer expects: {wall_seconds, peak_rss_mb,
-    max_cpu_percent, locus, sacct_rows}.
-
-    sacct without `-X` returns both the job-summary row (Elapsed,
-    nothing for MaxRSS) AND the `<job_id>.batch` row (Elapsed + MaxRSS
-    + AveCPU populated). We take the batch-row evidence — that's the
-    only place MaxRSS lives — and surface them in the standard shape.
-
-    `peak_rss_mb` is real (SLURM's cgroup accounting; same accuracy as
-    `time -v`'s "Maximum resident set size"). `max_cpu_percent` is a
-    derived estimate from AveCPU/Elapsed × 100 — coarser than psutil's
-    sampling but the only thing sacct offers; spec_writer accepts a
-    rough number. `locus: "cluster"` tags the evidence so a
-    sanity-check downstream knows this didn't come from a host psutil
-    monitor.
-
-    Auth: same gate as cluster_job_status (project on env, ssh-only,
-    job_id validated as `\\d{1,12}(_\\d{1,12})?`)."""
-    try:
-        norm_id = _validate_job_id(job_id)
-
-        access = compute_access.load_access(
-            Path(access_path) if access_path else None)
-        project = compute_access.get_project(project_name, access)
-        env = compute_access.get_compute_env(compute_env_name, access)
-
-        has_access = any(
-            isinstance(b, dict) and b.get("compute_env") == compute_env_name
-            for b in (project.get("compute_env_access") or []))
-        if not has_access:
-            return refused("cluster.res_no_env_access", error=
-                f"PermissionDenied: project {project_name!r} has no "
-                f"compute_env_access entry for compute_env "
-                f"{compute_env_name!r}")
-
-        env_type = env.get("type")
-        if env_type != "ssh":
-            return refused("cluster.res_not_ssh_env", error=
-                f"cluster_job_resources only supports ssh compute envs; "
-                f"got type={env_type!r}")
-
-        remote_cmd = _build_sacct_resource_cmd(norm_id)
-        argv = _ssh_argv(env, remote_cmd)
-        res = subprocess.run(argv, capture_output=True, text=True,
-                             timeout=timeout)
-        if res.returncode != 0:
-            hint = _ssh_failure_hint(res.stderr or "", env.get("host", "?"))
-            return broke("cluster.res_ssh_failed", error=
-                f"ssh invocation failed (rc={res.returncode}): "
-                f"{(res.stderr or '').strip()[:500]}",
-                **({"hint": hint} if hint else {}))
-
-        rows = _sacct_rows(res.stdout or "", tuple(_RES_KEYS.values()))
-
-        if not rows:
-            return loop("cluster.res_no_rows_retry", error=
-                f"sacct returned no rows for job_id={norm_id!r} — "
-                f"job may not yet be in slurmdbd, or never existed.")
-
-        # The batch row is the source of truth for MaxRSS. Some SLURM
-        # builds emit it as `<id>.batch`, others as `<id>.0`. Take the
-        # last row carrying a REAL MaxRSS; if none, fall back to the
-        # job-summary row's Elapsed-only evidence.
-        #
-        # "Real" is decided by the parser, not by string equality: `!= "0"` accepts
-        # `0K` — the spelling a cluster with no cgroup memory accounting actually
-        # emits — and promotes that row to authoritative, handing I7 a fabricated
-        # zero. One definition of "did sacct measure this?", and it lives in
-        # _parse_max_rss_mb.
-        batch = next((r for r in reversed(rows)
-                      if _parse_max_rss_mb(r["max_rss"]) is not None), rows[-1])
-        summary = rows[0]
-
-        wall_seconds = _parse_hhmmss(batch["elapsed"] or summary["elapsed"])
-        peak_rss_mb = _parse_max_rss_mb(batch["max_rss"])
-        ave_cpu_seconds = _parse_hhmmss(batch["ave_cpu"])
-        max_cpu_percent = (
-            round((ave_cpu_seconds / wall_seconds) * 100.0, 1)
-            if wall_seconds > 0 else 0.0)
-
-        out = {
-            "wall_seconds":    wall_seconds,
-            # a placeholder ONLY when paired with the sacct_error below — the schema
-            # types this float, so "unknown" is carried by the marker, not by the number.
-            "peak_rss_mb":     peak_rss_mb if peak_rss_mb is not None else 0.0,
-            "max_cpu_percent": max_cpu_percent,
-            "locus":           "cluster",
-            "sacct_job_id":    norm_id,
-            "sacct_rows":      rows,
-        }
-        if peak_rss_mb is None:
-            # No row carried a usable MaxRSS (the `batch` pick above fell back to the
-            # summary row). Say so LOUDLY rather than reporting 0.0 as an observation:
-            # I7 already refuses to seal a step carrying a sacct_error, which is exactly
-            # the right outcome — we have no honest peak-RSS evidence for this job.
-            out["sacct_error"] = (
-                f"sacct returned no MaxRSS for job {norm_id} (cgroup memory accounting "
-                f"disabled on this cluster, or no batch/step row reported it) — peak RSS "
-                f"is a placeholder zero, not an observation")
-        return out
-
-    except (ValueError, compute_access.PermissionDenied,
-            compute_access.ConfigError, FileNotFoundError, KeyError) as e:
-        return refused("cluster.res_bad_arg", error=f"{type(e).__name__}: {e}")
-    except subprocess.TimeoutExpired as e:
-        return broke("cluster.res_timeout", error=f"sacct timed out after {e.timeout}s")

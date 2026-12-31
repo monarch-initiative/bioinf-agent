@@ -1,16 +1,17 @@
 """
 L14 cheat-guards — the sbatch leg's parsing and validation surface (agent/skills/
-submit_workflow.py), shared by run_production_pipeline, run_step_on_cluster and the
-reference-data download job:
+submit_workflow.py), shared by run_production_pipeline and the reference-data
+download job:
 
   - the remote run directory is validated (abs path, no `..`, no shell metachars)
     BEFORE any I/O
   - the `sbatch --parsable` parser extracts job_ids from clean and federated stdouts
     and refuses anything else with the raw stdout surfaced
+  - the one cancellation (`scancel_via_ssh`, a proof on the cluster at its time limit):
+    one hop of a literal shape naming one job, and an id that is not the digits sbatch
+    returns is refused before any ssh
 """
 from __future__ import annotations
-
-from pathlib import Path
 
 import pytest
 
@@ -65,3 +66,32 @@ class TestSbatchParsableParser:
     ])
     def test_refuses_unparseable(self, bad):
         assert submit_workflow._parse_sbatch_parsable(bad) is None
+
+
+class TestScancel:
+    ENV = {"name": "hpc", "type": "ssh", "host": "h.example.edu", "user": "u"}
+
+    @pytest.fixture
+    def ssh(self, monkeypatch):
+        seen: list = []
+
+        def fake_run(argv, **kw):
+            seen.append(argv)
+
+            class P:
+                stdout, stderr, returncode = "", "", 0
+            return P()
+        monkeypatch.setattr(submit_workflow.subprocess, "run", fake_run)
+        return seen
+
+    @pytest.mark.integration
+    def test_it_is_one_hop_naming_one_job(self, ssh):
+        assert submit_workflow.scancel_via_ssh(self.ENV, "4242") == {"cancelled": "4242"}
+        assert ssh == [["ssh", "-n", "-o", "BatchMode=yes", "u@h.example.edu", "bash -lc 'echo; scancel 4242'"]]
+
+    @pytest.mark.integration
+    @pytest.mark.parametrize("bad", ["4242; rm -rf /", "", "42_1", "4242 4243", "-u", "$(id)", None, 4242])
+    def test_an_id_that_is_not_the_digits_sbatch_returns_never_reaches_ssh(self, ssh, bad):
+        out = submit_workflow.scancel_via_ssh(self.ENV, bad)
+        assert (out["outcome"], out["code"]) == ("refused", "submit.scancel_bad_job_id"), out
+        assert ssh == []
