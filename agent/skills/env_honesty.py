@@ -117,6 +117,53 @@ def _top_level(ex: str) -> str:
     while prev != ex:
         prev, ex = ex, _NESTED_SPAN.sub(" ", ex)
     return ex
+
+
+def _first_joint(ex: str) -> Optional[tuple[str, int]]:
+    """The first top-level operator that joins two commands in `ex` (`&&`, `||`, `;`, `|`)
+    and the position after it; None when `ex` is one command. A redirect (`2>&1`, `>|`)
+    joins nothing."""
+    quote, depth, i = "", 0, 0
+    while i < len(ex):
+        ch = ex[i]
+        if quote:
+            if ch == "\\" and quote == '"':
+                i += 1
+            elif ch == quote:
+                quote = ""
+        elif ch == "\\":
+            i += 1
+        elif ch in "'\"":
+            quote = ch
+        elif ch in "({":
+            depth += 1
+        elif ch in ")}":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            if ex[i:i + 2] in ("&&", "||"):
+                return ex[i:i + 2], i + 2
+            if ch in ";\n":
+                return ";", i + 1
+            if ch == "|" and ex[i - 1:i] != ">":
+                return "|", i + 1
+        i += 1
+    return None
+
+
+def _past_echoes(ex: str) -> str:
+    """`ex` from its first command that is not an `echo` or `printf` handing on to the next
+    one (`&&`, `;`, a pipe): what is left once the lines that only write a small input are
+    set aside. An echo on the left of `||` is not set aside: when it succeeds, nothing after
+    it runs."""
+    rest = ex.strip()
+    while _BARE_ECHO.match(rest):
+        joint = _first_joint(rest)
+        if joint is None or joint[0] == "||":
+            break
+        rest = rest[joint[1]:].strip()
+    return rest
+
+
 # probe verbs that prove SOMETHING even when no tool token is known (e.g. an
 # authored file's `test -f {path}`), so the shape rule has a positive anchor.
 _PROBE_HINTS = ("command -v", "which ", "--version", "-version", "version",
@@ -486,7 +533,12 @@ def evidence_shape_violation(evidence: str, tool: str = "",
                 f"(build_env_from_authors_recipe with a patch, or a Dockerfile layer) and freeze that; "
                 f"if the tool cannot run on this host as shipped (an x86-only stack under emulation), "
                 f"say so — the proof belongs to the locus that can run it")
-    if _PIPED.search(_top_level(ex)) and "pipefail" not in ex:
+    # A pipeline that ENDS in the tool (`printf … | tool -`) exits with the tool's own
+    # status: nothing is laundered, so it is not this shape.
+    _last = _PIPED.split(_top_level(ex))[-1]
+    _last_stage = (_last.split() or ["?"])[0]
+    if (_PIPED.search(_top_level(ex)) and "pipefail" not in ex
+            and not (tool and _references_tool(_command_word_of(_last), tool, aliases))):
         # The FOURTH laundering shape, and the one a careful agent reaches for by
         # accident: a shell pipeline exits with its LAST stage's status, so
         # `exomiser --help | head -20` is rc=0 even in an image with no exomiser
@@ -504,7 +556,6 @@ def evidence_shape_violation(evidence: str, tool: str = "",
         # one that survives both: the redirect order `> file 2>&1` is
         # load-bearing (`2>&1 > file` duplicates stderr to the terminal FIRST
         # and leaves the file empty).
-        _last_stage = (_top_level(ex).rsplit("|", 1)[-1].strip().split() or ["?"])[0]
         return (f"evidence {ev!r} pipes into another command, and a pipeline exits with "
                 f"its LAST stage's status — so the recorded `passed` reports "
                 f"`{_last_stage}`, not the tool. It would pass in an image without the "
@@ -517,7 +568,12 @@ def evidence_shape_violation(evidence: str, tool: str = "",
     if tool and (why := _discards_tool_status(ex, tool, aliases)):
         return why
     if _BARE_ECHO.match(ex) and "$(" not in ex and "`" not in ex:
-        return f"evidence {ev!r} only echoes a string — it never invokes the tool"
+        # `printf … > in.fa && tool in.fa` writes a small input and runs the tool on it: the
+        # rule is about what is left once such lines are set aside, and that must run the tool.
+        rest = _past_echoes(ex)
+        if (_BARE_ECHO.match(rest)
+                or (require_tool_token and evidence_kind(rest, tool, aliases) != EVIDENCE_RAN)):
+            return f"evidence {ev!r} only echoes a string — it never invokes the tool"
     if tool:
         if require_tool_token and not _references_tool(ex, tool, aliases):
             others = [a for a in aliases if a and a != tool]
