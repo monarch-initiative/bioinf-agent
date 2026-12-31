@@ -523,6 +523,7 @@ def _installed_versions_table(recipe: dict, record: dict) -> list[str]:
     src = {
         "requested_tools": record.get("requested_tools") or recipe.get("primary_tools") or [],
         "request_key": record.get("request_key", ""),
+        "version": record.get("version") or "",
         "conda_specs": record.get("conda_specs") or recipe.get("conda_deps") or [],
         "resolved_packages": (record.get("resolved_packages")
                               or recipe.get("resolved_packages") or []),

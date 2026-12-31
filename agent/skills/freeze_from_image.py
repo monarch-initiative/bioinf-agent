@@ -376,7 +376,6 @@ def freeze_from_image(
     platform: str = "linux/amd64",
     build_method: str = "adopt-image",
     dockerfile_source: Optional[dict] = None,
-    request_key: str = "",
     accelerator: Optional[dict] = None,
     gated: bool = False,
     licenses: Optional[list[str]] = None,
@@ -384,6 +383,11 @@ def freeze_from_image(
     evidence_timeout_s: int = EVIDENCE_TIMEOUT_DEFAULT_S,
 ) -> dict[str, Any]:
     """Register an EnvCache entry from an existing `image`, gated by the honesty contract.
+
+    The record's key is the image's own (`freeze.image_request_key`): `image` as given and
+    the platform. `version` is the version that was ASKED FOR of the first tool listed, the
+    one the image is for; the record keeps it and the reports set it beside the version
+    that tool states itself, flagging a difference. It names no record.
 
     `tools`: [{name, evidence}] — each evidence command must RUN the tool in-image and
     exit 0 (this is VALIDATED_IN_IMAGE; the caller owns making it exercise, not import).
@@ -530,9 +534,8 @@ def freeze_from_image(
     # -- assemble the record + run the honesty contract --
     primary = tools[0]["name"]
     version = version or ""
-    rkey = request_key or f"{primary}={version or (digest.split(':')[-1][:12])}|{platform}|none"
+    rkey = _freeze.image_request_key(image, platform)
     mode = "adopt" if build_method == "adopt-image" else "build"
-    from agent.skills import freeze as _freeze
     from agent.skills import locus as _locus
     # The authors' own image is the path most likely to be MULTI-ARCH — publishers
     # push an index, not a per-arch tag — and an index digest names no architecture

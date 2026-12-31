@@ -7,6 +7,8 @@ Two notions of identity (this is the "scale" unlock):
                    for cache LOOKUP: "have we already solved samtools=1.21 on
                    linux-64?" Channels drift, so the same request can resolve
                    differently over time — hence it is only a lookup handle.
+                   An image frozen as it is was asked for by its reference, and
+                   that is its key (`image_request_key`).
 
   content_digest — what was actually GOT: a sha256 over the resolved lock +
                    source commit_shas + binary/artifact sha256s + platform +
@@ -109,6 +111,24 @@ def request_key(tools: list[tuple[str, str]], platform: str, accel: str = "none"
         if canon_lic:
             parts.append("lic:" + hashlib.sha256(canon_lic.encode()).hexdigest()[:12])
     return "|".join(parts)
+
+
+#: How the key of an image frozen as it is opens. A request for packages never has
+#: such a key: its key opens with a package's name, and no package's name holds a colon.
+IMAGE_KEY = "image:"
+
+
+def image_request_key(image: str, platform: str) -> str:
+    """The key of an image frozen AS IT IS (the authors' published image, or one built
+    here from their Dockerfile): the image that was asked for, and the platform.
+
+    Nothing the caller says ABOUT the image is in it: not a tool's name, not a version.
+    A key made of those (`samtools=1.19|…` for an image typed as 1.19 that holds 1.21)
+    is the key of an install that asks for that package at that version: that install
+    would be answered with this image, and freezing the image would replace the record
+    of an environment frozen from the package. Freezing the same image again replaces
+    its own record and no other."""
+    return f"{IMAGE_KEY}{image}|{canon_platform(platform)}|none"
 
 
 def install_record_digest(draft: Optional[dict]) -> str:

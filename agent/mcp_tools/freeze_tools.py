@@ -72,8 +72,8 @@ def _validate_tools_in_image(image: str, platform: str, tools: list,
     the tool instead of being taken on the registry's word.
 
     Extracted rather than routed through freeze_from_image on purpose: that function
-    computes its own request_key from tools[0] (dropping the policy facets this key folds
-    in), writes no hpc_delivery, and records no validation_locus — reusing it would
+    keys its record by the image (not by this request, with the policy facets its key
+    folds in), writes no hpc_delivery, and records no validation_locus — reusing it would
     quietly regress the adopt record's shape to buy code-sharing.
 
     `evidence` — a caller-authored command per tool. The synthesized probe is a
@@ -1203,7 +1203,14 @@ def freeze_from_image(
     next (it counts as the tool's own command for the evidence, however it is spelled), or
     `inspect_image` to look further. Writes the four Layer-1 deliverables
     (ENV.html, attestation.json, recipe.yaml, recipe.md) rendered PURELY from the verified
-    record. Docker required."""
+    record. Docker required.
+
+    `version` is the version you were ASKED for of the first tool in `tools` (the tool the
+    image is for). The ENV report sets it beside the version that tool states itself and
+    flags a difference. It is a label, never the record's identity: the record's
+    `request_key` is the image as given (`image:<image>|<platform>|none`), so an install
+    that asks for a package by version is never answered with this image, and freezing the
+    same image again replaces this record and no other."""
     _stop = _name_refusal(name) or _image_build_preflight()
     if _stop:
         return _stop
