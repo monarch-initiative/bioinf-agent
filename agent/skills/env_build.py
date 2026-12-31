@@ -110,6 +110,13 @@ class EnvBuild:
                                    "engine_coupled": spec.get("engine_coupled", False)})
         return self
 
+    def add_check(self, tool: str, command: str) -> "EnvBuild":
+        """Add the caller's own check for a tool no install step is named for: a second
+        command another step's install ships. Held to the shape rule and the control
+        image like every verification."""
+        self.verifications.append({"label": tool, "tool": tool, "check": command, "engine_coupled": False})
+        return self
+
     # -- BUILD in the container -------------------------------------------
     def build(self) -> dict[str, Any]:
         # The shape rule reads a string and costs nothing; the build costs minutes. A

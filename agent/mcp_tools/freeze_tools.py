@@ -189,7 +189,8 @@ def _recorded_check_source(draft: object, tool: str, check: str) -> tuple[int, s
 
 def _build_failure(br: dict, draft: object, conda_deps: list, rkey: str, adopt: dict, extra: dict) -> dict:
     """A failed container-native build as the caller must read it. A check the shape rule
-    refuses before the build is a refusal that names where the check was recorded; an image
+    refuses is a refusal that names where the check was recorded, and a requested tool that
+    nothing installs is one that names the installs on record; an image
     that BUILT and failed only its in-image evidence is an evidence failure, named as one
     with every contract violation in `error`; a failure inside the build keeps its stage and
     carries, for the two failures an agent keeps walking into, the change that ends them."""
@@ -209,6 +210,11 @@ def _build_failure(br: dict, draft: object, conda_deps: list, rkey: str, adopt: 
                        request_key=rkey, tool=tool, check=check, recorded_by=source,
                        error=str(br.get("error") or ""), remedy=remedy,
                        adopt_attempt=adopt, build=_build_for_return(br), **extra)
+    if br.get("code") == "build.tool_not_installed":
+        return refused("freeze.tool_not_installed", success=False, stage="route", request_key=rkey,
+                       tools=br.get("tools") or [], installed=br.get("installed") or [],
+                       error=str(br.get("error") or ""), remedy=str(br.get("remedy") or ""),
+                       adopt_attempt=adopt, **extra)
     violations = [v for v in (br.get("honesty_violations") or []) if isinstance(v, dict)]
     if br.get("image_digest") and violations:
         return broke("freeze.evidence_failed", success=False, stage="evidence", request_key=rkey,
