@@ -52,6 +52,14 @@ def _env_ssh() -> dict:
     return {"name": "hpc", "type": "ssh", "host": "hpc.example.edu", "user": "user1"}
 
 
+@pytest.fixture(autouse=True)
+def no_wait_between_polls(monkeypatch):
+    """A status poll that goes unanswered is asked again after a pause, and many tests
+    here leave a task's end unseen that way: none waits the pause out. A test with a
+    clock of its own sets its sleep over this one."""
+    monkeypatch.setattr(transfer_providers.time, "sleep", lambda s: None)
+
+
 def _fake_ssh_and_scp(calls: list, *, corrupt: bool = False, fail_scp: bool = False):
     """ssh runs its remote command through bash here; scp copies with `user@host:`
     stripped. `corrupt` flips the copy's bytes; `fail_scp` writes half the file and
@@ -309,6 +317,64 @@ class TestLocalCopy:
         assert missing["code"] == "transfer.access_config_missing", missing
 
 
+class TestADownloadsSourceIsLookedAtFirst:
+    """A source that is not there is refused before anything is sent, on either wire.
+    Globus accepts a task for one and tries it again for a day: on a cluster, a mistyped
+    file name held the call for its whole nine-minute wait, and its local path after."""
+
+    @pytest.mark.integration
+    def test_globus_sends_nothing_for_a_source_that_is_not_there(self, tmp_path, monkeypatch):
+        calls: list = []
+
+        def fake_run(argv, *a, **kw):
+            calls.append(argv)
+            return MagicMock(returncode=0, stderr="", stdout=json.dumps({"code": "NotFound"}))
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        local = tmp_path / "back.tsv"
+        access = _globus_access(tmp_path)
+        out = transfer.download("demo_project", "hpc", "/w/scratch/demo_project/results/nope.tsv", str(local),
+                                access_path=str(access))
+        assert (out["outcome"], out["code"]) == ("refused", "transfer.remote_missing"), out
+        assert out["error"] == ("nothing is at '/w/scratch/demo_project/results/nope.tsv' on 'hpc', "
+                                "so nothing was sent")
+        assert [c[:3] for c in calls] == [["globus", "stat", f"{_REMOTE_EP}:/w/scratch/demo_project/results/nope.tsv"]]
+        assert not local.exists() and not (tmp_path / ".back.tsv.partial").exists()
+        assert json.loads(Path(out["manifest"]).read_text())["outcome"] == "refused"
+        from agent.skills import compute_access
+        assert transfer.pending_download(str(local), compute_access.load_access(access)) is None, \
+            "nothing holds the path: the corrected download goes"
+
+    @pytest.mark.integration
+    def test_a_look_that_fails_is_read_as_neither_there_nor_absent(self, tmp_path, monkeypatch):
+        calls: list = []
+
+        def fake_run(argv, *a, **kw):
+            calls.append(argv)
+            return MagicMock(returncode=1, stdout="", stderr=json.dumps({
+                "authorization_parameters": {"session_required_single_domain": ["example.edu"]},
+                "code": "EndpointPermissionDenied", "message": "Session reauthentication required"}))
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        out = transfer.download("demo_project", "hpc", "/w/scratch/demo_project/out.bam", str(tmp_path / "out.bam"),
+                                access_path=str(_globus_access(tmp_path)))
+        assert (out["outcome"], out["code"]) == ("broke", "transfer.remote_exists_check_failed"), out
+        assert out["error"].startswith("The endpoint requires a recent login with your example.edu identity")
+        assert [c[:2] for c in calls] == [["globus", "stat"]], "nothing was submitted"
+
+    @pytest.mark.integration
+    def test_scp_sends_nothing_for_a_source_that_is_not_there(self, tmp_path, monkeypatch):
+        calls: list = []
+        monkeypatch.setattr(subprocess, "run", _fake_ssh_and_scp(calls))
+        far = tmp_path / "far"
+        (far / "demo_project").mkdir(parents=True)
+        access = _two_env_access(tmp_path, hpc_wire="scp", scratch=str(far))
+        local = tmp_path / "back.tsv"
+        out = transfer.download("demo_project", "hpc", str(far / "demo_project" / "nope.tsv"), str(local),
+                                access_path=str(access))
+        assert (out["outcome"], out["code"]) == ("refused", "transfer.remote_missing"), out
+        assert [c[0] for c in calls] == ["ssh"], "one look, and no copy"
+        assert not local.exists()
+
+
 def _globus_access(tmp_path: Path, *, wire: str = "globus") -> Path:
     p = tmp_path / "projects_access.yaml"
     zone = {"permissions": ["file_name_only", "upload", "download", "exec"]}
@@ -373,6 +439,8 @@ def _globus_download(calls: list, state: dict):
     file) and whose status query fails until `state["show"]` says how the task ended."""
     def fake_run(argv, *a, **kw):
         calls.append(argv)
+        if argv[:2] == ["globus", "stat"]:              # the source, looked at before anything is sent
+            return MagicMock(returncode=0, stderr="", stdout=json.dumps({"name": "x", "type": "file"}))
         if argv[:2] == ["globus", "transfer"]:
             dst = Path(argv[3].split(":", 1)[1])
             if state.get("tree"):
@@ -437,6 +505,30 @@ class TestGlobus:
         assert (out["outcome"], out["code"]) == ("loop", "transfer.globus_sync_wait_exceeded"), out
         assert ("Globus reports this machine's endpoint as GC_NOT_CONNECTED: the task moves again once "
                 "Globus Connect Personal is running here.") in out["error"]
+
+    @pytest.mark.integration
+    @pytest.mark.parametrize("nice, said", [("ENDPOINT_ERROR", True), ("OK", False), ("Queued", False), (None, False)])
+    def test_past_the_wait_cap_a_state_globus_reports_as_not_ok_is_named(self, tmp_path, monkeypatch, nice, said):
+        clock = {"t": 0.0}
+        monkeypatch.setattr(transfer_providers.time, "perf_counter", lambda: clock["t"])
+        monkeypatch.setattr(transfer_providers.time, "sleep",
+                            lambda s: clock.__setitem__("t", clock["t"] + s))
+
+        def fake_run(argv, *a, **kw):
+            if argv[:2] == ["globus", "endpoint"]:
+                return MagicMock(returncode=0, stderr="", stdout=json.dumps({"gcp_connected": True}))
+            if argv[:2] == ["globus", "transfer"]:
+                return MagicMock(returncode=0, stderr="", stdout=json.dumps({"task_id": _TASK_ID}))
+            return MagicMock(returncode=0, stderr="", stdout=json.dumps({"status": "ACTIVE", "nice_status": nice}))
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        src = tmp_path / "x.txt"
+        src.write_text("hi")
+        out = transfer_providers.GlobusProvider(_GLOBUS).upload_one(
+            env=_env_ssh(), local_path=src, abs_remote_path="/w/u/x.txt", local_sha256="0" * 64, timeout=600)
+        assert (out["outcome"], out["code"]) == ("loop", "transfer.globus_sync_wait_exceeded"), out
+        assert ("Globus reports the task's state as ENDPOINT_ERROR: it may not move until that is put right."
+                in out["error"]) is said
+        assert "Globus reports" not in out["error"] or said
 
     @pytest.mark.integration
     def test_past_the_wait_cap_the_receipt_says_still_running_and_the_status_call_finishes_it(
@@ -973,8 +1065,9 @@ class TestGlobus:
         local = tmp_path / "out.bam"
 
         def globus(argv, *a, **kw):
-            if argv[:2] == ["globus", "stat"]:
-                return MagicMock(returncode=0, stderr="", stdout=json.dumps({"code": "NotFound"}))
+            if argv[:2] == ["globus", "stat"]:          # an upload's destination is free, a download's source there
+                return MagicMock(returncode=0, stderr="", stdout=json.dumps(
+                    {"name": "x", "type": "file"} if direction == "download" else {"code": "NotFound"}))
             if argv[:2] == ["globus", "transfer"]:
                 if direction == "download":
                     Path(argv[3].split(":", 1)[1]).write_bytes(b"BAM\x01" * 8)

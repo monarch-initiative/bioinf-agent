@@ -1092,6 +1092,23 @@ def _do_transfer(*, direction: str,
                         f"remote_abs_path or remove the existing file."),
                         manifest=str(mpath))
 
+        # A download's source gets the same look, through the provider. Nothing there is
+        # a REFUSAL before anything is sent: Globus accepts a task for a path that does
+        # not exist and tries it again and again, for a day.
+        if direction == "download" and env_type != "local":
+            ec = provider.remote_exists(env=env, abs_remote_path=normed_remote, timeout=timeout)
+            if "error" in ec:
+                mpath = _journal(result="error", zone=zone, transport=transport_name, error_msg=ec["error"])
+                return broke("transfer.remote_exists_check_failed", **ec, manifest=str(mpath))
+            if not ec["exists"]:
+                mpath = _journal(result="refused", zone=zone, transport=transport_name,
+                                 error_msg="nothing is at the source path")
+                return refused("transfer.remote_missing",
+                               error=f"nothing is at {normed_remote!r} on {compute_env_name!r}, so nothing was sent",
+                               remedy="check the path: snapshot_project(project_name, path=<its directory>) "
+                                      "lists what is there",
+                               manifest=str(mpath))
+
         # 6) Ensure the destination parent dir exists. Provider-routed:
         # ssh `mkdir -p` for scp, a no-op for Globus (the Transfer
         # service auto-creates the destination tree).

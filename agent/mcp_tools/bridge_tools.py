@@ -157,6 +157,9 @@ def download(project_name: str,
     the same `local_path`, from any env, sends nothing and returns
     `in_flight` with the call that resolves it. A file that appears at
     `local_path` while the download runs is never replaced (`local_exists`).
+    A `remote_abs_path` that is not there is refused before anything is sent
+    (`remote_missing`); a file that goes missing while a Globus task runs
+    ends the task after two minutes (`globus_source_missing`).
     Symmetric to `upload`: same zone routing (auto-classified by where
     remote_abs_path falls), same auth (the matched zone must declare
     `download` in its permissions; `upload` alone does NOT satisfy

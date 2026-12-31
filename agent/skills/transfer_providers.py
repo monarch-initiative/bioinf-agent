@@ -562,6 +562,15 @@ class GlobusProvider(TransferProvider):
     # it we return globus_sync_wait_exceeded WITH the task_id; the transfer is
     # still running server-side and globus_task_status resolves it.
     _SYNC_WAIT_S_DEFAULT = 540
+    #: Polls in a row that may go unanswered (the CLI timed out, the connection dropped)
+    #: before a wait gives its task up as unobserved.
+    _POLL_MISSES = 3
+    #: Polls in a row that may report a file of the task as not found before the wait
+    #: cancels it: two minutes. Globus tries such a file again for a day (measured: after
+    #: 3 s, 36 s, 85 s, then minutes apart), and a file another node wrote a moment ago
+    #: can read as missing for a minute where the endpoint looks, so the first reports
+    #: are not yet the answer.
+    _MISSING_POLLS = 12
 
     def __init__(self, globus_block: dict):
         # Validated at config-load time, so these four keys are guaranteed
@@ -754,14 +763,21 @@ class GlobusProvider(TransferProvider):
         wait_cap = timeout if detached() else min(timeout, self._SYNC_WAIT_S_DEFAULT)
         wait_started = time.perf_counter()
         last_status = None
+        unanswered = missing = 0
         while True:
             status = self._task_show(task_id, timeout=self._SUBMIT_TIMEOUT_S)
             if "error" in status:
+                unanswered += 1
+                if (unanswered < self._POLL_MISSES and status.get("code") != "transfer.globus_show_cli_missing"
+                        and (time.perf_counter() - wait_started) <= wait_cap):
+                    time.sleep(self._POLL_INTERVAL_S)
+                    continue
                 fields = {k: v for k, v in status.items() if k not in ("outcome", "code", "error")}
                 return loop("transfer.globus_task_unobserved", **fields, task_id=task_id, error=(
                     f"{status['error']}. Globus task {task_id} was submitted and its end was "
                     f"not observed: globus_task_status with task_id '{task_id}' says how it "
                     f"ended; do not re-run the transfer before it does."))
+            unanswered = 0
             last_status = status
             # PERMISSION_DENIED while ACTIVE — task will hang indefinitely
             # (Globus keeps retrying the doomed operation). Classify the
@@ -785,11 +801,22 @@ class GlobusProvider(TransferProvider):
                     task_id= task_id,
                     hint=    "globus credential / activation expired",
                 ), task_id)
+            nice = str(status.get("nice_status") or "").upper()
+            # A file of the task that is not there: Globus would try it again for a day.
+            missing = missing + 1 if nice == "FILE_NOT_FOUND" else 0
+            if missing >= self._MISSING_POLLS:
+                return self._stopped(broke("transfer.globus_source_missing",
+                    error=(f"Globus task {task_id} reported FILE_NOT_FOUND on {missing} polls in a row: "
+                           f"{src_path}, or a file under it, is not there (or went away while the task "
+                           f"ran), and Globus would go on trying it for a day."),
+                    provider=self.name, task_id=task_id,
+                    hint="the source is not there: check the path"), task_id)
             if (time.perf_counter() - wait_started) > wait_cap:
-                nice = str(status.get("nice_status") or "").upper()
                 waiting_on = (f"Globus reports this machine's endpoint as {nice}: the task moves again "
                               f"once Globus Connect Personal is running here. "
-                              if nice in ("GC_NOT_CONNECTED", "GC_PAUSED") else "")
+                              if nice in ("GC_NOT_CONNECTED", "GC_PAUSED") else
+                              f"Globus reports the task's state as {nice}: it may not move until that is "
+                              f"put right. " if nice not in ("", "OK", "QUEUED") else "")
                 return loop("transfer.globus_sync_wait_exceeded",
                     error=
                         f"Globus task {task_id} did not reach a terminal "
