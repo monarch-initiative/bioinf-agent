@@ -125,25 +125,28 @@ consciously waived — scope calls are the user's.
 
 ### The written pipeline: what it gives up, and what is open
 
-Recorded 2026-12-28, the entries on a failed sample rewritten 2026-12-29, the stand-in
-rehearsal and the entry on a task that never started added 2026-12-30.
+Recorded 2026-12-28, the entries on a failed sample rewritten 2026-12-29, the entry on a
+task that never started and the first runs on a real cluster added 2026-12-30.
 `build_pipeline` (a pipeline written as a description, generated, and proven by running
 it) replaced the recorded-run design. These are the things that design did and this one
 does not, the limits of a proof run on a cluster, and the limits of a run. Each says
 what is true today so a later block starts from it; where one is a ruling it says so.
 
-- **Nothing of the written pipeline has run on a real cluster yet.** A proof there
-  (`prove_on_cluster=True`) is tested against a faked cluster: the launch, the wait, the
-  records pulled back, the results listing, and the literal text of every ssh command it
-  sends. A production launch of a generated directory and the status read of its run are
-  tested the same way. On 2026-12-30 the whole path (images staged, a reference fetched
+- **The written pipeline has run on one real cluster, at three rows.** On 2026-12-30 the
+  whole path passed there, over the Globus wire: two images staged, a reference fetched
   and indexed on a compute node, reads uploaded, the proof, a production launch with a
-  failing row, the corrected relaunch, the results pulled back) passed on a local
-  stand-in: one container with a real SLURM and its accounting, Apptainer 1.5.0,
-  Nextflow 25.04.7 and Lmod, reached over ssh and the scp wire. That is not a cluster:
-  Globus, a shared filesystem between nodes, a home directory compute nodes cannot
-  write, memory limits that are enforced and a queue that makes a job wait were no part
-  of it. The first real runs are still to come; drop this entry when they have passed.
+  failing row (that sample failed with the aligner's own words and the others ran to the
+  end), the corrected relaunch (what had finished was reused), a first launch into a
+  directory that already held a file, a stage that runs its script by name, a task the
+  scheduler refused (the run ended in order, the scheduler's words in the answer), and
+  the results pulled back and compared. Not yet run there: more than three rows, a
+  queue that makes a job wait, a task killed for memory or for time, a node failure, a
+  GPU stage, an upload over 5 GiB, and the scp wire. The path was rehearsed first on a
+  local stand-in (one container with a real SLURM and its accounting, Apptainer,
+  Nextflow and Lmod, kept in no repository), which showed the refused task that left a
+  run waiting; the cluster showed what a stand-in cannot: a login node that does not
+  yet see the files a transfer wrote a moment ago, and a Globus task that tries a path
+  that is not there for a day.
 - **One stage cannot be run on a cluster by itself.** `run_command` tries one command
   line in a frozen image on this machine only. On a cluster the unit is the whole
   pipeline (`build_pipeline(…, prove_on_cluster=True)`), or one data-preparing command
