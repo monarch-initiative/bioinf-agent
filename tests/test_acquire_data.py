@@ -10,6 +10,10 @@ Covers:
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -74,6 +78,47 @@ class TestRenderDownloadScript:
             extract=True, slurm_v=_slurm_v(), email="")
         # a .vcf.gz is not an archive we unpack; no tar/unzip
         assert "tar -x" not in s and "unzip" not in s
+
+
+class TestTheDownloadJobItself:
+    """The job script run through bash as a compute node runs it, `wget` a script that
+    serves fixed bytes or fails as an HTTP error does."""
+
+    def _run(self, tmp_path, *, serves, **kw):
+        acq = tmp_path / "acq"
+        acq.mkdir(parents=True)
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        body = (f"printf '%s' {serves!r} > \"$3\"" if serves is not None
+                else "echo 'ERROR 404: Not Found.' >&2; exit 8")
+        (bin_dir / "wget").write_text(f"#!/bin/bash\n{body}\n")      # wget -c -O <dest> <url>
+        (bin_dir / "wget").chmod(0o755)
+        script = acquire_data.render_download_script(extract=False, slurm_v=_slurm_v(), email="", **kw)
+        done = subprocess.run(["bash", "-c", script], capture_output=True, text=True, cwd=acq,
+                              env={"PATH": f"{bin_dir}:/usr/bin:/bin", "SLURM_SUBMIT_DIR": str(acq)})
+        return acq, done
+
+    def test_a_finished_download_has_its_source_record_beside_it_as_a_local_one_has(self, tmp_path):
+        said = "GENCODE 47, chr22; it's the 'primary' set"
+        acq, done = self._run(tmp_path, serves="chr22 gene", name="chr22_gtf", url="https://example.org/a/chr22.gtf",
+                              dest_filename="chr22.gtf", version="47", description=said)
+        assert done.returncode == 0, done.stderr
+        assert (acq / "chr22.gtf.source.sha256").read_text().strip() == hashlib.sha256(b"chr22 gene").hexdigest()
+        record = json.loads((acq / f"chr22.gtf{acquire_data.SOURCE_RECORD_SUFFIX}").read_text())
+        assert record == {"name": "chr22_gtf", "version": "47", "url": "https://example.org/a/chr22.gtf", "description": said}
+        assert (acq / acquire_data.acquired_marker("chr22_gtf")).is_file()
+        from agent.mcp_tools import data_tools
+        assert data_tools.SOURCE_RECORD_SUFFIX == acquire_data.SOURCE_RECORD_SUFFIX == ".source.json"
+
+    def test_a_version_nobody_gave_is_unknown_and_a_failed_download_leaves_no_record(self, tmp_path):
+        acq, done = self._run(tmp_path / "a", serves="x", name="db", url="https://example.org/f.dat", dest_filename="f.dat")
+        assert done.returncode == 0, done.stderr
+        record = json.loads((acq / "f.dat.source.json").read_text())
+        assert record["version"] == "unknown" and record["description"] is None
+        acq, done = self._run(tmp_path / "b", serves=None, name="db", url="https://example.org/f.dat",
+                              dest_filename="f.dat", version="1")
+        assert done.returncode != 0
+        assert sorted(os.listdir(acq)) == [], "no record, no sidecar, no marker"
 
 
 class TestAcquireToClusterRefusals:

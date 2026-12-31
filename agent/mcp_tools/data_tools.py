@@ -10,7 +10,6 @@ pipelines.
 """
 from __future__ import annotations
 
-import json
 import shlex
 import time
 from pathlib import Path
@@ -21,9 +20,8 @@ from agent import mcp_server as _ms
 from agent.mcp_server import mcp  # FastMCP app, never monkeypatched
 from agent.skills import tool_surface as _tool_surface
 from agent.skills import workspace as _workspace
+from agent.skills.acquire_data import SOURCE_RECORD_SUFFIX, source_record_line
 from agent.skills.outcomes import proven, refused
-#: Beside a downloaded reference: `{name, version, url, description}` as the download was asked for.
-SOURCE_RECORD_SUFFIX = ".source.json"
 
 # The archives download_reference_database unpacks when `extract` is set.
 _ARCHIVE_SUFFIXES = (".tar.gz", ".tgz", ".tar", ".zip")
@@ -58,7 +56,9 @@ def download_reference_database(
     (must stay under common_data). `slurm` is the per-job resource request
     ({time,mem,cpus,...}; defaults to a generous 1-day walltime). Submit-and-
     document: returns the job_id immediately (a gnomAD/VEP-cache download runs for
-    hours) + writes a findable manifest. Poll with cluster_job_status.
+    hours) + writes a findable manifest. Poll with cluster_job_status. The job
+    writes the same two records beside the file there (`<file>.source.sha256`,
+    `<file>.source.json`), the second only once it has finished.
     `local_path` is ignored in this mode.
 
     extract=True: if `url` ends in .zip / .tar.gz / .tar, unpack in place.
@@ -149,9 +149,7 @@ def download_reference_database(
             f"&& {_hash_into_sidecar(str(target))}"
         )
 
-    source = json.dumps({"name": name, "version": version or "unknown", "url": url,
-                         "description": description or None}, sort_keys=True)
-    cmd += f" && printf '%s\\n' {q(source)} > {q(str(target) + SOURCE_RECORD_SUFFIX)}"
+    cmd += " && " + source_record_line(str(target), name=name, url=url, version=version, description=description)
 
     job = _ms._job_manager.start(cmd, job_id=f"refdb_{name}_{int(time.time())}",
                                  tool="download_reference_database")

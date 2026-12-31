@@ -26,6 +26,7 @@ just picks up where it left off.
 """
 from __future__ import annotations
 
+import json
 import re
 import shlex
 import subprocess
@@ -138,6 +139,20 @@ def _send(env: dict, compute_env: str, src: Path, acq_dir: str, access_path: Opt
 # The simple SLURM download-script renderer
 # ---------------------------------------------------------------------------
 
+#: Beside a downloaded reference: `{name, version, url, description}` as the download was asked for.
+SOURCE_RECORD_SUFFIX = ".source.json"
+
+
+def source_record_line(path: str, *, name: str, url: str, version: str = "", description: str = "") -> str:
+    """The shell line that writes a download's source record beside `path`: where the
+    bytes came from, as the download was asked for (a version nobody gave is `unknown`).
+    It is the last link of a download, on this machine and in a cluster's job script
+    alike, so the record is there only for a download that finished."""
+    source = json.dumps({"name": name, "version": version or "unknown", "url": url,
+                         "description": description or None}, sort_keys=True)
+    return f"printf '%s\\n' {shlex.quote(source)} > {shlex.quote(path + SOURCE_RECORD_SUFFIX)}"
+
+
 def acquired_marker(name: str) -> str:
     """The file an acquisition job writes in its directory as its LAST act, and
     only when it succeeded (each run removes it first). A directory that exists
@@ -146,16 +161,19 @@ def acquired_marker(name: str) -> str:
 
 
 def render_download_script(*, name: str, url: str, dest_filename: str,
-                           extract: bool, slurm_v: dict, email: str) -> str:
+                           extract: bool, slurm_v: dict, email: str,
+                           version: str = "", description: str = "") -> str:
     """Render the resumable SLURM download script as a string. Pure: strings in,
     string out (filesystem writes + sbatch live in acquire_to_cluster).
 
     The script cd's into $SLURM_SUBMIT_DIR (the acquisition dir the launcher was
     uploaded into — see the SLURM $0-staging trap handled the same way in
     workflow_render), fetches `url` resumably, writes a `<dest>.source.sha256`
-    sidecar (the reproducibility anchor — the bytes the URL served), and, when
-    `extract`, unpacks a .zip/.tar.gz/.tar in place. Every value is validated by
-    the caller before it reaches here."""
+    sidecar (the reproducibility anchor — the bytes the URL served), when
+    `extract` unpacks a .zip/.tar.gz/.tar in place, and last writes
+    `<dest>.source.json` (`source_record_line`: the name, version and URL, beside
+    the file on the cluster as beside one downloaded to this machine). Every value
+    is validated by the caller before it reaches here."""
     q_url = shlex.quote(url)
     q_dest = shlex.quote(dest_filename)
     sidecar = f"{dest_filename}.source.sha256"
@@ -206,6 +224,7 @@ def render_download_script(*, name: str, url: str, dest_filename: str,
         f"{fetch}"
         f"{hasher}"
         f"{extract_block}"
+        f"{source_record_line(dest_filename, name=name, url=url, version=version, description=description)}\n"
         f"touch {acquired_marker(name)}\n"
         f'echo "acquire_{name}: DONE"\n'
     )
@@ -432,7 +451,8 @@ def acquire_to_cluster(*, name: str, url: str, compute_env: str,
     try:
         script = render_download_script(
             name=name, url=url, dest_filename=dest_filename,
-            extract=extract, slurm_v=slurm_v, email=email)
+            extract=extract, slurm_v=slurm_v, email=email,
+            version=version, description=description)
     except ValueError as e:
         return refused("acquire.render_failed", error=f"script render failed: {e}")
     import tempfile
