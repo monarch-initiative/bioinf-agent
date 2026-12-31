@@ -122,6 +122,13 @@ consciously waived — scope calls are the user's.
 - The accelerator probe's reach: loader-reachable `libcud*.so` layouts (or a
   *bundled-runtime* state for `accelerator`) — the docker-gated half of
   `tests/test_accelerator_probe_reach.py` fails loudly the moment the probe is widened.
+- **Whether a check ran a tool is read from the check's text.** The ENV report's `ran` /
+  `found` label is a reading of the command, not an observation of the run: a command
+  whose first word is another program and whose arguments name the tool reads as a run
+  (`java -version samtools`), and a check an agent writes that ends
+  `… || command -v tool` is taken apart on the build path only (an image adopted as it
+  is runs it whole). The label does not decide whether a record is kept: every
+  agent-written check must also fail in an image without the tool.
 
 ### The written pipeline: what it gives up, and what is open
 
