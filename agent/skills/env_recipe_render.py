@@ -27,6 +27,7 @@ from typing import Optional
 
 from agent.skills import freeze as _freeze
 from agent.skills.env_recipe import AUTHORS_METHODS as _AUTHORS_METHODS, requested_ref
+from agent.skills.local_sif import APPTAINER_BUILDER_IMAGE
 from agent.models.core_data import shipped_binaries as _shipped_binaries
 from agent.models.core_data import tool_identities as _tool_identities
 
@@ -66,8 +67,8 @@ def _local_sif_block(image_tag: str) -> list[str]:
     return _fence([
         f"# convert the docker image to an Apptainer .sif LOCALLY (never on a head node):",
         f"docker save {image_tag} -o env.tar",
-        f"docker run --rm --privileged --platform linux/amd64 -v \"$PWD:/work\" -w /work \\",
-        f"    kaczmarj/apptainer:1.4.4 build --force env.sif docker-archive:/work/env.tar",
+        f"docker run --rm --platform linux/amd64 -v \"$PWD:/work\" -w /work \\",
+        f"    {APPTAINER_BUILDER_IMAGE} build --force env.sif docker-archive:/work/env.tar",
         f"# ship env.sif to the cluster (scp / globus) and run:",
         f"#   apptainer exec --cleanenv env.sif <command>",
     ])
