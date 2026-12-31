@@ -491,7 +491,8 @@ def acquire_to_cluster(*, name: str, url: str, compute_env: str,
         "submitted_at":  datetime.now(timezone.utc).isoformat(),
         "host":          env.get("host"),
         "follow_up": {
-            "poll":  f"cluster_job_status(project, {compute_env!r}, job_id={job_id!r})",
+            "poll":  f"cluster_job_status(project_name=<a project that may use {compute_env}>, "
+                     f"compute_env_name={compute_env!r}, job_id={job_id!r})",
             "then":  "once COMPLETED, the data is at db_path on the cluster",
         },
     }
@@ -697,7 +698,8 @@ def acquire_via_recipe(*, name: str, recipe_local_path: str = "", compute_env: s
         "submitted_at":  datetime.now(timezone.utc).isoformat(),
         "host":          env.get("host"),
         "follow_up": {
-            "poll":  f"cluster_job_status(project, {compute_env!r}, job_id={job_id!r})",
+            "poll":  f"cluster_job_status(project_name=<a project that may use {compute_env}>, "
+                     f"compute_env_name={compute_env!r}, job_id={job_id!r})",
             "then":  "once COMPLETED, a sha256 sidecar is beside each produced file",
         },
     }

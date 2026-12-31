@@ -380,7 +380,7 @@ build_pipeline(
               mapped_reads.tsv                  60 bytes  sha256 ebfb6f8b8d07…
      run      laptop: cd <a copy of <workspace>/pipelines/mapped_reads> && source <checkout>/scripts/activate.sh && nextflow run main.nf -profile local -params-file params.yaml -resume
               cluster: cd <a copy of it on the cluster> && sbatch launcher.sh
-              with_the_agent: run_production_pipeline(project, env, pipeline, run_dir, samplesheet=<your csv>)
+              with_the_agent: run_production_pipeline(project_name, compute_env_name, pipeline, run_dir, samplesheet=<your csv>)
 ```
 
 **What is on disk** under `<workspace>/pipelines/mapped_reads/`, readable and runnable without the agent (the generated workflow: [examples/mapped_reads/captured/main.nf](examples/mapped_reads/captured/main.nf)):

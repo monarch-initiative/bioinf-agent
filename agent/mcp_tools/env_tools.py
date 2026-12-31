@@ -618,7 +618,7 @@ def synth_build(
         return refused("install.synth_no_draft", success=False, stage="draft",
                        error="synth_build records the install into a draft and no pipeline_id was given: "
                              "nothing would be recorded, and the next freeze would solve the tool's name as "
-                             "a conda package. Open the draft with start_pipeline(name) and pass its pipeline_id.")
+                             "a conda package. Open the draft with start_pipeline(pipeline_name, description) and pass its pipeline_id.")
     offending = _ms._synth.package_manager_lines(list(commands))
     if offending:
         managers = ", ".join(sorted({o["manager"] for o in offending}))
