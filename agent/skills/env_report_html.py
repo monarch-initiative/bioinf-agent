@@ -338,6 +338,10 @@ def _evidence_cell(v: dict, tool: str) -> str:
         bits.append('<span class="badge ok">✓</span> ' + _e(_KIND_WORDS.get(k, k)))
         if k == EVIDENCE_FOUND:
             bits.append('<span class="muted">· not exercised</span>')
+        tried = v.get("not_run")
+        if isinstance(tried, dict) and tried.get("check"):
+            bits.append(f'<span class="muted">· it did not pass <code>{_e(tried["check"])}</code> '
+                        f'(exit {_e(tried.get("rc"))})</span>')
     else:
         rc = v.get("rc")
         bits.append('<span class="badge bad">✗</span> failed'

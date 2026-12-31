@@ -382,6 +382,38 @@ _CRASH_SIGNATURE = re.compile(
 _TIMED_OUT = re.compile(r"timed out after \d+\s*s|command timed out", re.I)
 TIMEOUT_RC = 124
 
+#: A PATH lookup of one name, with nothing after it but its own output thrown away.
+_LOOKUP_ENDING = re.compile(
+    r"(?:command\s+-v|which|type|hash)\s+(?:'[^']*'|[\w./+-]+)(?:\s*(?:\d?>>?\s*/dev/null|2>&1))*")
+
+
+def lookup_ending(check: str) -> tuple[str, str]:
+    """`(before, lookup)` for a check that ends by falling back to a PATH lookup
+    (`bwa --help || bwa -h || command -v bwa`): what comes before its last `||`, and the
+    lookup. `("", "")` for any other check.
+
+    Read as one command such a check names the tool as a command word, so it reads as a
+    run, yet it passes when the tool only sits on PATH. Whoever runs it runs `before`
+    first, asks the lookup only when `lookup_may_answer`, and records the one that passed."""
+    head, sep, tail = (check or "").rpartition("||")
+    # Nothing follows the lookup, so no quote, `( )` or `{ }` closes after it: this `||`
+    # is at the top of the command.
+    if not sep or not head.strip() or not _LOOKUP_ENDING.fullmatch(tail.strip()):
+        return "", ""
+    return head.strip(), tail.strip()
+
+
+def lookup_may_answer(rc, out: str = "") -> bool:
+    """May a check's ending lookup answer for it, after what comes before it ended `rc`
+    having printed `out`? Only when the tool started and ended by itself (it knows none of
+    the flags tried). Not when the shell could not start it (126, 127: no such program, not
+    executable, its interpreter or loader missing), when a signal killed it (129 to 192),
+    when the check timed out or never ran (124, 125, no status), or when what it printed
+    carries a crash signature (a wrapper that ends 1 after the program it starts was
+    killed): a tool that cannot run is not validated by being on PATH."""
+    return (isinstance(rc, int) and (0 < rc < TIMEOUT_RC or rc > 192)
+            and not _CRASH_SIGNATURE.search(out or ""))
+
 
 
 #: Writes into the image's own tree, or a package install, inside an evidence command. The
