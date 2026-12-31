@@ -485,8 +485,19 @@ def _check_images_cluster(record: PipelineRecord, env: dict, env_name: str, proj
                       remedy=f"build it again so nextflow.config names the current zone: build_pipeline("
                              f"description=<the `description` in {RECORD_PATH}>, compute_env={env_name!r}, "
                              f"overwrite=True)")
-    not_staged = [im for im in images
-                  if not stage_apptainer._remote_sif_exists(env, im["sif_path"], timeout=min(timeout, 120))]
+    not_staged = []
+    for im in images:
+        staged = stage_apptainer._remote_sif_exists(env, im["sif_path"], timeout=min(timeout, 120))
+        if staged is None:
+            # No answer is not "not staged": staging again would build and send an image
+            # that may be there already.
+            raise _Refusal(broke("run_production.input_check_ssh_failed",
+                                 error=f"could not ask {env_name!r} whether {im['sif_path']} is staged: "
+                                       f"the ssh hop gave no answer",
+                                 remedy=f"nothing was launched; check the ssh session to "
+                                        f"{env.get('host', env_name)!r} is open, then launch again"))
+        if not staged:
+            not_staged.append(im)
     if not_staged:
         calls = [f"stage_apptainer_image(project_name={project_name!r}, compute_env_name={env_name!r}, "
                  f"freeze_request_key={im['request_key']!r})" for im in not_staged]

@@ -934,6 +934,22 @@ class TestClusterLaunch:
         assert "stage_apptainer_image(project_name='demo', compute_env_name='hpc', freeze_request_key=" in r["remedy"]
 
     @pytest.mark.integration
+    def test_a_cluster_that_gave_no_answer_is_not_called_unstaged(self, tmp_path, monkeypatch):
+        """The image check's ssh hop gave no answer. "Not staged" would send the reader to
+        build and send an image that may be there already."""
+        from agent.skills import stage_apptainer
+        remote = _Remote(existing={"/work/pipelines", "/data/r1.fq"} | _REFS,
+                         sifs=set(_SIF.values())).install(monkeypatch)
+        monkeypatch.setattr(stage_apptainer, "_remote_sif_exists", lambda env, sif, *, timeout=120: None)
+        _render(tmp_path, compute_env="hpc", sif_paths=_SIF)
+        r = _run_ssh(tmp_path, "rnaseq_counts", "/work/pipelines/run1",
+                     samplesheet=_sheet(tmp_path, ["/data/r1.fq"]))
+        assert (r["outcome"], r["code"]) == ("broke", "run_production.input_check_ssh_failed"), r
+        assert "/work/containers/rnaseq_counts_abc.sif" in r["error"] and "nothing was launched" in r["remedy"]
+        assert "stage_apptainer_image" not in json.dumps(r)
+        assert remote.uploads == [] and remote.sbatch is None
+
+    @pytest.mark.integration
     def test_built_for_a_zone_the_env_does_not_use_says_build_again(self, tmp_path, monkeypatch):
         """The access file moved the env's container zone after the render. Staging writes
         into the NEW zone, so a "stage it" refusal would never be satisfied; the remedy is
