@@ -265,6 +265,10 @@ def inspect_image(*, image: str, command: str, platform: str = "linux/amd64",
 _CONTROL_IMAGE = _CB_BASE_IMAGE
 
 
+#: Exit statuses of a control run that say nothing about the tool.
+_CONTROL_NO_ANSWER = {124: "it timed out", 125: "docker could not run the container"}
+
+
 def _evidence_discriminates(platform: str, evidence: str) -> tuple:
     """Does this evidence command actually distinguish "the tool is here" from "it is not"?
 
@@ -274,8 +278,9 @@ def _evidence_discriminates(platform: str, evidence: str) -> tuple:
       "vacuous"         — it PASSED in the control image too. It would pass anywhere; it
                           proves nothing about what we are shipping.
       "unchecked"       — the control could not be run (no docker / no network / the
-                          control image would not start). NOT a pass: absence of a check
-                          is recorded as absence, never as compliance.
+                          control image would not start), or its run gave no answer (it
+                          timed out, or docker did not start the container). NOT a pass:
+                          absence of a check is recorded as absence, never as compliance.
 
     WHY AN EXPERIMENT AND NOT ANOTHER REGEX. `evidence` on this path is authored by the
     agent, and until now the only defense was `env_honesty.evidence_shape_violation`
@@ -304,6 +309,11 @@ def _evidence_discriminates(platform: str, evidence: str) -> tuple:
                 f"this command also exits 0 in a stock {_CONTROL_IMAGE.split('@')[0]} that "
                 f"does not contain the tool, so passing it in the shipped image proves "
                 f"nothing about the shipped image")
+    if res["rc"] in _CONTROL_NO_ANSWER:
+        # The command did not get to fail for want of the tool: the run was cut off, or
+        # docker never started the container. That is no answer, not a failure.
+        return ("unchecked", f"the control run gave no answer (rc={res['rc']}: "
+                             f"{_CONTROL_NO_ANSWER[res['rc']]}): {res['out'][:160]}")
     return ("discriminating", f"fails in a control image without the tool (rc={res['rc']})")
 
 
