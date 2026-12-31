@@ -107,8 +107,7 @@ def _show_answer(tool: str, res: dict) -> list[str]:
     """What the server answered, cut to what a person reads first."""
     out = [f"  -> {res.get('outcome')} · {res.get('code')}"]
     if tool == "freeze":
-        out += [f"     image    {res.get('image')}",
-                f"     report   {res.get('env_report_html')}"]
+        out += [f"     report   {res.get('env_report_html')}"]
     elif tool == "run_command":
         out += [f"     wrote    {', '.join(f['name'] for f in res.get('files') or []) or 'nothing'}"]
     elif tool == "build_pipeline":

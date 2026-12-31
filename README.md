@@ -345,7 +345,6 @@ freeze(
     tools=["bwa=0.7.18"],
     evidence={"bwa": "bwa > /tmp/bwa.txt 2>&1; rc=$?; test $rc -eq 1 && grep -q 'Version: 0.7.18' /tmp/bwa.txt"})
   -> proven · freeze.built
-     image    quay.io/biocontainers/bwa@sha256:c5d0c7ca366aa58f479e01f50cc99c35b6707c7e6d87fb919e7cd03a21ff4e89
      report   <workspace>/environments/bwa/bwa.ENV.html
 
 freeze(
@@ -353,7 +352,6 @@ freeze(
     tools=["samtools=1.21"],
     evidence={"samtools": "samtools --version"})
   -> proven · freeze.built
-     image    quay.io/biocontainers/samtools@sha256:d1585753f42f3b89a3c64bcb4bf8f5553befd15c1b388d954a8b995e21ecf9a1
      report   <workspace>/environments/samtools/samtools.ENV.html
 
 run_command(
