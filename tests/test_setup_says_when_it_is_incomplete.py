@@ -238,7 +238,9 @@ def test_the_check_does_not_pass_a_corpus_it_could_not_compare(core_data_row, tm
 def _finish_setup(tmp_path: Path, *, data_status: int, check_status: int, docker: bool) -> tuple[int, str, list[str]]:
     """Run setup.sh in a checkout where conda, the runtime env and Nextflow are already
     there. Its interpreter is a stand-in that exits `data_status` for the bootstrap and
-    `check_status` for the systems check. Returns (exit status, output, scripts it ran)."""
+    `check_status` for the systems check, and its `docker` one that answers as a running
+    daemon or as none, ahead of any docker the machine has. Returns (exit status, output,
+    scripts it ran)."""
     repo, tools = tmp_path / "repo", tmp_path / "tools"
     for name in ("setup.sh", "_env.sh", "setup_core_test_data.sh"):
         _script(repo / "scripts" / name, (ROOT / "scripts" / name).read_text())
@@ -252,8 +254,7 @@ esac
 exit 0
 """)
     tools.mkdir()
-    if docker:
-        _script(tools / "docker", "#!/bin/sh\nexit 0\n")
+    _script(tools / "docker", f"#!/bin/sh\nexit {0 if docker else 1}\n")
     done = subprocess.run(["bash", str(repo / "scripts" / "setup.sh")], capture_output=True, text=True, timeout=60,
                           env={"HOME": str(tmp_path / "home"), "PATH": f"{tools}:/usr/bin:/bin"})
     ran = (tmp_path / "ran").read_text().split() if (tmp_path / "ran").exists() else []
