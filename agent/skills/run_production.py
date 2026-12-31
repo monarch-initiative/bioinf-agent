@@ -9,12 +9,18 @@ the run starts the one way a pipeline runs: `sbatch launcher.sh` on an ssh env,
 is documented in a manifest and the call returns; it polls nothing (`cluster_job_status`
 / `check_job` do).
 
-Before anything is copied or launched it checks, AT THE LOCUS: every image the stages run
-in is there (the staged .sif on a cluster, the docker image on a laptop); every path the
-run binds — the shared path parameters and every path cell of the samplesheet — exists;
-and a shared file the pipeline was BUILT with still holds what it held then
-(`data_pins`). A file that changed launches, reported as `degraded`, never as a bare
-success; so does a shared value the proof never ran the pipeline with (`value_check`).
+Every path the run binds — the shared path parameters and every path cell of the
+samplesheet — must lie where projects_access.yaml lets the project read on that env
+(`authorize_inputs`): its part of the agent's scratch, the common-data and pipelines
+zones, or a directory it grants with `exec`. That is asked of the access file alone,
+before any of those paths is looked at.
+
+Before anything is copied or launched it then checks, AT THE LOCUS: every image the
+stages run in is there (the staged .sif on a cluster, the docker image on a laptop);
+every path the run binds exists; and a shared file the pipeline was BUILT with still
+holds what it held then (`data_pins`). A file that changed launches, reported as
+`degraded`, never as a bare success; so does a shared value the proof never ran the
+pipeline with (`value_check`).
 
 A run directory is Nextflow's launch directory, and `-resume` only works from the same
 one. The first launch creates it (on a cluster, as one transfer of the whole directory),
@@ -435,6 +441,57 @@ def _authorize_run_dir(project: dict, env: dict, env_name: str, run_dir: str) ->
         compute_access.check_env_target_capability(project, env_name, _ZONE_TARGET[name](env),
                                                    "run_production_pipeline", zone["auth_target"])
     return name
+
+
+def may_read(project: dict, env: dict, path: str) -> Optional[str]:
+    """None when a run of `project` may read `path` on `env`, or why it may not. A run
+    reads where the project lets a job work (`OPERATION_REQUIRES["pipeline_input"]`):
+    its own part of the agent's scratch, the env's common-data and pipelines zones, and
+    the directories it grants with `exec`. A `..` segment is refused: the path a job
+    opens is the one written, which a link can lead elsewhere than its tidied form."""
+    if ".." in path.split("/"):
+        return f"path {path!r} holds a '..' segment; write the path it names"
+    try:
+        transfer._classify_zone_and_authorize(project=project, env=env, remote_abs_path=path,
+                                              primitive_name="pipeline_input")
+    except compute_access.PermissionDenied as e:
+        return str(e)
+    return None
+
+
+def authorize_inputs(project: dict, env: dict, paths: Collection[str], prefixes: Collection[str] = ()) -> None:
+    """Refuse (`run_production.inputs_not_granted`) a run that binds a path the project
+    may not read on the env (`may_read`). Read off projects_access.yaml alone, so it is
+    asked before anything looks at a path. A prefix names a family of files beside it,
+    so the directory that holds the family is what must be readable: a prefix that is a
+    granted directory's own path would take in that directory's neighbours."""
+    name, env_name = project.get("name", "?"), env.get("name", "?")
+    denied: dict[str, str] = {}
+    for path, where in [*((p, p) for p in paths), *((p, os.path.dirname(p)) for p in prefixes)]:
+        # a `..` anywhere in what was written is refused as written, a prefix's last part included
+        why = may_read(project, env, path if ".." in path.split("/") else where)
+        if why is not None:
+            denied.setdefault(path, why)
+    if not denied:
+        return
+    scratch = (compute_access.get_agent_scratch_target(env) or {}).get("path") or ""
+    roots = [f"{scratch.rstrip('/')}/{name}" if scratch else "",
+             *((get(env) or {}).get("path") or "" for get in (compute_access.get_agent_common_data_target,
+                                                               compute_access.get_agent_pipelines_target)),
+             *(d.get("path") or "" for d in compute_access.get_project_directories(project, env_name))]
+    readable = [r for r in dict.fromkeys(roots) if r and may_read(project, env, r) is None]
+    first = next(iter(denied))
+    raise _refuse("run_production.inputs_not_granted",
+                  f"{len(denied)} path(s) the run would read lie outside what project {name!r} may read on "
+                  f"{env_name!r}: {list(denied)[:5]}" + (f" (+{len(denied) - 5} more)" if len(denied) > 5 else "")
+                  + f". {denied[first]}",
+                  **_first("inputs_not_granted", list(denied)),
+                  **_first("folders", sorted({os.path.dirname(p) for p in denied})),
+                  may_read=readable,
+                  remedy=f"none of these paths was looked at and nothing was launched. Put the data under one "
+                         f"of `may_read` (upload(…) sends it there), or grant its folder: in projects_access.yaml "
+                         f"(./scripts/config.sh), a `directories` entry of project {name!r} with env {env_name!r}, "
+                         f"the folder's path and permissions that include `exec`")
 
 
 # ---------------------------------------------------------------------------
@@ -1232,6 +1289,8 @@ def run_production_pipeline(project_name: str,
         shared, prefixes, files = _bound_paths(record, effective, rows)
         # A prefix names a family of files (<prefix>*), never a file of its own.
         plain = sorted((set(shared.values()) - set(prefixes)) | set(files))
+        # where the project may read, by the access file alone: before any path is looked at
+        authorize_inputs(project, env, plain, prefixes)
 
         # ─── AT THE LOCUS: images, paths, the data pins ─────────────────
         if env_type == "ssh":
@@ -1342,4 +1401,4 @@ def run_production_pipeline(project_name: str,
         return broke("run_production.timeout", error=f"a remote probe timed out after {e.timeout}s")
 
 
-__all__ = ["run_production_pipeline"]
+__all__ = ["authorize_inputs", "may_read", "run_production_pipeline"]

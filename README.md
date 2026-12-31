@@ -124,6 +124,11 @@ Then in the `./scripts/config.sh --web` menu set an ssh compute env with `hpc-ag
   imply each other: `file_name_only` (list what's there), `upload` (put new
   files in), `download` (fetch files out), `exec` (run jobs there). Anything
   not granted is denied, and there is no delete/overwrite grant at all.
+- **Where a pipeline run reads** — only the project's own part of the agent's
+  scratch, the common-data and pipelines zones, and the directories the project
+  grants with `exec`. A samplesheet or a parameter that names a file anywhere
+  else is refused before the launch, on a cluster and on this machine alike: to
+  run on data in another folder, add that folder to the project.
 
 **Before work can be done on your HPC system:** open `ssh hpc-agent` in a separate terminal and login to your external compute resource and leave
 it open. Every bridge call uses that ControlMaster socket in BatchMode. To confirm a

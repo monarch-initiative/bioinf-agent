@@ -100,6 +100,12 @@
 #                     into scratch). Distinct from `upload` — the cluster job
 #                     writes in-place during execution rather than doing
 #                     single-shot pushes.                              (Phase 2)
+#                     It is also where a pipeline run may READ: every path a
+#                     samplesheet or a shared parameter names must lie in a dir
+#                     granted with `exec` (or in the project's part of the
+#                     scratch, the common-data or the pipelines zone). A dir
+#                     granted only to be listed, sent to or fetched from is
+#                     refused as a run's input.
 #
 #   none              explicit deny (the default for any path not listed).
 #

@@ -68,9 +68,9 @@ PERMISSION_GLOSSES = {
                       "says so when truncated",
     "upload":         "put new files into this dir or anywhere under it (never overwrites)",
     "download":       "fetch files from this dir or anywhere under it back to this machine",
-    "exec":           "run jobs that use this dir as their working directory — "
-                      "outputs land in place; this alone does not let the agent "
-                      "list, push or fetch",
+    "exec":           "run jobs that use this dir as their working directory or "
+                      "read their inputs from it — outputs land in place; this "
+                      "alone does not let the agent list, push or fetch",
     "none":           "no access (placeholder — a dir with only this is unreachable)",
 }
 assert set(PERMISSION_GLOSSES) == set(PERMISSIONS), "every token needs a gloss"

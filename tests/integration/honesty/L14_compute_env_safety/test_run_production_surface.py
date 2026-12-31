@@ -76,10 +76,11 @@ def _local_runtime(tmp_path: Path):
 
 def _refs(tmp_path: Path) -> dict:
     """The fixture's shared references live under /data, which this machine must never
-    grow: a local run binds these instead, through the params override."""
-    idx = tmp_path / "idx"; idx.mkdir(exist_ok=True)
+    grow: a local run binds these instead, through the params override. They sit in one
+    folder, `refs/`, which `_local_access` grants the project for a job to read."""
+    idx = tmp_path / "refs" / "idx"; idx.mkdir(parents=True, exist_ok=True)
     (idx / "chr22.1.ht2").write_text("ht2")
-    gtf = tmp_path / "chr22.gtf"
+    gtf = tmp_path / "refs" / "chr22.gtf"
     if not gtf.exists():
         gtf.write_text("chr22\tgene\n")
     return {"hisat2_index": str(idx / "chr22"), "gtf": str(gtf)}
@@ -109,7 +110,9 @@ def _local_access(tmp_path: Path, granted_dir: str, perms=("file_name_only", "up
         "compute_envs": [env],
         "projects": [{"name": "demo", "compute_envs": ["laptop"],
                       "directories": [{"env": "laptop", "path": granted_dir, "permissions": list(perms),
-                                       "description": "x"}]}],
+                                       "description": "x"},
+                                      {"env": "laptop", "path": str(tmp_path / "refs"), "permissions": ["exec"],
+                                       "description": "the references a run reads"}]}],
     })
 
 
@@ -123,7 +126,9 @@ def _ssh_access(tmp_path: Path) -> str:
         "compute_envs": [env],
         "projects": [{"name": "demo", "compute_envs": ["hpc"],
                       "directories": [{"env": "hpc", "path": "/work/demo", "permissions": ["upload", "exec"],
-                                       "description": "x"}]}],
+                                       "description": "x"},
+                                      {"env": "hpc", "path": "/data", "permissions": ["exec"],
+                                       "description": "the data a run reads"}]}],
     })
 
 
@@ -421,6 +426,7 @@ class TestGates:
                 "compute_envs": [{"name": "laptop", "type": "local", "container_upload_target": None}],
                 "projects": [{"name": "demo", "compute_envs": ["laptop"], "directories": [
                     {"env": "laptop", "path": str(d), "permissions": ["upload", "exec"], "description": "x"},
+                    {"env": "laptop", "path": str(tmp_path / "refs"), "permissions": ["exec"], "description": "x"},
                     {"env": "laptop", "path": str(out), "permissions": perms, "description": "x"}]}]})
             run = d / f"run_{perms[0]}"
             r = _run_local(tmp_path, "rnaseq_counts", run, samplesheet=_sheet(tmp_path, [str(fq)]),
@@ -468,9 +474,9 @@ class TestGates:
     def test_a_bound_path_that_is_not_there_refused(self, tmp_path, local_ok):
         _render(tmp_path)
         d = tmp_path / "proj"; d.mkdir()
-        r = _run_local(tmp_path, "rnaseq_counts", d / "run1", samplesheet=_sheet(tmp_path, ["/nowhere/r1.fq"]),
+        r = _run_local(tmp_path, "rnaseq_counts", d / "run1", samplesheet=_sheet(tmp_path, [str(d / "gone.fq")]),
                        access=_local_access(tmp_path, str(d)))
-        assert r["code"] == "run_production.inputs_missing" and "/nowhere/r1.fq" in r["missing_inputs"]
+        assert r["code"] == "run_production.inputs_missing" and str(d / "gone.fq") in r["missing_inputs"]
 
     @pytest.mark.integration
     def test_unknown_and_unsafe_param_overrides_refused(self, tmp_path, local_ok):
@@ -1262,6 +1268,205 @@ class TestClusterLaunch:
 
 
 # ===========================================================================
+# Where a run may read
+# ===========================================================================
+
+_FULL = ["file_name_only", "upload", "download", "exec"]
+#: The fixture pipeline's shared files, placed in the common-data zone of `_zones_access`.
+_IN_COMMON = {"gtf": "/work/common/genes.gtf", "hisat2_index": "/work/common/idx/chr22"}
+
+
+def _zones_access(tmp_path: Path, directories: list[dict]) -> str:
+    """A cluster that declares every zone, a project `demo` granted `directories` there,
+    and a project `other` beside it."""
+    env = {"name": "hpc", "type": "ssh", "host": "h.example.edu", "user": "u",
+           "apptainer_module": "apptainer/1.5.0", "nextflow_module": "nextflow/25.04.7",
+           "container_upload_target": {"path": "/work/containers", "permissions": ["upload"]},
+           "agent_scratch_target": {"path": "/work/scratch", "permissions": _FULL},
+           "agent_common_data_target": {"path": "/work/common", "permissions": _FULL},
+           "agent_pipelines_target": {"path": "/work/pipelines", "permissions": _FULL}}
+    return _write(tmp_path, {
+        "compute_envs": [env],
+        "projects": [{"name": "demo", "compute_envs": ["hpc"],
+                      "directories": [{"env": "hpc", "description": "x", **d} for d in directories]},
+                     {"name": "other", "compute_envs": ["hpc"], "directories": []}]})
+
+
+def _never_asked(monkeypatch, **kw) -> _Remote:
+    """A cluster that fails the test when a launch asks it about an image or an input."""
+    from agent.skills import cluster_jobs, stage_apptainer
+    remote = _Remote(**kw).install(monkeypatch)
+
+    def asked(*a, **k):
+        raise AssertionError("the cluster was asked before the access file said the project may read there")
+    monkeypatch.setattr(cluster_jobs, "remote_paths_exist", asked)
+    monkeypatch.setattr(stage_apptainer, "_remote_sif_exists", asked)
+    for probe in ("_remote_prefixes_exist", "_observe_cluster", "_remote_listings"):
+        monkeypatch.setattr(run_production, probe, asked)
+    return remote
+
+
+class TestWhereARunMayRead:
+    """CHEAT GUARD LEVEL: L14. projects_access.yaml says where a project's work may look.
+    A run reads the paths its samplesheet and its shared parameters name, so each must lie
+    where the project lets a job work: its own part of the agent's scratch, the env's
+    common-data and pipelines zones, or a directory it grants with `exec`. That is asked
+    of the access file alone, before the cluster is asked whether a path is there."""
+
+    @pytest.mark.integration
+    @pytest.mark.parametrize("path, ok", [
+        ("/work/scratch/demo/in/r1.fq", True),
+        ("/work/scratch/demo", True),
+        ("/work/scratch/other/in/r1.fq", False),        # another project's part of the scratch
+        ("/work/scratch/r1.fq", False),
+        ("/work/common/genome.fa", True),
+        ("/work/pipelines/run1/results/x.bam", True),
+        ("/work/containers/tool.sif", False),           # the container zone lets no job work in it
+        ("/proj/data/r1.fq", True),
+        ("/proj/data", True),
+        ("/proj/data/names_only/r1.fq", False),         # the nearest grant decides
+        ("/proj/datasets/r1.fq", False),                # a folder that only starts like a granted one
+        ("/proj/listed/r1.fq", False),                  # listed, sent to and fetched from: not read by a job
+        ("/proj/data/../listed/r1.fq", False),
+        ("/proj/data/sub/../r1.fq", False),             # refused as written, wherever it leads
+        ("/work/common/idx/../genome.fa", False),       # in a zone too
+        ("/elsewhere/r1.fq", False),
+        ("relative/r1.fq", False),
+    ])
+    def test_where_a_job_may_read(self, tmp_path, path, ok):
+        from agent.skills import compute_access
+        access = compute_access.load_access(Path(_zones_access(tmp_path, [
+            {"path": "/proj/data", "permissions": ["exec"]},
+            {"path": "/proj/data/names_only", "permissions": ["file_name_only"]},
+            {"path": "/proj/listed", "permissions": ["file_name_only", "upload", "download"]}])))
+        why = run_production.may_read(compute_access.get_project("demo", access),
+                                      compute_access.get_compute_env("hpc", access), path)
+        assert (why is None) is ok, why
+
+    @pytest.mark.integration
+    def test_a_sheet_path_outside_is_refused_before_the_cluster_is_asked(self, tmp_path, monkeypatch):
+        remote = _never_asked(monkeypatch)
+        _render(tmp_path, compute_env="hpc", sif_paths=_SIF)
+        r = _run_ssh(tmp_path, "rnaseq_counts", "/work/pipelines/run1",
+                     samplesheet=_sheet(tmp_path, ["/data/r1.fq", "/home/someone/r2.fq"]))
+        assert (r["outcome"], r["code"]) == ("refused", "run_production.inputs_not_granted"), r
+        assert r["inputs_not_granted"] == ["/home/someone/r2.fq"] and r["folders"] == ["/home/someone"]
+        assert r["may_read"] == ["/work/pipelines", "/work/demo", "/data"]
+        assert "1 path(s)" in r["error"] and "no matching directory entry" in r["error"]
+        assert all(word in r["remedy"] for word in ("'demo'", "'hpc'", "`exec`", "nothing was launched"))
+        assert remote.uploads == [] and remote.sbatch is None
+
+    @pytest.mark.integration
+    def test_a_shared_file_outside_is_refused_the_same_way(self, tmp_path, monkeypatch):
+        remote = _never_asked(monkeypatch)
+        _render(tmp_path, compute_env="hpc", sif_paths=_SIF)
+        r = _run_ssh(tmp_path, "rnaseq_counts", "/work/pipelines/run1", samplesheet=_sheet(tmp_path, ["/data/r1.fq"]),
+                     params={"gtf": "/home/someone/genes.gtf"})
+        assert r["code"] == "run_production.inputs_not_granted", r
+        assert r["inputs_not_granted"] == ["/home/someone/genes.gtf"] and remote.sbatch is None
+
+    @pytest.mark.integration
+    @pytest.mark.parametrize("perms", [["file_name_only"], ["file_name_only", "upload", "download"]])
+    def test_a_folder_granted_without_exec_is_not_one_a_job_reads(self, tmp_path, monkeypatch, perms):
+        """A folder granted to be listed (an inventory), sent to or fetched from is not
+        thereby one a job may read: the grant says so with `exec`."""
+        _never_asked(monkeypatch)
+        _render(tmp_path, compute_env="hpc", sif_paths=_SIF)
+        r = _run_ssh(tmp_path, "rnaseq_counts", "/work/pipelines/run1", params=_IN_COMMON,
+                     samplesheet=_sheet(tmp_path, ["/inventory/r1.fq"]),
+                     access=_zones_access(tmp_path, [{"path": "/inventory", "permissions": perms}]))
+        assert r["code"] == "run_production.inputs_not_granted" and r["inputs_not_granted"] == ["/inventory/r1.fq"], r
+        assert "requires 'exec'" in r["error"] and "/inventory" not in r["may_read"]
+
+    @pytest.mark.integration
+    def test_the_zones_and_the_projects_own_scratch_are_read_without_a_grant(self, tmp_path, monkeypatch):
+        reads = ["/work/scratch/demo/in/r1.fq", "/work/common/reads/r2.fq", "/work/pipelines/earlier/results/r3.fq"]
+        remote = _Remote(existing={*reads, _IN_COMMON["gtf"]}, sifs=set(_SIF.values())).install(monkeypatch)
+        _render(tmp_path, compute_env="hpc", sif_paths=_SIF)
+        r = _run_ssh(tmp_path, "rnaseq_counts", "/work/pipelines/new/run1", samplesheet=_sheet(tmp_path, reads),
+                     params=_IN_COMMON, access=_zones_access(tmp_path, []))
+        assert (r["outcome"], r["code"]) == ("proven", "run_production.submitted"), r
+        assert remote.sbatch["dir"] == "/work/pipelines/new/run1"
+
+    @pytest.mark.integration
+    def test_another_projects_scratch_is_not_read(self, tmp_path, monkeypatch):
+        _never_asked(monkeypatch)
+        _render(tmp_path, compute_env="hpc", sif_paths=_SIF)
+        r = _run_ssh(tmp_path, "rnaseq_counts", "/work/pipelines/run1", params=_IN_COMMON,
+                     samplesheet=_sheet(tmp_path, ["/work/scratch/other/in/r1.fq"]),
+                     access=_zones_access(tmp_path, []))
+        assert r["code"] == "run_production.inputs_not_granted" and "the project's prefix" in r["error"], r
+        assert r["may_read"] == ["/work/scratch/demo", "/work/common", "/work/pipelines"]
+
+    @pytest.mark.integration
+    def test_a_prefix_is_read_through_the_folder_that_holds_its_family(self, tmp_path, monkeypatch):
+        """A prefix names every file that starts with it. One that is a granted folder's own
+        path would take in the folder's neighbours (`/proj/idx*` is also `/proj/idx_old`)."""
+        ap = _zones_access(tmp_path, [{"path": "/proj/idx", "permissions": ["exec"]}])
+        _Remote(existing={"/data/r1.fq", _IN_COMMON["gtf"]}, sifs=set(_SIF.values())).install(monkeypatch)
+        _render(tmp_path, compute_env="hpc", sif_paths=_SIF)
+        sheet = _sheet(tmp_path, ["/work/common/r1.fq"])
+        inside = _run_ssh(tmp_path, "rnaseq_counts", "/work/pipelines/new/run1", samplesheet=sheet, access=ap,
+                          params={**_IN_COMMON, "hisat2_index": "/proj/idx/chr22"})
+        assert inside["code"] != "run_production.inputs_not_granted", inside
+        _never_asked(monkeypatch)
+        whole = _run_ssh(tmp_path, "rnaseq_counts", "/work/pipelines/run2", samplesheet=sheet, access=ap,
+                         params={**_IN_COMMON, "hisat2_index": "/proj/idx"})
+        assert whole["code"] == "run_production.inputs_not_granted" and whole["inputs_not_granted"] == ["/proj/idx"], whole
+
+    @pytest.mark.integration
+    def test_a_path_with_a_parent_segment_is_refused_as_written(self, tmp_path, monkeypatch):
+        _never_asked(monkeypatch)
+        _render(tmp_path, compute_env="hpc", sif_paths=_SIF)
+        r = _run_ssh(tmp_path, "rnaseq_counts", "/work/pipelines/run1",
+                     samplesheet=_sheet(tmp_path, ["/data/../home/someone/r1.fq", "/data/a/../r2.fq"]),
+                     params={"hisat2_index": "/data/idx/.."})
+        assert r["code"] == "run_production.inputs_not_granted", r
+        assert r["inputs_not_granted"] == ["/data/../home/someone/r1.fq", "/data/a/../r2.fq", "/data/idx/.."]
+        assert "'..'" in r["error"]
+
+    @pytest.mark.integration
+    def test_a_long_sheet_outside_is_one_short_refusal(self, tmp_path, monkeypatch):
+        _never_asked(monkeypatch)
+        _render(tmp_path, compute_env="hpc", sif_paths=_SIF)
+        reads = [f"/home/lab{i % 3}/r{i:02d}.fq" for i in range(60)]
+        r = _run_ssh(tmp_path, "rnaseq_counts", "/work/pipelines/run1", samplesheet=_sheet(tmp_path, reads))
+        assert r["code"] == "run_production.inputs_not_granted", r
+        assert len(r["inputs_not_granted"]) == 50 and r["inputs_not_granted_count"] == 60
+        assert r["folders"] == ["/home/lab0", "/home/lab1", "/home/lab2"] and "folders_count" not in r
+        assert "60 path(s)" in r["error"] and "(+55 more)" in r["error"]
+
+    @pytest.mark.integration
+    def test_a_relaunch_asks_it_of_the_sheet_the_run_directory_holds(self, tmp_path, monkeypatch):
+        pdir = _render(tmp_path, compute_env="hpc", sif_paths=_SIF)
+        texts = {MANIFEST_PATH: (pdir / MANIFEST_PATH).read_text(), "launcher.sh": (pdir / "launcher.sh").read_text(),
+                 "params.yaml": (pdir / "params.yaml").read_text(),
+                 "samples.csv": "sample,reads\nS1,/home/someone/r1.fq\n"}       # written there by hand
+        remote = _never_asked(monkeypatch, run_state={"exists": True, "missing": [], "samplesheet": True,
+                                                      "texts": texts})
+        r = _run_ssh(tmp_path, "rnaseq_counts", "/work/pipelines/run1")
+        assert r["code"] == "run_production.inputs_not_granted" and r["inputs_not_granted"] == ["/home/someone/r1.fq"], r
+        assert remote.writes == {} and remote.sbatch is None
+
+    @pytest.mark.integration
+    def test_on_this_machine_it_is_the_same_rule(self, tmp_path, local_ok):
+        _render(tmp_path)
+        d = tmp_path / "proj"; d.mkdir()
+        outside = tmp_path / "downloads"; outside.mkdir()
+        fq = outside / "r1.fq"; fq.write_text("x")
+        jm = _FakeJobManager()
+        r = _run_local(tmp_path, "rnaseq_counts", d / "run1", samplesheet=_sheet(tmp_path, [str(fq)]),
+                       access=_local_access(tmp_path, str(d)), jm=jm)
+        assert (r["outcome"], r["code"]) == ("refused", "run_production.inputs_not_granted"), r
+        assert r["inputs_not_granted"] == [str(fq)] and r["may_read"] == [str(d), str(tmp_path / "refs")]
+        assert jm.calls == [] and not (d / "run1").exists()
+        # asked before the path is looked for: one that is not there is refused for where it is
+        gone = _run_local(tmp_path, "rnaseq_counts", d / "run1", samplesheet=_sheet(tmp_path, [str(outside / "gone.fq")]),
+                          access=_local_access(tmp_path, str(d)), jm=jm)
+        assert gone["code"] == "run_production.inputs_not_granted", gone
+
+
+# ===========================================================================
 # The data pins
 # ===========================================================================
 
@@ -1272,7 +1477,8 @@ class TestReferencePins:
 
     def _setup(self, tmp_path, *, gtf_text: str, rebind_text: str | None, index: bool = False):
         from agent.models.core_data import listing_for_path
-        gpath = tmp_path / "chr22.gtf"
+        gpath = tmp_path / "refs" / "chr22.gtf"
+        gpath.parent.mkdir(exist_ok=True)
         gpath.write_text(gtf_text)
         anchored = [{"param": "gtf", "path": str(gpath), "kind": "file", "listing": None,
                      "sha256": hashlib.sha256(gtf_text.encode()).hexdigest(), "size_bytes": len(gtf_text)}]
@@ -1332,7 +1538,7 @@ class TestReferencePins:
     @pytest.mark.integration
     def test_an_index_whose_files_changed_launches_degraded(self, tmp_path, local_ok):
         d, fq = self._setup(tmp_path, gtf_text="chr22\tv47\n", rebind_text=None, index=True)
-        (tmp_path / "idx" / "chr22.2.ht2").write_text("another build's file")
+        (tmp_path / "refs" / "idx" / "chr22.2.ht2").write_text("another build's file")
         r = _run_local(tmp_path, "rnaseq_counts", d / "run1", samplesheet=_sheet(tmp_path, [str(fq)]),
                        access=_local_access(tmp_path, str(d)))
         assert (r["outcome"], r["code"]) == ("degraded", "run_production.reference_diverged"), r

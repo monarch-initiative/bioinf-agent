@@ -408,19 +408,24 @@ def _local_inputs(desc: "_desc.PipelineDescription") -> tuple[list[BoundInput], 
     return inputs, problems
 
 
-def _cluster_inputs(desc: "_desc.PipelineDescription", env: dict,
-                    env_name: str) -> tuple[list[BoundInput], list[str], Optional[dict]]:
+def _cluster_inputs(desc: "_desc.PipelineDescription", env: dict, env_name: str,
+                    project_name: str) -> tuple[list[BoundInput], list[str], Optional[dict]]:
     """The anchor of every shared file a description names, as it is ON THE CLUSTER, for a
     pipeline proven there: (the anchors, a line for each path that is not there, a stop
-    when the cluster could not be asked). A file is anchored by its size and by the
-    sha256 its download left beside it (`<path>.source.sha256`) when there is one, a
-    directory and a prefix's family by their files' names and sizes: nothing is hashed on
-    the login node."""
+    when the project may not read a path the description names or the cluster could not
+    be asked). Where the project may read is asked first, of the access file alone and
+    for the rows' files too (`run_production.authorize_inputs`, the proof launch's own
+    gate): nothing on the cluster is looked at before it. A file is anchored by its size
+    and by the sha256 its download left beside it (`<path>.source.sha256`) when there is
+    one, a directory and a prefix's family by their files' names and sizes: nothing is
+    hashed on the login node."""
     from agent.skills import run_production as rp
     shared = _desc.shared_files(desc)
     families = sorted(path for kind, path in shared.values() if kind == "prefix")
     plain = sorted(path for kind, path in shared.values() if kind != "prefix")
     try:
+        rp.authorize_inputs(compute_access.get_project(project_name, compute_access.load_access(None)), env,
+                            [*plain, *_desc.sample_files(desc)], families)
         absent = set(rp._remote_prefixes_exist(env, families, timeout=_CLUSTER_LOOK_S)["missing"])
         seen = rp._observe_cluster(env, plain, timeout=_CLUSTER_LOOK_S) if plain else {}
         listed = rp._remote_listings(env, families=[f for f in families if f not in absent],
@@ -558,7 +563,10 @@ def build_pipeline(description: dict[str, Any],
     ``project_name=`` runs that one proof THERE instead: for a pipeline that cannot run on
     this machine (a GPU stage, data that lives on the cluster, more memory than a laptop
     has), or to test it where it will run. The rows and params of the description then
-    name paths ON THE CLUSTER (scripts are still read here). Before it: every stage's
+    name paths ON THE CLUSTER (scripts are still read here), each where the project may
+    read there: its part of the agent's scratch, the common-data or pipelines zone, a
+    directory it grants with ``exec`` (``run_production.inputs_not_granted`` otherwise,
+    before anything there is looked at). Before it: every stage's
     environment staged (``stage_apptainer_image``) and the data there (``upload``,
     ``download_reference_database(compute_env=…)``). The directory is copied into the
     project's part of the agent's scratch on the cluster and launched as a production run
@@ -642,7 +650,7 @@ def build_pipeline(description: dict[str, Any],
         # are carried into bin/), the shared files here or on the cluster.
         scripts, unread = _read_scripts(desc)
         if prove_on_cluster:
-            inputs, missing, stop = _cluster_inputs(desc, env_block, compute_env)
+            inputs, missing, stop = _cluster_inputs(desc, env_block, compute_env, project_name)
             if stop:
                 return {**stop, "pipeline": desc.name}
         else:

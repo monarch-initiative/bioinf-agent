@@ -125,8 +125,9 @@ consciously waived — scope calls are the user's.
 
 ### The written pipeline: what it gives up, and what is open
 
-Recorded 2026-12-28, the entries on a failed sample rewritten 2026-12-29, the entry on a
-task that never started and the first runs on a real cluster added 2026-12-30.
+Recorded 2026-12-28, the entries on a failed sample rewritten 2026-12-29, the entries on a
+task that never started, on where a run reads and on the first runs on a real cluster
+added 2026-12-30.
 `build_pipeline` (a pipeline written as a description, generated, and proven by running
 it) replaced the recorded-run design. These are the things that design did and this one
 does not, the limits of a proof run on a cluster, and the limits of a run. Each says
@@ -174,6 +175,20 @@ what is true today so a later block starts from it; where one is a ruling it say
   same rule takes a job cancelled while it waited in the queue: a person who cancels one
   queued task to drop one sample ends the run that way too, some minutes later, and
   launches again with the row left out.
+- **A run reads only where the access file lets the project read.** Ruled 2026-12-30:
+  projects_access.yaml is the boundary of what a project's work may look at. A launch,
+  on a cluster or on this machine, and a build that proves on a cluster refuse a
+  samplesheet or parameter path outside the project's part of the agent's scratch, the
+  common-data and pipelines zones and the directories the project grants with `exec`
+  (`run_production.inputs_not_granted`), from the access file alone and before the path
+  is looked for. What that does not bound: the gate reads the path as written, so a link
+  inside a granted directory is followed by the job (the filesystem's own permissions
+  are the backstop); a script a stage runs opens whatever its image is given to see; and
+  a build that proves on this machine names no project, so the paths its description
+  names here are not asked about (nor are `run_command`'s). A launch on this machine
+  over the bundled test data needs that data copied into the project's part of the
+  scratch (`upload`) or its folder granted. Not run on a real cluster: the refusal is
+  read off the access file, before any of those paths is looked for there.
 - **Nothing is retried, and no request grows after a failure.** Ruled 2026-12-29: not a
   default. A retry, a larger request on a second try, or another failure policy is one
   pipeline's own add-on, and a description has no field for one yet. Today it is a hand

@@ -537,6 +537,19 @@ class TestTheTool:
         c.listings = {INDEX: [("chr22.1.ht2", 100), ("chr22.2.ht2", 50)]}
         return c
 
+    def _never_looked_at(self, monkeypatch) -> _Proof:
+        """That cluster, failing the test when a build asks it about an image or a file."""
+        from agent.skills import run_production as rp
+        c = self._cluster(monkeypatch)
+
+        def looked(*a, **k):
+            raise AssertionError("the cluster was looked at before the access file said the project may read there")
+        monkeypatch.setattr(cluster_jobs, "remote_paths_exist", looked)
+        monkeypatch.setattr(stage_apptainer, "_remote_sif_exists", looked)
+        for probe in ("_remote_prefixes_exist", "_observe_cluster", "_remote_listings"):
+            monkeypatch.setattr(rp, probe, looked)
+        return c
+
     def _build(self, description, **kw):
         return PT.build_pipeline(description=description, compute_env="hpc", project_name="demo",
                                  prove_on_cluster=True, **kw)
@@ -665,6 +678,28 @@ class TestTheTool:
         assert "stage_apptainer_image(project_name='demo', compute_env_name='hpc'" in out["remedy"]
         assert out["pipeline"] == "rnaseq_counts" and "nothing was built" in out["not_built"]
         assert c.sbatch is None and not (workspace.pipelines_dir() / "rnaseq_counts").exists()
+
+    def test_a_path_the_project_may_not_read_there_stops_the_build_before_the_cluster_is_looked_at(
+            self, description, detached, monkeypatch):
+        """The description's shared files are looked at on the cluster to anchor them, and
+        its rows' files by the proof's launch. Where the project may read is asked of the
+        access file first, for both, and the answer is the launch's own refusal."""
+        c = self._never_looked_at(monkeypatch)
+        description["params"]["gtf"]["file"] = "/home/someone/genes.gtf"
+        description["samples"]["rows"][0]["reads"] = "/home/someone/r1.fastq.gz"
+        out = self._build(description)
+        assert (out["outcome"], out["code"]) == ("refused", "run_production.inputs_not_granted"), out
+        assert out["inputs_not_granted"] == ["/home/someone/genes.gtf", "/home/someone/r1.fastq.gz"]
+        assert out["may_read"] == ["/scratch/agent/demo", "/data"] and out["pipeline"] == "rnaseq_counts"
+        assert c.uploads == [] and c.sbatch is None and not (workspace.pipelines_dir() / "rnaseq_counts").exists()
+
+    def test_a_prefix_the_project_may_not_read_there_stops_the_build_too(self, description, detached, monkeypatch):
+        c = self._never_looked_at(monkeypatch)
+        description["params"]["hisat2_index"]["prefix"] = "/home/someone/idx/chr22"
+        out = self._build(description)
+        assert out["code"] == "run_production.inputs_not_granted" and out["inputs_not_granted"] == [
+            "/home/someone/idx/chr22"], out
+        assert c.sbatch is None
 
     def test_a_shared_file_that_is_not_on_the_cluster_is_a_problem_of_the_description(self, description, detached,
                                                                                       monkeypatch):

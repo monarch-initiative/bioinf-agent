@@ -578,6 +578,12 @@ def shared_files(desc: PipelineDescription) -> dict[str, tuple[str, str]]:
     return out
 
 
+def sample_files(desc: PipelineDescription) -> list[str]:
+    """Every path the rows give a `file` column, in row order: what the proof's samples read."""
+    files = [name for name, spec in desc.samples.columns.items() if _column(spec).kind == "file"]
+    return [str(row[name]) for row in desc.samples.rows for name in files if name in row]
+
+
 # ── the record ──────────────────────────────────────────────────────────────
 
 

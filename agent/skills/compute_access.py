@@ -90,7 +90,8 @@ PERMISSIONS: frozenset[str] = frozenset({
                          # run output into scratch). Distinct from `upload`,
                          # which is the agent's single-shot push primitive —
                          # the cluster job itself doesn't "upload"; it writes-
-                         # in-place during execution. Phase 2.
+                         # in-place during execution. Phase 2. Also where a
+                         # pipeline run may read its inputs (`pipeline_input`).
 })
 
 # Which permission an operation requires. Match is EXACT — a dir with `upload`
@@ -109,6 +110,11 @@ OPERATION_REQUIRES: dict[str, str] = {
     # cluster — may write its outputs in-place during execution (distinct
     # from the agent's single-shot `upload`, checked separately).
     "run_production_pipeline":     "exec",
+    # A pipeline run READS its inputs where a job may work: every path a samplesheet
+    # cell or a shared parameter names lies in a zone or a granted directory that
+    # carries `exec`. A directory granted for its names (`file_name_only`) or for
+    # the agent's own transfers (`upload`, `download`) is not one a job may read.
+    "pipeline_input":              "exec",
 }
 
 # The batch scheduler a compute env runs jobs through, declared via `job_manager`.

@@ -302,9 +302,10 @@ CLUSTER = {"name": "hpc", "type": "ssh", "host": "h.example.edu", "user": "u",
 def write_cluster_access(*, demo_may_use: tuple = ("hpc", "laptop"), scratch_grants: Optional[list] = None) -> None:
     """Write the (sandboxed) access file: `CLUSTER`, a local env, a project `demo` that
     may use both (`demo_may_use` to withdraw one) and a project `elsewhere` that may use
-    only the local one. `scratch_grants` replaces what the cluster's scratch zone grants:
-    the schema requires upload, download and exec there, so dropping one makes a file
-    that no longer loads."""
+    only the local one. `demo` is granted `/data` on the cluster for a job to read: the
+    folder the fixture descriptions' reads and references are under. `scratch_grants`
+    replaces what the cluster's scratch zone grants: the schema requires upload, download
+    and exec there, so dropping one makes a file that no longer loads."""
     import yaml
 
     from agent.skills import workspace
@@ -315,7 +316,9 @@ def write_cluster_access(*, demo_may_use: tuple = ("hpc", "laptop"), scratch_gra
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.safe_dump({
         "compute_envs": [cluster, {"name": "laptop", "type": "local", "container_upload_target": None}],
-        "projects": [{"name": "demo", "compute_envs": list(demo_may_use), "directories": []},
+        "projects": [{"name": "demo", "compute_envs": list(demo_may_use),
+                      "directories": [{"env": "hpc", "path": "/data", "permissions": ["exec"],
+                                       "description": "the data a run reads"}] if "hpc" in demo_may_use else []},
                      {"name": "elsewhere", "compute_envs": ["laptop"], "directories": []}]}))
 
 

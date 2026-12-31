@@ -465,6 +465,15 @@ def run_production_pipeline(project_name: str,
     is written and the call returns; follow up with `cluster_job_status(…, run_dir=)` or
     `check_job`.
 
+    A run reads only where projects_access.yaml lets the project read on that env. Every
+    path the run binds — the shared path parameters and every path cell of the
+    samplesheet — must lie in the project's own part of the agent's scratch, the env's
+    common-data or pipelines zone, or a directory the project grants with `exec`. A path
+    elsewhere is refused before anything looks at it
+    (`run_production.inputs_not_granted`, with the paths, their `folders`, and `may_read`:
+    where the project may read there): put the data under one of those (`upload`), or the
+    user grants the folder. A `..` in a path is refused as written.
+
     Before anything is copied or launched it checks AT THE LOCUS: every image the stages
     run in is there (the staged `.sif` — refused with the `stage_apptainer_image` call to
     make otherwise; the docker image locally); every path the run binds — the shared path
@@ -479,8 +488,8 @@ def run_production_pipeline(project_name: str,
     (`value_check.unproven`); a samplesheet value the build's rows did not hold (a seed,
     an accession, a condition) is what a samplesheet is for: it is listed
     (`value_check.new_samplesheet_values`) and marks nothing. A list a long samplesheet
-    fills (those values, paths that are missing) holds its first 50, with `<name>_count`
-    beside it.
+    fills (those values, paths that are missing or not the project's to read) holds its
+    first 50, with `<name>_count` beside it.
 
     Inputs:
       pipeline     the name of a directory `build_pipeline` wrote under <workspace>/pipelines/,
