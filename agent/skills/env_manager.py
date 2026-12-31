@@ -1722,7 +1722,7 @@ class EnvManager:
         deps (lossless, but bulky and OS/arch-coupled).
 
         Post-processes the channels list so the agent's standard base channels
-        (bioconda, conda-forge, defaults) are always present — `conda env export`
+        (bioconda, conda-forge) are always present — `conda env export`
         only lists channels that appeared explicitly in `conda install -c`
         invocations, which excludes bioconda when packages came in transitively
         or were specified without -c. Result is portable: anyone can

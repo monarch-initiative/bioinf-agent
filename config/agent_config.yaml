@@ -29,10 +29,12 @@
 # to reintroduce it.
 
 conda:
+  # Anaconda's `defaults` channel is left out on purpose. Its terms of service ask a
+  # paid licence of larger organizations, and nothing here needs it: the images that
+  # ship are built from conda-forge and bioconda alone.
   base_channels:
     - bioconda
     - conda-forge
-    - defaults
   python_version: "3.11"
   env_prefix: "bioinf_"
 

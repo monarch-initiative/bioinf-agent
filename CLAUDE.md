@@ -64,7 +64,7 @@ Compose these. The agent picks the right primitive; the primitive enforces its c
 | `list_available_resources` | The same question for DATA — which genomes and test datasets are already on disk. Ask before downloading. Query-only |
 | `show_pipeline_draft` | What an open install draft holds right now: the install steps, packages and verifications `freeze(…, pipeline_id=…)` will read. Query-only |
 | `interpret_request` | Turn a free-text ask into a typed `RequestIntent` and find out what is still MISSING before you start installing. Query-only |
-| `install_conda_packages` | Anything on bioconda / conda-forge / defaults. **Prefer this** — a clean conda package ships as a pre-built BioContainer that freeze ADOPTS by digest |
+| `install_conda_packages` | Anything on bioconda / conda-forge. **Prefer this** — a clean conda package ships as a pre-built BioContainer that freeze ADOPTS by digest |
 | `install_r_package` | CRAN / Bioconductor / `github:owner/repo`. Pass `functional_check` so validated means RAN, not merely imported |
 | `install_pip_package` | pip / PyPI |
 | `install_jar_tool` | Java tools — Exomiser, Picard, GATK, snpEff |

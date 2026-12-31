@@ -18,7 +18,9 @@ import requests
 from agent.skills.outcomes import broke, refused
 
 
-CHANNEL_PRIORITY = ["bioconda", "conda-forge", "defaults"]
+#: Anaconda's `defaults` channel is not searched: its terms of service ask a paid licence
+#: of larger organizations, and no install here draws on it (`config/agent_config.yaml`).
+CHANNEL_PRIORITY = ["bioconda", "conda-forge"]
 ANACONDA_API = "https://api.anaconda.org/package/{channel}/{package}"
 PYPI_API = "https://pypi.org/pypi/{package}/json"
 
@@ -120,7 +122,7 @@ class PackageSearch:
             found=False,
             package_name=canonical,
             error=(
-                f"Could not find '{canonical}' in bioconda, conda-forge, defaults, or PyPI. "
+                f"Could not find '{canonical}' in bioconda, conda-forge, or PyPI. "
                 "Try an alternate spelling or check the tool's documentation for install instructions."
             ),
         )

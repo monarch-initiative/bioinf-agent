@@ -362,7 +362,7 @@ def phenopacket_to_vcf(
 _PRIMITIVE_NOTES = {
     "resolve_tool": "START HERE when unsure which tier — ranks the install tiers for one "
                     "tool and returns the concrete install_call. Query-only",
-    "install_conda_packages": "bioconda / conda-forge / defaults. Prefer this — a clean "
+    "install_conda_packages": "bioconda / conda-forge. Prefer this — a clean "
                               "conda package ships as a BioContainer freeze ADOPTS by digest",
     "install_r_package": "source=cran|bioconductor|github:owner/repo. Handles library "
                          "isolation + load-or-die; pass functional_check so validated "

@@ -248,7 +248,7 @@ def install_conda_packages(
     pipeline_id: str = "",
     step: int = 0,
 ) -> dict:
-    """Install conda packages (bioconda / conda-forge / defaults) into a conda env.
+    """Install conda packages (bioconda / conda-forge) into a conda env.
     packages: list of {spec: str, channel: str}, e.g. [{spec: 'samtools=1.21', channel: 'bioconda'}]
     Creates the env when it does not exist yet — the one install route that does, because
     conda IS the runtime being chosen here; every other install route requires an existing env.
