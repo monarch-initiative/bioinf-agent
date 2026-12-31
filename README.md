@@ -471,15 +471,19 @@ this repo in the loop.
 
 ## Where it stands
 
-Checked by real runs on a laptop: installing and freezing tools, trying a command,
-building a pipeline from a description and proving it, a production run, and a rerun
-after one sample failed. Two things are not yet shown:
+Checked by real runs on a laptop and on one real cluster (SLURM, Lmod, Apptainer,
+transfers over Globus): installing and freezing tools, trying a command, building a
+pipeline from a description and proving it, a production run, and a rerun after one
+sample failed. On the cluster that was the whole path: the images staged, a reference
+fetched and indexed by a compute node, the pipeline tested there, a production run with
+a failing sample, the corrected rerun, and the results fetched back. What is not yet
+shown:
 
-- **A real cluster.** A generated pipeline has not yet been launched on one: the cluster
-  launch, its status read and the test run on a cluster are so far checked against a
-  simulated cluster.
-- **Size.** Nothing larger than a handful of samples has gone through a generated
-  pipeline.
+- **Size.** The largest runs are 40 samples on a laptop and 25 on the cluster. A run on
+  a cluster keeps at most 500 jobs queued or running at once, a default the generated
+  `nextflow.config` says how to change; nothing that large has been run.
+- **On a cluster:** a queue that makes a job wait, a node that fails, a GPU stage, an
+  upload over 5 GiB, and transfers by scp where Globus is not configured.
 
 The known limits of a run (what a rerun notices, what is recorded but not enforced, what
 a description cannot say yet) are listed in [docs/ROADMAP.md](docs/ROADMAP.md), under

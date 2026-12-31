@@ -223,7 +223,9 @@ what is true today so a later block starts from it; where one is a ruling it say
   this machine (121 tasks) and 25 rows on a cluster (76 tasks). The generated config
   holds a run to 500 jobs queued or running and 100 submissions a minute; neither
   number, nor the manager job's own request, has been measured against a large
-  samplesheet.
+  samplesheet. Ruled 2026-12-30: 500 stays the default, a middle value, since what a
+  scheduler allows one user is each system's own; a pipeline's `nextflow.config` says
+  where to raise or lower it.
 - **How a reference was built is not in the pipeline's record.** The record anchors
   every shared file a param names; what made the file is recorded beside it
   (`.run_command.jsonl`, `<file>.source.json`, an acquisition's manifest and sha256
