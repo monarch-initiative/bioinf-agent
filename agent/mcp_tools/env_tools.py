@@ -64,6 +64,10 @@ def search_package(
 ) -> dict:
     """Search anaconda.org / bioconda / conda-forge / PyPI for a bioinformatics package.
     Returns channel, exact version, conda spec, install command, and brief description.
+    A version that was never released is refused with the versions each registry has
+    (`package_search.version_not_found`), never answered with the latest; a registry that
+    did not answer is `package_search.registry_unreachable`, which says nothing about the
+    package: ask again.
 
     `packages` in the final spec is rebuilt at finalize-time from the live
     conda env + install_steps' installed_packages (the source of truth),

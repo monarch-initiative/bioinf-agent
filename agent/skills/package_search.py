@@ -23,6 +23,15 @@ ANACONDA_API = "https://api.anaconda.org/package/{channel}/{package}"
 PYPI_API = "https://pypi.org/pypi/{package}/json"
 
 
+def _version_asked_for(released: list[str], requested: str) -> str:
+    """The released version a pin names: that version itself, else the first release under
+    it (`1.2` names `1.2.3`, never `1.21`); `""` when the registry has neither. `released`
+    is newest first."""
+    if requested in released:
+        return requested
+    return next((v for v in released if v.startswith(requested + ".")), "")
+
+
 def _current_conda_subdir() -> str:
     """Return the conda subdir for this machine (osx-arm64, osx-64, linux-64, linux-aarch64)."""
     sysname = platform.system().lower()
@@ -50,25 +59,62 @@ class PackageSearch:
           found (bool), package_name, resolved_name, channel, version,
           conda_spec, install_command, description, input_types, output_types,
           check_command, notes
+
+        A version is matched exactly or by its leading components (`1.2` names `1.2.3`,
+        never `1.21`). An answer that found nothing says which case it is: the package is
+        there at other versions (`package_search.version_not_found`, with `other_versions`),
+        a registry did not answer (`package_search.registry_unreachable`, with
+        `unreachable`), or no registry has the name (`package_search.not_found`). A find
+        carries `other_versions` and `unreachable` too, when a registry asked before the
+        one that answered said so.
         """
         canonical = package_name.strip()
+        other_versions: list[dict] = []   # registries that have the package, not that version
+        unreachable: list[dict] = []      # registries that did not answer
+
+        def answered(registry: str, result: dict) -> dict:
+            if result.get("released"):
+                other_versions.append({"registry": registry, "versions": result["released"]})
+            if result.get("outcome") == "broke":
+                unreachable.append({"registry": registry, "error": str(result.get("error") or "")})
+            return result
+
+        def found(result: dict) -> dict:
+            # what the registries asked before this one said: other versions there, or no answer
+            said = (("other_versions", other_versions), ("unreachable", unreachable))
+            return {**result, **{key: value for key, value in said if value}}
 
         # Try conda channels
         for channel in CHANNEL_PRIORITY:
-            result = self._query_anaconda_api(canonical, channel, requested_version)
+            result = answered(channel, self._query_anaconda_api(canonical, channel, requested_version))
             if result["found"]:
-                return result
+                return found(result)
 
         # Try conda search subprocess as fallback
         result = self._conda_search(canonical, requested_version)
         if result["found"]:
-            return result
+            return found(result)
 
         # Try PyPI
-        result = self._query_pypi(canonical, requested_version)
+        result = answered("pypi", self._query_pypi(canonical, requested_version))
         if result["found"]:
-            return result
+            return found(result)
 
+        asked_for = f"'{canonical}'" + (f" at version {requested_version}" if requested_version != "latest" else "")
+        if unreachable:
+            return broke(
+                "package_search.registry_unreachable", found=False, package_name=canonical,
+                requested_version=requested_version, unreachable=unreachable, other_versions=other_versions,
+                error=(f"{', '.join(u['registry'] for u in unreachable)} did not answer "
+                       f"({unreachable[0]['error'][:200]}), and no registry that did has {asked_for}. "
+                       "This says nothing about whether the package exists: ask again."))
+        if other_versions:
+            return refused(
+                "package_search.version_not_found", found=False, package_name=canonical,
+                requested_version=requested_version, other_versions=other_versions,
+                error=(f"'{canonical}' has no version {requested_version}; "
+                       + "; ".join(f"{o['registry']} has {', '.join(o['versions'][:5])}" for o in other_versions)
+                       + ". Ask for one of those, or for the latest."))
         return refused(
             "package_search.not_found",
             found=False,
@@ -92,8 +138,11 @@ class PackageSearch:
         except requests.RequestException as e:
             return broke("package_search.anaconda_api_error", found=False, error=str(e))
 
-        if resp.status_code != 200:
+        if resp.status_code == 404:
             return {"found": False}
+        if resp.status_code != 200:
+            return broke("package_search.anaconda_http_error", found=False,
+                         error=f"anaconda API answered HTTP {resp.status_code} for {channel}/{package_name}")
 
         try:
             data = resp.json()
@@ -113,11 +162,9 @@ class PackageSearch:
         if requested_version == "latest":
             version = versions[0]
         else:
-            # Find closest match
-            version = next(
-                (v for v in versions if v == requested_version or v.startswith(requested_version)),
-                versions[0],
-            )
+            version = _version_asked_for(versions, requested_version)
+            if not version:
+                return {"found": False, "released": versions[:10]}
 
         # Platform filter — bioconda recipes are commonly osx-64 / linux-64 only;
         # surfacing this protects against the "found: true but conda install fails
@@ -216,28 +263,29 @@ class PackageSearch:
         url = PYPI_API.format(package=package_name.lower())
         try:
             resp = requests.get(url, timeout=10)
-        except requests.RequestException:
-            return {"found": False}
+        except requests.RequestException as e:
+            return broke("package_search.pypi_error", found=False, error=str(e))
 
-        if resp.status_code != 200:
+        if resp.status_code == 404:
             return {"found": False}
+        if resp.status_code != 200:
+            return broke("package_search.pypi_http_error", found=False,
+                         error=f"PyPI answered HTTP {resp.status_code} for {package_name}")
 
         try:
             data = resp.json()
-        except ValueError:
-            # 200 but not JSON — treat as "not found" (the caller falls through
-            # to other tiers) rather than crashing the search (C4).
-            return {"found": False}
+        except ValueError as e:
+            # 200 but not JSON (a rate-limit or proxy page): no answer, and no crash (C4).
+            return broke("package_search.pypi_bad_json", found=False, error=f"PyPI returned non-JSON: {e}")
         info = data.get("info", {})
 
         if requested_version == "latest":
             version = info.get("version", "unknown")
         else:
-            releases = list(data.get("releases", {}).keys())
-            version = next(
-                (v for v in releases if v == requested_version or v.startswith(requested_version)),
-                info.get("version", "unknown"),
-            )
+            releases = sorted(data.get("releases", {}), key=self._version_sort_key, reverse=True)
+            version = _version_asked_for(releases, requested_version)
+            if not version:
+                return {"found": False, "released": releases[:10]}
 
         return {
             "found": True,
