@@ -18,8 +18,8 @@
 #   3. `pip install -e ".[dev,hpc]"` into that env (editable; [hpc] carries the
 #      Globus CLI).
 #   4. Bootstrap the core toolkit env (./envs/bioinf_core_tools) + the test-data
-#      corpus (./resources/: chr22 reference + the read datasets + phenopacket).
-#      Multi-GB of downloads — this is most of setup's wall clock.
+#      corpus (./resources/: chr22 reference + the read datasets + phenopacket,
+#      about 150 MB).
 #   5. Run the systems check (doctor.py), whatever step 4 answered. Every FAIL
 #      names its fix.
 #

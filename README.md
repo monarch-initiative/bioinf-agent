@@ -31,7 +31,7 @@ Apart from the code within this repo, you will need Docker (the daemon) running 
 ```bash
 git clone https://github.com/monarch-initiative/bioinf-agent
 cd bioinf-agent
-./scripts/setup.sh          # the system builds itself — allow time for multi-GB downloads
+./scripts/setup.sh          # the system builds itself: a few minutes and about 2 GB of disk
 ./scripts/setup.sh --check  # systems check only — PASS/FAIL per requirement, every FAIL names its fix
 ./scripts/config.sh --web   # the settings menu, in your browser (recommended, run without --web option for terminal based menu)
 ```
@@ -47,7 +47,7 @@ everything else **into the repo directory**, untracked. This produces a core set
   with the Globus CLI for file transfers (if applicable)
 - pulls the core toolkit env into `./envs/`
 - pulls the test-data corpus into `./resources/` — chr22 reference plus real sequencing
-  datasets for validating tools (the multi-GB part)
+  datasets for validating tools (about 150 MB)
 - runs the systems check — every FAIL names its fix
 
 Re-runs will skip what already exists and never delete anything that already exists.
@@ -160,7 +160,7 @@ Three ways to use the system (all use the same engine under the hood):
   tool grant flag is required or every call is denied. `scripts/experiments.py` runs such
   sessions from cold, in bulk, and measures them (see its docstring and `experiments/`).
 - To give the agent access to your HPC, you will need to login with the ssh profile you setup `ssh hpc-agent`
-- To give the agent access to globus connect for file transfers, you will need to login to globus via a `globus login` command
+- To give the agent access to globus connect for file transfers, you will need to login to globus via a `globus login` command (run `source scripts/activate.sh` first: the Globus CLI is in the runtime env)
 
 What does **not** work: Claude in the browser at claude.ai. A web session runs on
 Anthropic's servers, not your machine — it cannot see your Docker daemon, your built
