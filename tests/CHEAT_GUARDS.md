@@ -53,6 +53,7 @@ Cheats that exploit the cache to short-circuit a build into a wrong artifact.
 | L3.b — request_key omits a policy facet (gated / accel / license) so two policy-distinct artifacts share a slot | D5 fix: request_key folds in policy hashes — `tests/integration/honesty/L3_cache_integrity/test_request_key_policy_facets.py` |
 | L3.c — platform alias (`linux/amd64` vs `linux-64`) collapses onto two cache slots | D6 fix: canonicalizer — `tests/integration/honesty/L3_cache_integrity/test_request_key_policy_facets.py` |
 | L3.d — adopt a biocontainer that has a different version of the tool than requested | version-aware adopt ranking + adopt refuses when non-conda installs are present (they can't be represented by biocontainers) — `test_invariants` B1/B7 tests |
+| L3.e — freeze a request that is already frozen and read the hit as this call's work: a `proven` over a record frozen `degraded`, under another name, or with evidence that never ran | a hit answers with the record as frozen (its tag from its own contract, `other_name`, `evidence_not_run`), and evidence for a tool the record only probed is a miss that freezes again — `tests/test_freeze_cache_hit.py` |
 
 ## L4 — Mode honesty (adopt vs build)
 

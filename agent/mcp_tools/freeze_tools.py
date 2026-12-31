@@ -279,6 +279,31 @@ def _shipped_binary_entry(step: dict) -> dict:
     ).model_dump()
 
 
+def _recorded_checks(record: dict) -> dict[str, dict]:
+    """A frozen record's verification row for each tool it checked."""
+    return {str(v.get("tool") or ""): v for v in (record.get("verifications") or []) if isinstance(v, dict)}
+
+
+def _answers_evidence(record: dict, evidence: Optional[dict]) -> bool:
+    """Whether a frozen record answers a call that brings evidence. It does when, for every
+    tool the caller wrote a check for, the record's own check was also run in an image
+    without the tool and failed there. A record validated by the default probe, or by a
+    check that was never put to that test, does not: its remedy is to freeze again with
+    evidence, and this is that call."""
+    rows = _recorded_checks(record)
+    return all((rows.get(str(tool)) or {}).get("control") == _ms._env_honesty.CONTROL_DISCRIMINATING
+               for tool, command in (evidence or {}).items() if command)
+
+
+def _evidence_not_run(record: dict, evidence: Optional[dict]) -> dict:
+    """The checks a call brought that a served record did not run: per tool, the command
+    given and the one the record ran when it was frozen."""
+    rows = _recorded_checks(record)
+    return {str(tool): {"given": str(command), "record_ran": str((rows.get(str(tool)) or {}).get("check") or "")}
+            for tool, command in (evidence or {}).items()
+            if command and str(command) != str((rows.get(str(tool)) or {}).get("check") or "")}
+
+
 @mcp.tool()
 @backgroundable("pipeline_name", "env_name", preflight=_image_build_preflight)
 def freeze(
@@ -304,7 +329,13 @@ def freeze(
     delivery contract. Steps:
 
       1. request_key (what was ASKED) → EnvCache lookup; a hit returns the
-         proven artifact by hash with NO re-solve (the scale unlock).
+         record AS IT WAS FROZEN, with no re-solve: under the name it was frozen
+         with (`other_name`, and `degraded`, when that is not the name passed),
+         with the checks it ran then (`evidence_not_run` lists a check passed now
+         that it did not run), and `degraded` when its own contract has an
+         unobserved clause. A call that brings `evidence` for a tool the record
+         validated only by the default probe is not a hit: the request is frozen
+         again with that evidence, and the new record replaces the old one.
       2. content_digest (what was GOT): lock + source/binary/artifact hashes +
          platform + accel (from the draft when pipeline_id is given).
       3. ADOPT-or-BUILD:
@@ -470,6 +501,12 @@ def freeze(
                      + ". Pin the version to guarantee which artifact you get; the ENV "
                        "report states the version actually shipped."),
         }}
+    if cached and not _answers_evidence(cached, evidence):
+        # The caller wrote a check for a tool this record validated only by the default
+        # probe (or by a check never run against an image without the tool). Serving the
+        # record would leave that check unrun under a green tag, so the request is frozen
+        # again with it: the same path a first freeze takes, and the record's own key.
+        cached = None
     if cached:
         # Orientation pointer on the REUSE-BY-HASH branch too —
         # a cache hit is still a freeze, so current_state must read ENV_FROZEN for
@@ -479,12 +516,30 @@ def freeze(
                 _ms._pipeline_state.set_frozen_pointer(pipeline_id, rkey)
             except Exception:
                 pass
+        # A hit hands back the record AS IT WAS FROZEN: its name, the checks it ran, and
+        # the tag its own contract earns today. merge (not kwargs) so a business key
+        # already in `cached` (e.g. request_key) can't collide with an explicit kwarg.
+        contract = _ms._env_cache.contract_report(cached)
+        fields = {**cached, **_ms._env_honesty.coverage_disclosure(contract),
+                  "success": True, "cache_hit": True, "request_key": rkey}
+        unrun = _evidence_not_run(cached, evidence)
+        if unrun:
+            fields["evidence_not_run"] = unrun
+        frozen_as = str(cached.get("name") or "")
+        asked = pipeline_name or env_name
+        if frozen_as and frozen_as != asked:
+            fields["other_name"] = {
+                "asked": asked, "frozen_as": frozen_as,
+                "note": f"this request is already frozen under the name {frozen_as!r}, and that is the "
+                        f"environment returned; nothing is named {asked!r}. Name it {frozen_as!r} (or by "
+                        f"its request_key) wherever a pipeline stage says `env:`."}
+            return _ms._summarize_sbom_in_response(
+                _compact_freeze_response(degraded("freeze.cache_hit_other_name", **fields)))
+        if contract.unobserved:
+            return _ms._summarize_sbom_in_response(
+                _compact_freeze_response(degraded("freeze.cache_hit_unobserved", **fields)))
         return _ms._summarize_sbom_in_response(
-            # merge (not kwargs) so a business key already in `cached` (e.g.
-            # request_key) can't collide with an explicit kwarg → TypeError.
-            _compact_freeze_response(proven("freeze.cache_hit",
-                   **{**cached, "success": True, "cache_hit": True, "request_key": rkey}))
-        )
+            _compact_freeze_response(proven("freeze.cache_hit", **fields)))
 
     # A request-based FALLBACK anchor only. The authoritative content_digest is the
     # 'what was GOT' digest set per-branch below (the EnvBuild lock+longtail digest
