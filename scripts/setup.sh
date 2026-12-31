@@ -36,6 +36,23 @@ RUNTIME_PY="$BIOINF_RUNTIME_PY"
 PRIVATE_CONDA="$BIOINF_PRIVATE_CONDA"
 PYTHON_VERSION="3.11"
 
+# What setup downloads is pinned, so every clone starts from the same bytes: one
+# Miniforge release, whose installer is run only when its sha256 is the one that
+# release publishes for this platform, and one Nextflow version.
+MINIFORGE_VERSION="26.7.2-0"
+NEXTFLOW_VERSION="26.04.6"
+
+# The sha256 the pinned Miniforge release publishes for one platform's installer;
+# nothing for a platform setup has no installer for.
+miniforge_sha256() {
+    case "$1" in
+        Linux-x86_64)  echo "281b0ac7d550802efc81af633225a5e6116d29ae72f3ab4eae7168c3931a4c05" ;;
+        Linux-aarch64) echo "89b786c8d2c8b0fda7553914c1314ae4ddaa094503802f279377b19ac4463cb2" ;;
+        MacOSX-arm64)  echo "d70bfa2e97afcda96927c9b9ca0e2316cb7750e4ce651c94388267cbe9588711" ;;
+        MacOSX-x86_64) echo "b00e7798658f92721a3ae2f6b9832695ffc6baf07758894d726268055359f6c5" ;;
+    esac
+}
+
 say() { echo "[setup] $*"; }
 
 MODE="setup"
@@ -62,14 +79,30 @@ sha256_of() {
 install_private_conda() {
     say "installing the repo-private miniforge at ./.miniforge"
     say "(no shell integration, nothing outside this directory; delete .miniforge/ to remove it)"
-    local url installer
-    url="https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-$(uname)-$(uname -m).sh"
+    local os platform want got url installer
+    os="$(uname)"
+    [ "$os" = "Darwin" ] && os="MacOSX"      # the release's name for macOS
+    platform="$os-$(uname -m)"
+    want="$(miniforge_sha256 "$platform")"
+    if [ -z "$want" ]; then
+        say "no Miniforge installer is pinned for $platform: setup runs on Linux and macOS, x86_64 and arm64."
+        exit 1
+    fi
+    url="https://github.com/conda-forge/miniforge/releases/download/$MINIFORGE_VERSION/Miniforge3-$MINIFORGE_VERSION-$platform.sh"
     # The installer refuses to run unless $0 ends in ".sh", and mktemp templates
     # can't carry a suffix portably — hence a temp dir holding a correctly named file.
     installer="$(mktemp -d "${TMPDIR:-/tmp}/miniforge_installer.XXXXXX")/miniforge.sh"
     say "downloading $url"
     curl -fsSL "$url" -o "$installer"
-    say "installer sha256 (observed): $(sha256_of "$installer")"
+    got="$(sha256_of "$installer")"
+    if [ "$got" != "$want" ]; then
+        say "the download's sha256 is $got"
+        say "Miniforge $MINIFORGE_VERSION publishes       $want for $platform."
+        say "The installer was not run. Run setup again; a second mismatch means the download is being altered on the way."
+        rm -f "$installer"
+        exit 1
+    fi
+    say "installer sha256 is the pinned release's ($MINIFORGE_VERSION)"
     bash "$installer" -b -p "$PROJECT_ROOT/.miniforge" >/dev/null
     rm -f "$installer"
     say "private miniforge installed: $("$PRIVATE_CONDA" --version 2>&1)"
@@ -107,8 +140,8 @@ fi
 if [ -x "$RUNTIME/bin/nextflow" ]; then
     say "nextflow present in the runtime env — keeping it"
 else
-    say "installing nextflow into the runtime env..."
-    "$CONDA" install -y --prefix "$RUNTIME" -c conda-forge -c bioconda nextflow >/dev/null
+    say "installing nextflow $NEXTFLOW_VERSION into the runtime env..."
+    "$CONDA" install -y --prefix "$RUNTIME" -c conda-forge -c bioconda "nextflow=$NEXTFLOW_VERSION" >/dev/null
 fi
 
 # --- 3. editable install -----------------------------------------------------
