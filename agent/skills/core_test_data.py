@@ -21,6 +21,7 @@ import json
 import re
 import shlex
 import subprocess
+import sys
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -237,6 +238,25 @@ def _measure_read_length(fastq_gz: Path) -> int | None:
     return max_len if max_len else None
 
 
+def _registered(core_dir: Path, log: list[str], on_disk: str, answer: dict) -> dict:
+    """`answer`, once the manifest lists what it reports. The manifest is rebuilt from the
+    metadata files under `core_dir`, on the interpreter this process runs on: the script
+    imports this package, which a `python3` found on PATH may not have. When the rebuild
+    fails, the fetch is on disk and nothing lists it, and that is the answer."""
+    gen_manifest = workspace.code_root() / "scripts" / "gen_manifest.py"
+    ret = subprocess.run([sys.executable, str(gen_manifest), "--core-dir", str(core_dir)],
+                         capture_output=True, text=True)
+    if ret.returncode == 0:
+        log.append("Manifest rebuilt.")
+        return answer
+    why = (ret.stderr or "").strip()[-600:] or f"exit status {ret.returncode}"
+    return broke(
+        "core_test_data.manifest_not_rebuilt", success=False, on_disk=on_disk, log=log,
+        error=(f"{on_disk} is in place with its metadata, but the manifest was not rebuilt, "
+               f"so nothing lists it: {why}"),
+        remedy="the same call again fetches nothing and rebuilds the manifest")
+
+
 def add_core_test_data(
     config: dict,
     accession: str,
@@ -366,19 +386,6 @@ def add_core_test_data(
         ).write(meta_path)
         log.append(f"SampleMeta written: {meta_path.name}")
 
-    # ------------------------------------------------------------------
-    # Rebuild manifest
-    # ------------------------------------------------------------------
-    gen_manifest = workspace.code_root() / "scripts" / "gen_manifest.py"
-    ret = subprocess.run(
-        ["python3", str(gen_manifest), "--core-dir", str(core_dir)],
-        capture_output=True, text=True,
-    )
-    if ret.returncode != 0:
-        log.append(f"WARNING: gen_manifest failed: {ret.stderr[:300]}")
-    else:
-        log.append("Manifest rebuilt.")
-
     genome_dir = core_dir / "genome"
     genome_fasta = next(genome_dir.glob("*.fa"), None) if genome_dir.exists() else None
 
@@ -405,7 +412,7 @@ def add_core_test_data(
             f"No genome FASTA found for {genome_build} at {genome_dir}. "
             f"Run scripts/setup_core_test_data.sh --genome-build {genome_build} first."
         )
-    return result
+    return _registered(core_dir, log, r1_out, result)
 
 
 def _sha256_file(path: Path) -> str:
@@ -553,20 +560,7 @@ def add_core_pod5_data(
         ).write(meta_path)
         log.append(f"SampleMeta written: {meta_path.name}")
 
-    # ------------------------------------------------------------------
-    # Rebuild manifest
-    # ------------------------------------------------------------------
-    gen_manifest = workspace.code_root() / "scripts" / "gen_manifest.py"
-    ret = subprocess.run(
-        ["python3", str(gen_manifest), "--core-dir", str(core_dir)],
-        capture_output=True, text=True,
-    )
-    if ret.returncode != 0:
-        log.append(f"WARNING: gen_manifest failed: {ret.stderr[:300]}")
-    else:
-        log.append("Manifest rebuilt.")
-
-    return proven("core_test_data.pod5_added", **{
+    return _registered(core_dir, log, str(dst), proven("core_test_data.pod5_added", **{
         "success":         True,
         "accession":       accession,
         "sample":          sample,
@@ -585,7 +579,7 @@ def add_core_pod5_data(
         "sample_meta":     str(meta_path),
         "core_dir":        str(core_dir),
         "log":             log,
-    })
+    }))
 
 
 def add_phenopacket(
@@ -644,20 +638,7 @@ def add_phenopacket(
     meta.write(meta_path)
     log.append(f"PhenopacketMeta written: {meta_path.name}")
 
-    # ------------------------------------------------------------------
-    # Rebuild manifest
-    # ------------------------------------------------------------------
-    gen_manifest = workspace.code_root() / "scripts" / "gen_manifest.py"
-    ret = subprocess.run(
-        ["python3", str(gen_manifest), "--core-dir", str(core_dir)],
-        capture_output=True, text=True,
-    )
-    if ret.returncode != 0:
-        log.append(f"WARNING: gen_manifest failed: {ret.stderr[:300]}")
-    else:
-        log.append("Manifest rebuilt.")
-
-    return proven("core_test_data.phenopacket_added", **{
+    return _registered(core_dir, log, str(json_file), proven("core_test_data.phenopacket_added", **{
         "success":        True,
         "phenopacket_id": pk_id,
         "file":           str(json_file),
@@ -670,4 +651,4 @@ def add_phenopacket(
         "variants":       meta.variants,
         "genome_assembly": meta.genome_assembly,
         "log":            log,
-    })
+    }))
