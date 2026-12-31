@@ -109,8 +109,9 @@ def _validate_tools_in_image(image: str, platform: str, tools: list,
             # shape is ours. This one was typed by the agent, so it earns its standing
             # the same way freeze_from_image's does.
             # An evidence that invokes a command other than the package's name (the
-            # package google-cloud-sdk ships `gcloud`) is held to the token rule with the
-            # commands the package ships in the image, read off its conda-meta record.
+            # package google-cloud-sdk ships `gcloud`), or imports its module (biopython
+            # installs `Bio`), is held to the token rule with the commands and modules
+            # the package ships in the image.
             aliases: list[str] = []
             word = _command_word(authored)
             if word and tool.lower() not in word.lower():

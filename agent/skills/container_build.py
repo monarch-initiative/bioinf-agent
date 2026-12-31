@@ -338,21 +338,49 @@ def registry_pull_ref(ref: str) -> str:
 _OOM_SIGNS = ("cannot allocate memory", "ResourceExhausted", "out of memory", "exit code: 137", "Killed")
 
 
+#: Prints the modules a Python distribution installs, one per line: its `top_level.txt`, else
+#: what its installed files say (a top folder with no dot in its name, a top-level `.py` or
+#: compiled module). Private names are left out, and so is everything for a name that is no
+#: installed distribution.
+_MODULES_PY = (
+    "import sys, importlib.metadata as m\n"
+    "try:\n"
+    "    d = m.distribution(sys.argv[1])\n"
+    "except Exception:\n"
+    "    raise SystemExit(0)\n"
+    "top = d.read_text(\"top_level.txt\")\n"
+    "if top:\n"
+    "    names = top.split()\n"
+    "else:\n"
+    "    parts = [str(f).split(\"/\") for f in (d.files or [])]\n"
+    "    names = [p[0] for p in parts if len(p) > 1 and \".\" not in p[0]]\n"
+    "    names += [p[0].split(\".\")[0] for p in parts\n"
+    "              if len(p) == 1 and p[0].endswith((\".py\", \".so\", \".pyd\"))]\n"
+    "for n in sorted(set(names)):\n"
+    "    if n.isidentifier() and not n.startswith(\"_\"):\n"
+    "        print(n)\n"
+)
+
+
 def package_commands_sh(name: str) -> str:
-    """A shell that prints the commands a conda package ships in an image, one per line:
-    the `bin/` basenames its conda-meta record lists, under every conda prefix an image
-    here or adopted carries. Always exits 0; prints nothing for a package not there."""
+    """A shell that prints the names package `name` answers to in an image, one per line:
+    the commands it ships (the `bin/` basenames its conda-meta record lists, under every
+    conda prefix an image here or adopted carries) and, when it is a Python distribution,
+    the modules it installs (`Bio` for biopython, `yaml` for pyyaml, `sklearn` for
+    scikit-learn). Always exits 0; prints nothing for a package not there."""
     q = shlex.quote(name)
-    return (f'for f in /opt/conda/envs/*/conda-meta/{q}-*.json /opt/conda/conda-meta/{q}-*.json '
+    return (f'{{ for f in /opt/conda/envs/*/conda-meta/{q}-*.json /opt/conda/conda-meta/{q}-*.json '
             f'/usr/local/conda-meta/{q}-*.json; do [ -e "$f" ] || continue; '
-            f'sed -nE \'s|.*"bin/([^"/]+)".*|\\1|p\' "$f"; done | sort -u; exit 0')
+            f'sed -nE \'s|.*"bin/([^"/]+)".*|\\1|p\' "$f"; done; '
+            f'py=$(command -v python || command -v python3) && '
+            f'"$py" -c {shlex.quote(_MODULES_PY)} {q} 2>/dev/null; }} | sort -u; exit 0')
 
 
 _COMMAND_NAME = re.compile(r"^[A-Za-z0-9_.+-]+$")
 
 
 def parse_command_names(out: str) -> list[str]:
-    """The command names `package_commands_sh` printed, sorted and unique."""
+    """The names `package_commands_sh` printed, sorted and unique."""
     return sorted({l.strip() for l in (out or "").splitlines() if _COMMAND_NAME.fullmatch(l.strip())})
 
 
@@ -951,7 +979,8 @@ class ContainerBuild:
                         workdir=spec.get("evidence_workdir", ""))
 
     def package_commands(self, image: str, name: str) -> list[str]:
-        """The commands package `name` ships in `image`, read off its conda-meta record."""
+        """The names package `name` answers to in `image`: the commands its conda-meta
+        record lists and the Python modules it installs (`package_commands_sh`)."""
         r = self._sh(["docker", "run", "--rm", "--platform", self.platform, image, "bash", "-c",
                       package_commands_sh(name)], timeout=120)
         return parse_command_names(r.get("stdout") or "") if r.get("returncode") == 0 else []

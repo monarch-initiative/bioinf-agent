@@ -1452,14 +1452,18 @@ def install_pip_package(
     package isn't importable, the step is recorded as failed.
 
     `functional_check` (optional but preferred where import ≠ works): a Python
-    expression that actually RUNS the package (it runs as `python -c "import
-    <name>; <functional_check>"`, so it can assume the module is imported; the
-    payload is shell-quoted as a whole, so the expression may use either quote
-    style) and raises if the result is wrong. It executes after the import check (imports-but-
-    doesn't-run is a FAILED install) and is recorded as install_method.
-    functional_evidence, so freeze's VALIDATED_IN_IMAGE proves the package RAN,
-    not merely imported — the pip analog of install_r_package's functional_check
-    (import success is not run success).
+    expression that actually RUNS the package and raises if the result is wrong
+    (the payload is shell-quoted as a whole, so the expression may use either
+    quote style). When the package's module has the package's own name (lower
+    case, `-` as `_`) it runs as `python -c "import <name>; <functional_check>"`
+    and can assume that import. A package whose module is named otherwise
+    (biopython installs `Bio`, scikit-learn `sklearn`, pyyaml `yaml`) is checked
+    by `pip show`, the answer says so, and the expression runs alone: it imports
+    what it uses (`from Bio.Seq import Seq; assert …`). It executes after that
+    check (installed-but-doesn't-run is a FAILED install) and is recorded as
+    install_method.functional_evidence, so freeze's VALIDATED_IN_IMAGE proves
+    the package RAN, not merely imported — the pip analog of
+    install_r_package's functional_check (import success is not run success).
 
     `pip_flags` (NEW): extra flags passed verbatim to pip install. Use for
     `--no-binary :all:` (force source compile), `--no-build-isolation`,
@@ -1488,17 +1492,18 @@ def install_pip_package(
                                                 needs=("python=3.12", "pip"))
     _flag_str = " ".join(shlex.quote(f) for f in pip_flags)
     command = " ".join(part for part in (f"pip install", _flag_str, shlex.quote(spec)) if part)
-    verify_command = (f"python -c {_sh_payload(f'import {import_check_name}')} "
-                      f"|| pip show {shlex.quote(name)} > /dev/null")
-    functional_command = ""
-    if functional_check:
-        # The whole -c payload is one shell token, so the expression may use either
-        # quote style; it runs after the import it can assume.
-        functional_command = f"python -c {_sh_payload(f'import {import_check_name}; {functional_check}')}"
+    import_command = f"python -c {_sh_payload(f'import {import_check_name}')}"
+    listed_command = f"pip show {shlex.quote(name)} > /dev/null"
+    verify_command = f"{import_command} || {listed_command}"
 
     result = _ms._env_mgr.run_in_env(env_name, command, timeout=600)
     if result.get("returncode") == 0:
-        vresult = _ms._env_mgr.run_in_env(env_name, verify_command, timeout=30)
+        # The two halves of the check are run apart, so the record says which one passed:
+        # a package whose module is not named after it is listed by pip and not imported.
+        vresult = _ms._env_mgr.run_in_env(env_name, import_command, timeout=30)
+        imported = vresult.get("returncode") == 0
+        if not imported:
+            vresult = _ms._env_mgr.run_in_env(env_name, listed_command, timeout=30)
         if vresult.get("returncode") != 0:
             result["returncode"] = vresult.get("returncode") or 1
             result["success"]    = False
@@ -1507,16 +1512,27 @@ def install_pip_package(
             )
         else:
             result["verify_command"] = verify_command
-            result["verify_output"]  = (vresult.get("stdout") or "")[:200] or "(import succeeded)"
-            # FUNCTIONAL check: import passed — now prove it RUNS (validated == ran).
-            if functional_command:
+            result["verify_output"]  = (vresult.get("stdout") or "")[:200] or (
+                "(import succeeded)" if imported else
+                f"(pip lists {name}; `import {import_check_name}` did not import it: "
+                f"its module has another name)")
+            # FUNCTIONAL check: installed — now prove it RUNS (validated == ran). The whole
+            # -c payload is one shell token, so the expression may use either quote style;
+            # it can assume the import only when that import is one that works.
+            if functional_check:
+                assumed = f"import {import_check_name}; " if imported else ""
+                functional_command = f"python -c {_sh_payload(assumed + functional_check)}"
                 fresult = _ms._env_mgr.run_in_env(env_name, functional_command, timeout=600)
                 if fresult.get("returncode") != 0:
                     result["returncode"] = fresult.get("returncode") or 1
                     result["success"]    = False
                     result["functional_check_failed"] = True
+                    why = (f"{name} imports but did not run" if imported else
+                           f"{name} is installed and the check did not pass; `import "
+                           f"{import_check_name}` does not import it, so the check runs as "
+                           f"written and must import what it uses")
                     result["stderr"] = (result.get("stderr") or "") + (
-                        f"\n[functional check failed — {name} imports but did not run]\n"
+                        f"\n[functional check failed — {why}]\n"
                         f"{(fresult.get('stderr') or '')[-300:]}")
                 else:
                     result["functional_command"] = functional_command

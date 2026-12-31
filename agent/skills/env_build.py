@@ -129,9 +129,10 @@ class EnvBuild:
             if shape and _honesty.evidence_shape_violation(
                     v.get("check", ""), v.get("tool", ""), v.get("tool_aliases") or (),
                     require_tool_token=False) is None:
-                # Only the token clause failed: the evidence invokes a command that is not
-                # the package's name. The built image says which commands the package
-                # ships; verify_in_image reads them and applies the clause then.
+                # Only the token clause failed: the evidence invokes a command, or imports
+                # a module, that is not the package's name. The built image says which
+                # commands and modules the package ships; verify_in_image reads them and
+                # applies the clause then.
                 v["tool_aliases_pending"] = True
                 continue
             if shape:
@@ -207,9 +208,10 @@ class EnvBuild:
                 return broke("env_build.evidence_shape", success=False, stage="evidence",
                              tool=v.get("tool", ""), label=v.get("label", ""),
                              evidence=v.get("check", ""),
-                             error=shape + (f"; the commands the package ships in the image are "
-                                            f"{', '.join(names)}" if names else
-                                            "; the package ships no bin/ command in the image"))
+                             error=shape + (f"; the commands and Python modules the package "
+                                            f"ships in the image are {', '.join(names)}" if names else
+                                            "; the package ships no command and no Python module "
+                                            "in the image"))
         # A check that ends by falling back to a PATH lookup is run without that ending;
         # the lookup is asked only when the tool started and knew none of the flags tried
         # (`env_honesty.lookup_ending`), and the row records the check that passed.

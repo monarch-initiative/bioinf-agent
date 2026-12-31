@@ -84,7 +84,7 @@ def test_the_built_image_says_which_commands_satisfy_the_clause(monkeypatch):
                          "check": "gcloud version", "engine_coupled": True, "tool_aliases_pending": True}])
     inst.cb.names = []
     out = inst.verify_in_image("img")
-    assert out["code"] == "env_build.evidence_shape" and "ships no bin/ command" in out["error"]
+    assert out["code"] == "env_build.evidence_shape" and "ships no command and no Python module" in out["error"]
 
 
 def test_a_check_refused_once_the_image_is_built_is_the_builds_answer(monkeypatch):
@@ -101,7 +101,7 @@ def test_a_check_refused_once_the_image_is_built_is_the_builds_answer(monkeypatc
     out = inst.run()
     assert (out["outcome"], out["code"]) == ("broke", "env_build.evidence_shape"), out
     assert out["success"] is False and out["image"] == "demo:1.0"
-    assert "ships no bin/ command" in out["error"]
+    assert "ships no command and no Python module" in out["error"]
 
 
 def test_the_adopt_path_probes_the_image_for_the_packages_commands(monkeypatch):

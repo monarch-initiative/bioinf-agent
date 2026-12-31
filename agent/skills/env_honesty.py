@@ -326,7 +326,8 @@ def evidence_kind(evidence: str, tool: str = "", aliases: Iterable[str] = ()) ->
     Comments are dropped, a `bash -c` wrapper opened, output plumbing stripped, then each
     segment's command word is read: a PATH lookup or a file inspector proves nothing ran; the
     tool (or a command the package ships, `aliases`) as the command word is a run; an
-    interpreter is a run when `_interpreter_runs` says so. With no tool token to anchor on,
+    interpreter is a run when `_interpreter_runs` says so of the tool or of a Python module
+    the package installs (also among `aliases`). With no tool token to anchor on,
     any segment whose command word is neither a lookup nor an inspector counts as a run."""
     from agent.models.core_data import _SHELL_PRELUDE
     raw = (evidence or "").strip()
@@ -444,9 +445,9 @@ def evidence_shape_violation(evidence: str, tool: str = "",
     """Return a reason string if `evidence` is a cheat shape, else None. Public so
     a face (MCP/CLI) can pre-flight an agent-authored evidence before a build.
     `aliases` are the other structural names of the same artifact (a run-by-path
-    repo's entrypoint file, the commands a package ships) that satisfy the token rule
-    beside `tool`. `require_tool_token=False` skips that one clause, for a caller that
-    applies it later with the names read off the built image.
+    repo's entrypoint file, the commands a package ships, the Python modules it installs)
+    that satisfy the token rule beside `tool`. `require_tool_token=False` skips that one
+    clause, for a caller that applies it later with the names read off the built image.
 
     DEFENSE IN DEPTH, NOT THE DEFENSE. This reads a string, and a string rule cannot win
     against a string author — the audit walked through the previous version with four
