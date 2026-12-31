@@ -20,7 +20,12 @@
 #   4. Bootstrap the core toolkit env (./envs/bioinf_core_tools) + the test-data
 #      corpus (./resources/: chr22 reference + the read datasets + phenopacket).
 #      Multi-GB of downloads — this is most of setup's wall clock.
-#   5. Run the systems check (doctor.py). Every FAIL names its fix.
+#   5. Run the systems check (doctor.py), whatever step 4 answered. Every FAIL
+#      names its fix.
+#
+# It ends with "setup complete." and status 0 only when step 4 put every dataset
+# the corpus requires on disk and the check has no FAIL row. Otherwise its last
+# lines say what is not there, and it exits 1.
 #
 # Idempotent: re-running skips what already exists and re-verifies the rest.
 # It never deletes anything.
@@ -118,6 +123,13 @@ if [ "$MODE" = "check" ]; then
     exec python3 "$PROJECT_ROOT/scripts/doctor.py"
 fi
 
+# --- 0. docker, said early -----------------------------------------------------
+# Nothing setup does needs Docker and everything the agent does afterwards does, so a
+# machine without it hears so before the downloads, not in the last row of the check.
+if ! docker version --format '{{.Server.Version}}' >/dev/null 2>&1; then
+    say "note: Docker is not running (or not installed). Setup goes on; the systems check at the end fails until it is."
+fi
+
 # --- 1. private conda ----------------------------------------------------------
 bioinf_find_conda >/dev/null || install_private_conda
 # Also puts it on PATH, which is how child scripts and EnvManager find it.
@@ -152,13 +164,22 @@ say "installing bioinf-agent (editable) into the runtime env..."
 say "installed: $("$RUNTIME_PY" -c 'import fastmcp; print("fastmcp", fastmcp.__version__)')"
 
 # --- 4. core toolkit + test data --------------------------------------------
-say "bootstrapping the core toolkit env + test-data corpus (multi-GB downloads)..."
-"$PROJECT_ROOT/scripts/setup_core_test_data.sh"
+say "bootstrapping the core toolkit env + test-data corpus..."
+data_status=0
+"$PROJECT_ROOT/scripts/setup_core_test_data.sh" || data_status=$?
 
 # --- 5. systems check --------------------------------------------------------
+# Run whatever step 4 answered, so one pass shows everything that is not right.
 say "running the systems check..."
-"$RUNTIME_PY" "$PROJECT_ROOT/scripts/doctor.py" || {
+check_status=0
+"$RUNTIME_PY" "$PROJECT_ROOT/scripts/doctor.py" || check_status=$?
+if [ "$data_status" -ne 0 ]; then
+    say "setup is NOT complete: the core toolkit and test-data step ended with status $data_status; its lines above say what failed."
+    say "Run ./scripts/setup.sh again: it keeps what is there and fetches only what is missing."
+    exit 1
+fi
+if [ "$check_status" -ne 0 ]; then
     say "setup finished, but the systems check has FAIL rows above — each names its fix."
     exit 1
-}
+fi
 say "setup complete. Next: run 'claude' from the repo root and drive the bioinf tools."

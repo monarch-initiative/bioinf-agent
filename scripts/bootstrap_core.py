@@ -38,6 +38,7 @@ from agent.skills.core_test_data import (
     add_core_pod5_data,
     add_core_test_data,
     add_phenopacket,
+    corpus_gaps,
 )
 from agent.skills.env_manager import EnvManager
 from agent.skills.package_search import PackageSearch
@@ -114,18 +115,19 @@ def load_datasets() -> dict:
 def install_core_tools(config: dict) -> dict[str, Any]:
     env_name      = config["core_tools"]["env_name"]
     env_path      = workspace.conda_envs_dir() / env_name
-    pipelines_dir = workspace.environments_dir()
+    env_mgr       = EnvManager(config)
 
-    # Idempotency: if env exists AND a finalized spec exists, skip
-    existing = [p for p in pipelines_dir.glob(f"{env_name}_*.yaml")
-                if not p.name.endswith(".draft.yaml")]
-    if env_path.exists() and existing:
-        log(f"SKIP: {env_name} already installed (spec: {existing[0].name})")
-        return {"skipped": True, "env_path": str(env_path), "spec_path": str(existing[0])}
+    # Idempotency: an env that is there, and in which every tool answers, is kept as it is.
+    if env_path.exists():
+        silent = [name for name, _channel, check in CORE_TOOLS_PACKAGES
+                  if name != "conda-pack" and not env_mgr.verify(env_name, name, check).get("success")]
+        if not silent:
+            log(f"SKIP: {env_name} is installed and every tool in it answers")
+            return {"skipped": True, "env_path": str(env_path)}
+        log(f"{env_name} is there, but {', '.join(silent)} did not answer: installing again")
 
     state      = PipelineState(config)
     pkg_search = PackageSearch(config)
-    env_mgr    = EnvManager(config)
 
     r = state.start(env_name,
         "Core bioinf tooling: output validation (samtools / bcftools / seqkit) "
@@ -497,16 +499,25 @@ def main() -> None:
     pk_ok = sum(1 for r in datasets["phenopackets"] if r["success"])
     pk_tot = len(datasets["phenopackets"])
 
+    gaps = corpus_gaps(workspace.resources_root() / f"core_test_data_{args.genome_build}", load_datasets())
+
     log("")
-    log("=== Bootstrap complete ===")
-    log(f"  Core tools env: {install.get('env_path', '(skipped)')}")
-    log(f"  Spec:           {Path(install.get('saved_yaml', '')).name if install.get('saved_yaml') else '(already installed)'}")
+    log("=== Bootstrap summary ===")
+    log(f"  Core tools env: {install.get('env_path')}" + (" (already installed)" if install.get("skipped") else ""))
     log(f"  Reference:      {genome['fasta']}")
     log(f"  Short-read:     {sr_ok}/{sr_tot} OK")
     log(f"  Long-read:      {lr_ok}/{lr_tot} OK (best-effort)")
     log(f"  POD5:           {p5_ok}/{p5_tot} OK (best-effort)")
     log(f"  Phenopackets:   {pk_ok}/{pk_tot} OK")
     log(f"  Smoke test:     {'PASSED' if smoke.get('passed') else 'SKIPPED' if smoke.get('skipped') else 'FAILED'}")
+    if gaps["best_effort"]:
+        log(f"  Not fetched (best-effort, nothing in setup needs them): {', '.join(gaps['best_effort'])}")
+    if gaps["required"]:
+        log("")
+        log(f"NOT COMPLETE: {len(gaps['required'])} dataset(s) the corpus declares are not in it: "
+            f"{', '.join(gaps['required'])}")
+        log("Run ./scripts/setup.sh again: it keeps what is there and fetches only what is missing.")
+        sys.exit(3)
     log("")
     log("Next — drive it from Claude Code (run `claude` in the repo root), e.g.:")
     log("  > Install samtools 1.21 and freeze it into an HPC-shippable image.")

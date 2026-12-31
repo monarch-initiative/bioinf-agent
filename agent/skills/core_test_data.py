@@ -26,6 +26,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from agent.models.core_data import (
     PLATFORM_FAMILY,
     PLATFORM_READ_TYPE,
@@ -236,6 +238,46 @@ def _measure_read_length(fastq_gz: Path) -> int | None:
     except Exception:
         pass
     return max_len if max_len else None
+
+
+#: Groups of `config/core_datasets.yaml` whose fetch is best-effort: large public archives
+#: that are not always reachable, which nothing in setup or its own check needs.
+BEST_EFFORT_GROUPS = ("long_read", "pod5")
+
+
+def corpus_gaps(core_dir: Path, declared: dict) -> dict[str, list[str]]:
+    """The datasets `declared` (the content of `config/core_datasets.yaml`) names that the
+    manifest under `core_dir` does not list: `{"required": [...], "best_effort": [...]}`,
+    a read dataset by its accession and a phenopacket by its source URL. A manifest that
+    is absent or unreadable lists nothing. Setup's exit status and the systems check both
+    read the corpus through here."""
+    try:
+        manifest = yaml.safe_load((core_dir / "manifest.yaml").read_text())
+    except (OSError, yaml.YAMLError):
+        manifest = None
+    if not isinstance(manifest, dict):
+        manifest = {}
+    packets = manifest.get("phenopackets")
+    listed = {str(p.get("source_url")) for p in (packets if isinstance(packets, list) else []) if isinstance(p, dict)}
+
+    def collect(node: Any) -> None:
+        if isinstance(node, dict):
+            if node.get("accession"):
+                listed.add(str(node["accession"]))
+            for value in node.values():
+                collect(value)
+        elif isinstance(node, list):
+            for value in node:
+                collect(value)
+
+    collect(manifest.get("sequencing_data"))
+    gaps: dict[str, list[str]] = {"required": [], "best_effort": []}
+    for group, entries in (declared or {}).items():
+        for entry in entries or []:
+            name = str(entry.get("accession") or entry.get("source_url") or "")
+            if name and name not in listed:
+                gaps["best_effort" if group in BEST_EFFORT_GROUPS else "required"].append(name)
+    return gaps
 
 
 def _registered(core_dir: Path, log: list[str], on_disk: str, answer: dict) -> dict:
