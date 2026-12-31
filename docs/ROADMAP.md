@@ -132,14 +132,16 @@ it) replaced the recorded-run design. These are the things that design did and t
 does not, the limits of a proof run on a cluster, and the limits of a run. Each says
 what is true today so a later block starts from it; where one is a ruling it says so.
 
-- **The written pipeline has run on one real cluster, at three rows.** On 2026-12-30 the
-  whole path passed there, over the Globus wire: two images staged, a reference fetched
-  and indexed on a compute node, reads uploaded, the proof, a production launch with a
-  failing row (that sample failed with the aligner's own words and the others ran to the
-  end), the corrected relaunch (what had finished was reused), a first launch into a
-  directory that already held a file, a stage that runs its script by name, a task the
-  scheduler refused (the run ended in order, the scheduler's words in the answer), and
-  the results pulled back and compared. Not yet run there: more than three rows, a
+- **The written pipeline has run on one real cluster, at up to 25 rows.** On 2026-12-30
+  the whole path passed there, over the Globus wire: two images staged, a reference
+  fetched and indexed on a compute node, reads uploaded, the proof, a production launch
+  with a failing row (that sample failed with the aligner's own words and the others ran
+  to the end), the corrected relaunch (what had finished was reused), a first launch into
+  a directory that already held a file, a stage that runs its script by name, a task the
+  scheduler refused (the run ended in order, the scheduler's words in the answer), the
+  same failing row among 25 (left out of one relaunch, put back corrected in the next:
+  the 72 finished tasks were reused each time), and the results pulled back and
+  compared. Not yet run there: more than 25 rows, a
   queue that makes a job wait, a task killed for memory or for time, a node failure, a
   GPU stage, an upload over 5 GiB, and the scp wire. The path was rehearsed first on a
   local stand-in (one container with a real SLURM and its accounting, Apptainer,
@@ -190,9 +192,11 @@ what is true today so a later block starts from it; where one is a ruling it say
 - **On a cluster a relaunch does not notice a data file replaced in place by one of the
   same size** (`cache = 'lenient'`: path and size, no date). It does notice an edit to
   the samplesheet or to a script (`checksum_of`).
-- **Nothing larger than a few samples has run.** The generated config holds a run to
-  500 jobs queued or running and 100 submissions a minute; neither number, nor the
-  manager job's own request, has been measured against a large samplesheet.
+- **Nothing larger than a few dozen samples has run.** The largest runs are 40 rows on
+  this machine (121 tasks) and 25 rows on a cluster (76 tasks). The generated config
+  holds a run to 500 jobs queued or running and 100 submissions a minute; neither
+  number, nor the manager job's own request, has been measured against a large
+  samplesheet.
 - **How a reference was built is not in the pipeline's record.** The record anchors
   every shared file a param names; what made the file is recorded beside it
   (`.run_command.jsonl`, `<file>.source.json`, an acquisition's manifest and sha256
