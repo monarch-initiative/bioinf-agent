@@ -847,7 +847,10 @@ def _set_modes_remote(env: dict, run_dir: str, modes: Mapping[str, int], *, time
     by_mode: dict[int, list[str]] = {}
     for rel, mode in sorted(modes.items()):
         by_mode.setdefault(mode, []).append(q(f"{run_dir}/{rel}"))
-    script = " && ".join(f"chmod {mode:o} {' '.join(paths)}" for mode, paths in sorted(by_mode.items()))
+    # A transfer wrote these from another node a moment ago, and this node may still hold
+    # "not there" for them: `seen` has it look again before chmod is asked.
+    script = (_SEEN_FN + "".join(f"seen {path} || :; " for _, paths in sorted(by_mode.items()) for path in paths)
+              + " && ".join(f"chmod {mode:o} {' '.join(paths)}" for mode, paths in sorted(by_mode.items())))
     res = subprocess.run(_ssh_argv(env, _login_shell(script)), capture_output=True, text=True, timeout=timeout)
     if res.returncode != 0:
         raise _Refusal(broke("run_production.modes_not_set",
@@ -1031,9 +1034,11 @@ def _move_incoming_remote(env: dict, run_dir: str, names: list[str], *, timeout:
     staging directory; one ssh hop. A name that appeared meanwhile is left where it is,
     the staging directory cannot be removed, and the launch stops there."""
     q = shlex.quote
-    script = " && ".join([f"cd {q(run_dir)}"]
-                         + [f"mv -n {q(_INCOMING + '/' + n)} {q(n)} && echo {q('MOVED=' + n)}" for n in names]
-                         + [f"rmdir {q(_INCOMING)}"])
+    # the transfer wrote the staging directory from another node a moment ago: look again first
+    script = (_SEEN_FN + "".join(f"seen {q(f'{run_dir}/{_INCOMING}/{n}')} || :; " for n in names)
+              + " && ".join([f"cd {q(run_dir)}"]
+                            + [f"mv -n {q(_INCOMING + '/' + n)} {q(n)} && echo {q('MOVED=' + n)}" for n in names]
+                            + [f"rmdir {q(_INCOMING)}"]))
     res = subprocess.run(_ssh_argv(env, _login_shell(script)), capture_output=True, text=True, timeout=timeout)
     if res.returncode != 0:
         moved = [ln[len("MOVED="):] for ln in (res.stdout or "").splitlines() if ln.startswith("MOVED=")]

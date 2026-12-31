@@ -608,6 +608,34 @@ def test_a_first_launch_leaves_the_scripts_executable_whatever_the_wire_kept(tmp
     assert not (run / ".incoming").exists()
 
 
+def test_the_hops_after_a_transfer_look_again_before_they_touch_what_it_wrote(tmp_path, monkeypatch):
+    """A login node keeps a lookup's "not there" for a path another node wrote since (NFS):
+    on a cluster, chmod was refused the run's files 20 s after Globus had put them in
+    place. The hops that follow a transfer ask `seen` about every file they are about to
+    touch, before they touch any."""
+    from agent.skills import run_production as rp
+    from agent.skills.snapshot import _SEEN_FN
+    pdir, rels = _a_pipeline_with_scripts(tmp_path)
+    _a_wire_that_keeps_no_modes(monkeypatch, tmp_path / "staging")
+    sent = _through_bash(monkeypatch, tmp_path)
+    run = tmp_path / "cluster" / "run1"
+    run.mkdir(parents=True)
+    (run / "notes.txt").write_text("mine\n")
+    rp._materialize_remote(project_name="demo", env={"host": "hpc.example.invalid", "user": "u"}, env_name="hpc",
+                           run_dir=str(run), pdir=pdir, rels=rels, reused=False, changed={}, refresh=[],
+                           held=["notes.txt"], access_path=None, timeout=30)
+    move, modes = (shlex.split(cmd)[-1].removeprefix("echo; ") for cmd in sent)
+    q = shlex.quote
+    assert move.startswith(_SEEN_FN) and modes.startswith(_SEEN_FN)
+    looked, moved = move[len(_SEEN_FN):].split("cd ", 1)
+    assert looked == "".join(f"seen {q(f'{run}/.incoming/{n}')} || :; " for n in [".pipeline", "bin", "launcher.sh", "main.nf"])
+    assert moved.count("mv -n ") == 4
+    looked, changed = modes[len(_SEEN_FN):].split("chmod ", 1)
+    assert looked == "".join(f"seen {q(f'{run}/{rel}')} || :; " for rel in ["bin/merge.R", "bin/it's a script.py", "launcher.sh"])
+    survives = _bash("set -e; " + _SEEN_FN + f"seen {q(str(run / 'nope'))} || :; echo DONE")
+    assert survives.stdout.split() == ["DONE"], "a login profile's `set -e` does not end the hop at a file that is not there"
+
+
 def test_a_relaunch_sets_the_bits_again_so_a_launch_that_stopped_before_them_is_put_right(tmp_path, monkeypatch):
     from agent.skills import run_production as rp
     pdir, rels = _a_pipeline_with_scripts(tmp_path)
