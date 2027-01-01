@@ -604,6 +604,10 @@ class TestConfig:
         assert ("profiles {\n"
                 "    local {\n"
                 "        docker.enabled = true\n"
+                "        // A task writes only into its own working directory. Docker is handed the folder that\n"
+                "        // holds everything a task reads (the one its inputs and this directory share, which\n"
+                "        // can be your home directory), and with this it is handed read-only.\n"
+                "        docker.writableInputMounts = false\n"
                 "        process {\n"
                 "            executor = 'local'\n"
                 "            // the frozen image by its immutable id; docker knows it here as bioinf_rnaseq_cli:latest\n"
@@ -1190,9 +1194,13 @@ class TestRealNextflow:
         assert "process.executor = 'local'\n" in local.stdout
         assert f"process.container = '{DIGEST}'\n" in local.stdout
         assert "docker.enabled = true\n" in local.stdout
+        assert "docker.writableInputMounts = false\n" in local.stdout
         slurm = _nextflow(d, "config", "-flat", "-profile", "slurm")
         assert slurm.returncode == 0, slurm.stdout + slurm.stderr
         assert "process.executor = 'slurm'\n" in slurm.stdout
+        assert "docker." not in slurm.stdout
+        # an option this Nextflow does not know is one it ignores: it says so, and nothing is set
+        assert "Unrecognized config option" not in local.stdout + local.stderr + slurm.stdout + slurm.stderr
         assert f"process.container = '{SIF}'\n" in slurm.stdout
         assert "process.cache = 'lenient'\n" in slurm.stdout
         assert "process.beforeScript = 'module load apptainer/1.5.0'\n" in slurm.stdout

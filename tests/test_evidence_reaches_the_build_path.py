@@ -33,7 +33,12 @@ class _Build:
         self.tool_specs = getattr(self, "tool_specs", []) + [spec]
         return self
 
+    def add_check(self, tool, command):
+        self.checks = getattr(self, "checks", []) + [(tool, command)]
+        return self
+
     def run(self):
+        self.ran = True
         return {"success": True, "verifications": []}
 
     def request_key(self):
@@ -107,3 +112,54 @@ def test_authored_evidence_replaces_a_jar_tools_recorded_verify_command(monkeypa
     assert spec["tool"] == "exomiser" and spec["evidence"] == AUTHORED_JAR
     eb = _build(monkeypatch, _jar_spec(), conda_deps=[], primary_tools=["exomiser"])
     assert eb.tool_specs[0]["evidence"] == PIPED, "nothing authored: the recorded check stands"
+
+
+def _a_release_binary_and_no_conda_layer(monkeypatch):
+    """A draft whose one install is a release binary: no conda package, so no conda layer."""
+    monkeypatch.setattr(env_freeze._freeze, "non_conda_installs",
+                        lambda spec: [{"name": "seqkit", "type": "binary", "install_method": {"type": "binary"}}])
+    monkeypatch.setattr(env_freeze, "_map_install", lambda x, platform="linux/amd64", **k: {
+        "outcome": "proven", "spec": {"tool": "seqkit", "purpose": "seqkit (release binary)",
+                                      "command": "curl -L https://example.invalid/seqkit.tar.gz | tar xz",
+                                      "evidence": "seqkit version"}})
+
+
+def test_a_requested_tool_that_nothing_installs_is_refused_before_the_build(monkeypatch):
+    """With no conda layer the tool got no check at all, and the environment was registered
+    as proven for a tool that was never installed."""
+    _a_release_binary_and_no_conda_layer(monkeypatch)
+    monkeypatch.setattr(env_freeze, "EnvBuild", _Build)
+    _Build.made.clear()
+    out = env_freeze.build_env_image({}, name="x", platform="linux/amd64", conda_deps=[],
+                                     primary_tools=["seqkit", "ghost"])
+    assert (out["outcome"], out["code"]) == ("refused", "build.tool_not_installed"), out
+    assert out["tools"] == ["ghost"] and out["installed"] == ["seqkit"]
+    assert "ghost" in out["error"] and "evidence=" in out["remedy"]
+    assert not any(getattr(b, "ran", False) for b in _Build.made), "refused, and still built"
+
+
+def test_the_callers_own_check_stands_for_a_tool_no_install_step_is_named_for(monkeypatch):
+    _a_release_binary_and_no_conda_layer(monkeypatch)
+    eb = _build(monkeypatch, {}, conda_deps=[], primary_tools=["seqkit", "seqkit-helper"],
+                evidence={"seqkit-helper": "seqkit-helper --version"})
+    assert eb.checks == [("seqkit-helper", "seqkit-helper --version")] and eb.ran
+    assert [s["tool"] for s in eb.tool_specs] == ["seqkit"]
+
+
+def test_a_tool_every_install_step_accounts_for_builds_as_before(monkeypatch):
+    _a_release_binary_and_no_conda_layer(monkeypatch)
+    eb = _build(monkeypatch, {}, conda_deps=[], primary_tools=["seqkit"])
+    assert eb.ran and not getattr(eb, "checks", [])
+
+
+def test_freeze_answers_with_the_tool_that_nothing_installs():
+    from agent.mcp_tools.freeze_tools import _build_failure
+    from agent.skills.outcomes import refused
+    br = refused("build.tool_not_installed", success=False, stage="route", tools=["ghost"],
+                 installed=["seqkit"], error="ghost: requested, but no install step records it", remedy="name it")
+    out = _build_failure(br, {}, [], "seqkit|linux/amd64|none", {"found": False}, {})
+    assert (out["outcome"], out["code"]) == ("refused", "freeze.tool_not_installed"), out
+    assert out["tools"] == ["ghost"] and out["installed"] == ["seqkit"]
+    assert out["error"].startswith("ghost:") and out["remedy"] == "name it"
+    assert out["request_key"] == "seqkit|linux/amd64|none"
+

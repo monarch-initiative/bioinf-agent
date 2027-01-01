@@ -89,6 +89,18 @@ def test_the_hpc_extra_carries_the_globus_cli():
     assert "[dev,hpc]" in (ROOT / "scripts" / "setup.sh").read_text()
 
 
+def test_the_package_states_its_licence_as_current_setuptools_reads_it():
+    """setup.sh builds the package with the newest setuptools its floor allows. The table
+    form (`license = {text = …}`) and a licence classifier are forms setuptools has said
+    it will stop building; the SPDX string that replaces them needs setuptools 77."""
+    import tomllib
+    py = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    assert py["project"]["license"] == "BSD-3-Clause"
+    assert py["project"]["license-files"] == ["LICENSE"] and (ROOT / "LICENSE").is_file()
+    assert not [c for c in py["project"]["classifiers"] if c.startswith("License ::")]
+    assert py["build-system"]["requires"] == ["setuptools>=77"]
+
+
 # --- the doctor's docker rows ----------------------------------------------------
 
 def test_the_doctor_reports_the_docker_vms_memory_and_cpus(doctor, monkeypatch):

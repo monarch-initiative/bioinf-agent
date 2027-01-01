@@ -815,12 +815,31 @@ def build_env_image(
         has_flag_bearing_pip=bool(pip_with_flags) or source_needs_pip,
     )
     authored = {str(k): str(v) for k, v in (evidence or {}).items() if v}
+    non_conda_names = {x.get("name", "") for x in non_conda}
+    # the requested tools no install step is named for: the conda layer's, when there is one
+    unrecorded = [t for t in primary_tools if t not in non_conda_names]
     if all_conda:
-        non_conda_names = {x.get("name", "") for x in non_conda}
-        verify = [(t, authored.get(t) or _conda_presence_check(t))
-                  for t in primary_tools if t not in non_conda_names]
+        verify = [(t, authored.get(t) or _conda_presence_check(t)) for t in unrecorded]
         verify += _java_version_verifications(non_conda)
         eb.add_conda(all_conda, verify=verify)
+    else:
+        # No conda layer either: nothing in this build puts such a tool in the image, and
+        # without a check of the caller's own nothing would look for it there.
+        unchecked = [t for t in unrecorded if t not in authored]
+        if unchecked:
+            installed = sorted(n for n in non_conda_names if n)
+            it = "it" if len(unchecked) == 1 else "them"
+            return refused(
+                "build.tool_not_installed", success=False, stage="route", tools=unchecked, installed=installed,
+                error=f"{', '.join(unchecked)}: requested, but no install step records {it} and this "
+                      f"environment has no conda layer to hold {it}, so nothing would put {it} in the image "
+                      f"or check for {it} there"
+                      + (f"; the install steps record: {', '.join(installed)}" if installed else ""),
+                remedy="name each tool as its install step does (`installed`), or record the missing install "
+                       "first; for a second command that one of those installs ships, pass "
+                       "evidence={tool: '<a command that runs it>'}")
+        for t in unrecorded:
+            eb.add_check(t, authored[t])
     if pip_installs:
         # Move-to-end dedup in installed_packages means a successful pip retry's
         # entry supersedes a failed earlier attempt for the same package; the

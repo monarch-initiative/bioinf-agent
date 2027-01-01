@@ -37,14 +37,15 @@ from agent.skills.resources import _semantic_versions
 def _authors_image_adopt_no_observed_version() -> dict:
     """talos compiled from source in the authors' Dockerfile: ABSENT from the SBOM,
     no biocontainer tag, and its in-image evidence prints no version-shaped token.
-    The request_key carries the REQUESTED version (7.0.2). There is no honest
-    installed version to show — the OLD renderers echoed the request here."""
+    The record carries the REQUESTED version (7.0.2), and its key is the image. There
+    is no honest installed version to show — the OLD renderers echoed the request here."""
     return {
         "name": "talos", "mode": "adopt", "build_method": "adopt-image",
         "image": "ghcr.io/populationgenomics/talos@sha256:abc123",
         "image_digest": "sha256:abc123", "content_digest": "sha256:def456",
         "platform": "linux/amd64", "created_at": "2026-07-07T00:00:00Z",
-        "request_key": "talos=7.0.2|linux/amd64|none",
+        "request_key": "image:ghcr.io/populationgenomics/talos@sha256:abc123|linux/amd64|none",
+        "version": "7.0.2",
         "requested_tools": ["talos"],
         "resolved_packages": [{"name": "cyvcf2", "version": "0.30.0", "kind": "pypi"}],
         "verifications": [{"label": "talos", "tool": "talos", "check": "talos --help",
@@ -183,7 +184,7 @@ def _recipe_for(record: dict) -> dict:
     grafted on (W4), mirroring freeze_tools / freeze_from_image."""
     from agent.skills.env_recipe import extract_recipe
     rk = record.get("request_key", "")
-    ver = rk.split("=", 1)[1].split("|")[0] if "=" in rk else ""
+    ver = record.get("version") or (rk.split("=", 1)[1].split("|")[0] if "=" in rk else "")
     r = extract_recipe(
         None, name=record["name"], version=ver,
         conda_deps=record.get("conda_specs") or [],
@@ -261,7 +262,8 @@ def test_recipe_md_h1_title_carries_no_requested_version():
     from agent.skills.env_recipe_render import render_recipe_markdown
     rec = {
         "name": "talos", "mode": "adopt", "build_method": "adopt-image",
-        "request_key": "talos=11.0.0|linux/amd64|none",
+        "request_key": "image:ghcr.io/populationgenomics/talos:11.0.0|linux/amd64|none",
+        "version": "11.0.0",
         "requested_tools": ["talos"], "platform": "linux/amd64",
         "content_digest": "sha256:" + "de" * 32,
         "resolved_packages": [{"name": "talos", "version": "10.5.0"}],

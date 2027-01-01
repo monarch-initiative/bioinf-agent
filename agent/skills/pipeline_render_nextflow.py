@@ -1002,6 +1002,10 @@ def _render_config(record: PipelineRecord, ctx: _Context) -> str:
     L: list[str] = [f"// {ctx.header}", ""]
     # Each profile names the image it runs, so params.yaml carries nothing about WHERE.
     L += ["profiles {", f"{_INDENT}local {{", f"{_INDENT * 2}docker.enabled = true",
+          f"{_INDENT * 2}// A task writes only into its own working directory. Docker is handed the folder that",
+          f"{_INDENT * 2}// holds everything a task reads (the one its inputs and this directory share, which",
+          f"{_INDENT * 2}// can be your home directory), and with this it is handed read-only.",
+          f"{_INDENT * 2}docker.writableInputMounts = false",
           f"{_INDENT * 2}process {{", f"{_INDENT * 3}executor = 'local'"]
     if len(ctx.images) == 1:
         im = ctx.images[0]

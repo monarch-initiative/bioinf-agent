@@ -84,7 +84,24 @@ def test_the_built_image_says_which_commands_satisfy_the_clause(monkeypatch):
                          "check": "gcloud version", "engine_coupled": True, "tool_aliases_pending": True}])
     inst.cb.names = []
     out = inst.verify_in_image("img")
-    assert out["code"] == "env_build.evidence_shape" and "ships no bin/ command" in out["error"]
+    assert out["code"] == "env_build.evidence_shape" and "ships no command and no Python module" in out["error"]
+
+
+def test_a_check_refused_once_the_image_is_built_is_the_builds_answer(monkeypatch):
+    """The refusal carries no verifications, and the build went on to read them: a
+    KeyError after the image was built, in place of the refusal that names the commands."""
+    inst = _build_inst([{"label": "google-cloud-sdk", "tool": "google-cloud-sdk",
+                         "check": "gcloud version", "engine_coupled": True, "tool_aliases_pending": True}])
+    inst.cb.names = []
+    inst.name, inst.version = "demo", "1.0"
+    monkeypatch.setattr(inst, "build", lambda: {"success": True})
+    monkeypatch.setattr(inst, "freeze", lambda: {"success": True, "image": "demo:1.0"})
+    inst.cb.image_digest = lambda image: "sha256:abc"
+    inst.cb.close = lambda: None
+    out = inst.run()
+    assert (out["outcome"], out["code"]) == ("broke", "env_build.evidence_shape"), out
+    assert out["success"] is False and out["image"] == "demo:1.0"
+    assert "ships no command and no Python module" in out["error"]
 
 
 def test_the_adopt_path_probes_the_image_for_the_packages_commands(monkeypatch):

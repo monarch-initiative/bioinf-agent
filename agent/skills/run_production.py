@@ -1,7 +1,7 @@
 """
 run_production — run a BUILT pipeline in production on a compute env.
 
-ONE verb, `run_production_pipeline(project, env, pipeline, run_dir, …)`. The pipeline
+ONE verb, `run_production_pipeline(project_name, compute_env_name, pipeline, run_dir, …)`. The pipeline
 directory — what `build_pipeline` wrote under <workspace>/pipelines/<name>/ — is copied
 into `run_dir` on the env named, the caller's samplesheet becomes its samples.csv, and
 the run starts the one way a pipeline runs: `sbatch launcher.sh` on an ssh env,

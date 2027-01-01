@@ -50,7 +50,7 @@ from typing import Any, Optional
 _shq = shlex.quote
 
 from agent.models.core_data import ShippedBinary as _ShippedBinary, sha256_text
-from agent.skills import env_recipe, env_recipe_render
+from agent.skills import env_recipe, env_recipe_render, freeze as _freeze
 from agent.skills.container_build import BASE_IMAGE as _CB_BASE_IMAGE
 from agent.skills import _proc
 from agent.skills.outcomes import proven, refused, broke, degraded
@@ -265,6 +265,10 @@ def inspect_image(*, image: str, command: str, platform: str = "linux/amd64",
 _CONTROL_IMAGE = _CB_BASE_IMAGE
 
 
+#: Exit statuses of a control run that say nothing about the tool.
+_CONTROL_NO_ANSWER = {124: "it timed out", 125: "docker could not run the container"}
+
+
 def _evidence_discriminates(platform: str, evidence: str) -> tuple:
     """Does this evidence command actually distinguish "the tool is here" from "it is not"?
 
@@ -274,8 +278,9 @@ def _evidence_discriminates(platform: str, evidence: str) -> tuple:
       "vacuous"         — it PASSED in the control image too. It would pass anywhere; it
                           proves nothing about what we are shipping.
       "unchecked"       — the control could not be run (no docker / no network / the
-                          control image would not start). NOT a pass: absence of a check
-                          is recorded as absence, never as compliance.
+                          control image would not start), or its run gave no answer (it
+                          timed out, or docker did not start the container). NOT a pass:
+                          absence of a check is recorded as absence, never as compliance.
 
     WHY AN EXPERIMENT AND NOT ANOTHER REGEX. `evidence` on this path is authored by the
     agent, and until now the only defense was `env_honesty.evidence_shape_violation`
@@ -304,6 +309,11 @@ def _evidence_discriminates(platform: str, evidence: str) -> tuple:
                 f"this command also exits 0 in a stock {_CONTROL_IMAGE.split('@')[0]} that "
                 f"does not contain the tool, so passing it in the shipped image proves "
                 f"nothing about the shipped image")
+    if res["rc"] in _CONTROL_NO_ANSWER:
+        # The command did not get to fail for want of the tool: the run was cut off, or
+        # docker never started the container. That is no answer, not a failure.
+        return ("unchecked", f"the control run gave no answer (rc={res['rc']}: "
+                             f"{_CONTROL_NO_ANSWER[res['rc']]}): {res['out'][:160]}")
     return ("discriminating", f"fails in a control image without the tool (rc={res['rc']})")
 
 
@@ -376,7 +386,6 @@ def freeze_from_image(
     platform: str = "linux/amd64",
     build_method: str = "adopt-image",
     dockerfile_source: Optional[dict] = None,
-    request_key: str = "",
     accelerator: Optional[dict] = None,
     gated: bool = False,
     licenses: Optional[list[str]] = None,
@@ -384,6 +393,11 @@ def freeze_from_image(
     evidence_timeout_s: int = EVIDENCE_TIMEOUT_DEFAULT_S,
 ) -> dict[str, Any]:
     """Register an EnvCache entry from an existing `image`, gated by the honesty contract.
+
+    The record's key is the image's own (`freeze.image_request_key`): `image` as given and
+    the platform. `version` is the version that was ASKED FOR of the first tool listed, the
+    one the image is for; the record keeps it and the reports set it beside the version
+    that tool states itself, flagging a difference. It names no record.
 
     `tools`: [{name, evidence}] — each evidence command must RUN the tool in-image and
     exit 0 (this is VALIDATED_IN_IMAGE; the caller owns making it exercise, not import).
@@ -530,9 +544,8 @@ def freeze_from_image(
     # -- assemble the record + run the honesty contract --
     primary = tools[0]["name"]
     version = version or ""
-    rkey = request_key or f"{primary}={version or (digest.split(':')[-1][:12])}|{platform}|none"
+    rkey = _freeze.image_request_key(image, platform)
     mode = "adopt" if build_method == "adopt-image" else "build"
-    from agent.skills import freeze as _freeze
     from agent.skills import locus as _locus
     # The authors' own image is the path most likely to be MULTI-ARCH — publishers
     # push an index, not a per-arch tag — and an index digest names no architecture
@@ -683,10 +696,6 @@ def freeze_from_image(
             record["adopt_pin_error"] = (
                 f"{image} carries no registry manifest digest — it was not pulled from a "
                 f"registry, so it cannot be pinned or re-pulled by anyone else")
-    # REGISTER AFTER THE PIN IS ON THE RECORD, NOT BEFORE: the attestation reads the
-    # CACHED record, so registering first writes `image_by_digest: None` into the
-    # cache and the provenance document loses the pin the recipe beside it carries.
-    env_cache.register(rkey, record)
     recipe = env_recipe.extract_recipe(
         None, name=name, version=version, conda_deps=[],
         primary_tools=[t["name"] for t in tools], platform=platform,
@@ -705,8 +714,8 @@ def freeze_from_image(
     recipe["resolved_packages"] = record.get("resolved_packages") or []
     recipe["system_packages"] = record.get("system_packages") or []
 
-    out_paths: dict[str, str] = {}
-    for label, fname, render in (
+    # The record is registered once the pin is on it and its files are written.
+    out_paths = _freeze.commit(env_cache, rkey, record, env_dir, (
         ("env_report", f"{name}.ENV.html",
          lambda: __import__("agent.skills.env_report_html", fromlist=["render_env_report_html"])
                  .render_env_report_html(record)),
@@ -717,12 +726,7 @@ def freeze_from_image(
          lambda: __import__("yaml").safe_dump(recipe, sort_keys=False)),
         ("recipe_md", f"{name}.recipe.md",
          lambda: env_recipe_render.render_recipe_markdown(recipe, record)),
-    ):
-        try:
-            (env_dir / fname).write_text(render())
-            out_paths[label] = str(env_dir / fname)
-        except Exception as e:
-            out_paths[label] = f"({label} render failed: {e!r})"
+    ))
 
     # SOFT advisory (never a refusal): requested tools whose evidence only FOUND the tool
     # present. Said so the agent can strengthen the evidence; the ENV report's headline

@@ -31,7 +31,7 @@ Apart from the code within this repo, you will need Docker (the daemon) running 
 ```bash
 git clone https://github.com/monarch-initiative/bioinf-agent
 cd bioinf-agent
-./scripts/setup.sh          # the system builds itself — allow time for multi-GB downloads
+./scripts/setup.sh          # the system builds itself: a few minutes and about 2 GB of disk
 ./scripts/setup.sh --check  # systems check only — PASS/FAIL per requirement, every FAIL names its fix
 ./scripts/config.sh --web   # the settings menu, in your browser (recommended, run without --web option for terminal based menu)
 ```
@@ -47,7 +47,7 @@ everything else **into the repo directory**, untracked. This produces a core set
   with the Globus CLI for file transfers (if applicable)
 - pulls the core toolkit env into `./envs/`
 - pulls the test-data corpus into `./resources/` — chr22 reference plus real sequencing
-  datasets for validating tools (the multi-GB part)
+  datasets for validating tools (about 150 MB)
 - runs the systems check — every FAIL names its fix
 
 Re-runs will skip what already exists and never delete anything that already exists.
@@ -160,7 +160,7 @@ Three ways to use the system (all use the same engine under the hood):
   tool grant flag is required or every call is denied. `scripts/experiments.py` runs such
   sessions from cold, in bulk, and measures them (see its docstring and `experiments/`).
 - To give the agent access to your HPC, you will need to login with the ssh profile you setup `ssh hpc-agent`
-- To give the agent access to globus connect for file transfers, you will need to login to globus via a `globus login` command
+- To give the agent access to globus connect for file transfers, you will need to login to globus via a `globus login` command (run `source scripts/activate.sh` first: the Globus CLI is in the runtime env)
 
 What does **not** work: Claude in the browser at claude.ai. A web session runs on
 Anthropic's servers, not your machine — it cannot see your Docker daemon, your built
@@ -231,7 +231,7 @@ otherwise. (The last six rows need an external compute env defined in the config
 |---|---|
 | *"Install samtools."* | Installs the latest version. The authors' own published image is tried first, then conda; when the community already publishes a pre-built container for a conda package, that image is used as-is (pinned by its digest) instead of building a new one. |
 | *"Install samtools 1.21."* | Installs exactly 1.21. The report shows the version you asked for next to the version that actually went in, so a substitution can never slip by. |
-| *"Install samtools 1.21."* — when this machine solved that last month | Nothing is re-installed: the environment built last time is returned as-is, matched by its digest. You can also just ask *"what's already installed here?"* |
+| *"Install samtools 1.21."* — when this machine solved that last month | Nothing is re-installed: the environment built last time is returned as-is, matched by its digest, under the name it was given then. You can also just ask *"what's already installed here?"* |
 | *"Install somalier 0.9.99."* — a version that was never released | Refused, and the refusal says where it looked. The system never swaps in a different version just to make the request succeed. |
 | *"Install cellranger."* — a name that several unrelated tools share | The name alone can't say which one you mean, and the system says so: its suggestion arrives flagged with every project that owns the name (10X Genomics' single-cell pipeline; an R spreadsheet utility) and with how to pin the right one — the wrong tool can never go in silently. |
 | *"Install fastp, HISAT2, samtools, and htseq-count."* | All four go into one conda environment — they come from the same packaging world, so they can be installed and run together. Each tool is still validated individually. |
@@ -380,7 +380,7 @@ build_pipeline(
               mapped_reads.tsv                  60 bytes  sha256 ebfb6f8b8d07…
      run      laptop: cd <a copy of <workspace>/pipelines/mapped_reads> && source <checkout>/scripts/activate.sh && nextflow run main.nf -profile local -params-file params.yaml -resume
               cluster: cd <a copy of it on the cluster> && sbatch launcher.sh
-              with_the_agent: run_production_pipeline(project, env, pipeline, run_dir, samplesheet=<your csv>)
+              with_the_agent: run_production_pipeline(project_name, compute_env_name, pipeline, run_dir, samplesheet=<your csv>)
 ```
 
 **What is on disk** under `<workspace>/pipelines/mapped_reads/`, readable and runnable without the agent (the generated workflow: [examples/mapped_reads/captured/main.nf](examples/mapped_reads/captured/main.nf)):

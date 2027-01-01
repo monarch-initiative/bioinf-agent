@@ -7,6 +7,8 @@ Two notions of identity (this is the "scale" unlock):
                    for cache LOOKUP: "have we already solved samtools=1.21 on
                    linux-64?" Channels drift, so the same request can resolve
                    differently over time — hence it is only a lookup handle.
+                   An image frozen as it is was asked for by its reference, and
+                   that is its key (`image_request_key`).
 
   content_digest — what was actually GOT: a sha256 over the resolved lock +
                    source commit_shas + binary/artifact sha256s + platform +
@@ -26,9 +28,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import tempfile
+import secrets
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from agent.skills import store_lock as _store_lock
 
@@ -109,6 +111,24 @@ def request_key(tools: list[tuple[str, str]], platform: str, accel: str = "none"
         if canon_lic:
             parts.append("lic:" + hashlib.sha256(canon_lic.encode()).hexdigest()[:12])
     return "|".join(parts)
+
+
+#: How the key of an image frozen as it is opens. A request for packages never has
+#: such a key: its key opens with a package's name, and no package's name holds a colon.
+IMAGE_KEY = "image:"
+
+
+def image_request_key(image: str, platform: str) -> str:
+    """The key of an image frozen AS IT IS (the authors' published image, or one built
+    here from their Dockerfile): the image that was asked for, and the platform.
+
+    Nothing the caller says ABOUT the image is in it: not a tool's name, not a version.
+    A key made of those (`samtools=1.19|…` for an image typed as 1.19 that holds 1.21)
+    is the key of an install that asks for that package at that version: that install
+    would be answered with this image, and freezing the image would replace the record
+    of an environment frozen from the package. Freezing the same image again replaces
+    its own record and no other."""
+    return f"{IMAGE_KEY}{image}|{canon_platform(platform)}|none"
 
 
 def install_record_digest(draft: Optional[dict]) -> str:
@@ -559,6 +579,51 @@ def freeze_record(
     return rec
 
 
+def write_whole(path: Path, text: str) -> None:
+    """Put `text` at `path` whole or not at all. It is written to a hidden file beside
+    `path`, flushed to disk, and renamed into place (atomic on POSIX), so a reader, or
+    the next run after a process that died part-way, finds the earlier file or the new
+    one and never a cut-short one."""
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    # opened as any new file is, so it gets the permissions the user's umask gives one
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def commit(cache: "EnvCache", key: str, record: dict, env_dir: Path,
+           files: Iterable[tuple[str, str, Callable[[], str]]]) -> dict[str, str]:
+    """Write a frozen env's files, then register its record: how every freeze ends.
+
+    `files` is (label, file name, render) for each file beside the record. The answer is
+    `{label: its path}`, with `(<label> render failed: …)` in place of a path that could
+    not be rendered or written: a page never blocks a freeze.
+
+    The cache entry is the commit, so it is written LAST. A process that dies part-way
+    (the server exits on a code change while auto-reload is on) leaves a request that is
+    not frozen yet, each file whole or absent, and the next freeze of it writes them all
+    again. An entry in the cache therefore has every file its freeze could render."""
+    paths: dict[str, str] = {}
+    for label, file_name, render in files:
+        try:
+            write_whole(env_dir / file_name, render())
+            paths[label] = str(env_dir / file_name)
+        except Exception as e:
+            paths[label] = f"({label} render failed: {e!r})"
+    cache.register(key, record)
+    return paths
+
+
 class EnvCache:
     """Persisted request_key → artifact-record map. The store that makes
     'solve once, pull by digest' real: a cache hit returns the content_digest +
@@ -608,28 +673,10 @@ class EnvCache:
         return data
 
     def _save(self, data: dict) -> None:
-        """Write the cache ATOMICALLY: a crash mid-write must never truncate the live
-        file. We write a sibling temp file, fsync it, then os.replace() into place —
-        an atomic rename on POSIX, so any reader (including a concurrent freeze) sees
-        either the whole old file or the whole new file, never a half-written one.
-        The plain write_text() this replaced could leave a truncated/corrupt file if
-        the process died between truncate and full write."""
+        """Write the cache whole (`write_whole`): any reader, a concurrent freeze
+        included, sees the whole old file or the whole new one."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(data, indent=2, sort_keys=True)
-        fd, tmp = tempfile.mkstemp(
-            dir=str(self.path.parent), prefix=self.path.name + ".", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w") as fh:
-                fh.write(payload)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, self.path)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+        write_whole(self.path, json.dumps(data, indent=2, sort_keys=True))
 
     def lookup(self, key: str) -> Optional[dict]:
         return self._load().get(key)

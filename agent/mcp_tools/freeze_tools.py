@@ -12,9 +12,12 @@ mcp_server.py (read via `_ms.X`) so this submodule stays purely a tool surface.
 """
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 from typing import Optional
+
+import yaml
 
 # IMPORT-BINDING: see workflow_tools.py — singletons go through `_ms.X`
 # so test monkeypatching on mcp_server reaches us.
@@ -41,6 +44,23 @@ def _image_build_preflight():
     return _ms._check_disk_failsafe() or _ms._check_docker_available()
 
 
+def _name_refusal(*names: str) -> Optional[dict]:
+    """The refusal for an environment name that cannot be a folder name, or None. The name
+    is the environment's directory and the stem of every file of its record."""
+    for name in names:
+        why = _workspace.not_a_file_name(name, "environment name")
+        if why:
+            return refused("freeze.name_not_a_file_name", success=False, stage="name", name=name, error=why)
+    return None
+
+
+def _named_build_preflight(args: dict):
+    """`_image_build_preflight`, after the names this call gives its environment, so a
+    name that cannot be used is refused before anything is detached."""
+    names = [args[key] for key in ("env_name", "pipeline_name", "name") if args.get(key)]
+    return _name_refusal(*names) or _image_build_preflight()
+
+
 def _validate_tools_in_image(image: str, platform: str, tools: list,
                              evidence: Optional[dict] = None) -> list[dict]:
     """Run each tool's evidence INSIDE `image` and return the verification rows
@@ -52,8 +72,8 @@ def _validate_tools_in_image(image: str, platform: str, tools: list,
     the tool instead of being taken on the registry's word.
 
     Extracted rather than routed through freeze_from_image on purpose: that function
-    computes its own request_key from tools[0] (dropping the policy facets this key folds
-    in), writes no hpc_delivery, and records no validation_locus — reusing it would
+    keys its record by the image (not by this request, with the policy facets its key
+    folds in), writes no hpc_delivery, and records no validation_locus — reusing it would
     quietly regress the adopt record's shape to buy code-sharing.
 
     `evidence` — a caller-authored command per tool. The synthesized probe is a
@@ -89,8 +109,9 @@ def _validate_tools_in_image(image: str, platform: str, tools: list,
             # shape is ours. This one was typed by the agent, so it earns its standing
             # the same way freeze_from_image's does.
             # An evidence that invokes a command other than the package's name (the
-            # package google-cloud-sdk ships `gcloud`) is held to the token rule with the
-            # commands the package ships in the image, read off its conda-meta record.
+            # package google-cloud-sdk ships `gcloud`), or imports its module (biopython
+            # installs `Bio`), is held to the token rule with the commands and modules
+            # the package ships in the image.
             aliases: list[str] = []
             word = _command_word(authored)
             if word and tool.lower() not in word.lower():
@@ -189,7 +210,8 @@ def _recorded_check_source(draft: object, tool: str, check: str) -> tuple[int, s
 
 def _build_failure(br: dict, draft: object, conda_deps: list, rkey: str, adopt: dict, extra: dict) -> dict:
     """A failed container-native build as the caller must read it. A check the shape rule
-    refuses before the build is a refusal that names where the check was recorded; an image
+    refuses is a refusal that names where the check was recorded, and a requested tool that
+    nothing installs is one that names the installs on record; an image
     that BUILT and failed only its in-image evidence is an evidence failure, named as one
     with every contract violation in `error`; a failure inside the build keeps its stage and
     carries, for the two failures an agent keeps walking into, the change that ends them."""
@@ -209,6 +231,11 @@ def _build_failure(br: dict, draft: object, conda_deps: list, rkey: str, adopt: 
                        request_key=rkey, tool=tool, check=check, recorded_by=source,
                        error=str(br.get("error") or ""), remedy=remedy,
                        adopt_attempt=adopt, build=_build_for_return(br), **extra)
+    if br.get("code") == "build.tool_not_installed":
+        return refused("freeze.tool_not_installed", success=False, stage="route", request_key=rkey,
+                       tools=br.get("tools") or [], installed=br.get("installed") or [],
+                       error=str(br.get("error") or ""), remedy=str(br.get("remedy") or ""),
+                       adopt_attempt=adopt, **extra)
     violations = [v for v in (br.get("honesty_violations") or []) if isinstance(v, dict)]
     if br.get("image_digest") and violations:
         return broke("freeze.evidence_failed", success=False, stage="evidence", request_key=rkey,
@@ -279,8 +306,33 @@ def _shipped_binary_entry(step: dict) -> dict:
     ).model_dump()
 
 
+def _recorded_checks(record: dict) -> dict[str, dict]:
+    """A frozen record's verification row for each tool it checked."""
+    return {str(v.get("tool") or ""): v for v in (record.get("verifications") or []) if isinstance(v, dict)}
+
+
+def _answers_evidence(record: dict, evidence: Optional[dict]) -> bool:
+    """Whether a frozen record answers a call that brings evidence. It does when, for every
+    tool the caller wrote a check for, the record's own check was also run in an image
+    without the tool and failed there. A record validated by the default probe, or by a
+    check that was never put to that test, does not: its remedy is to freeze again with
+    evidence, and this is that call."""
+    rows = _recorded_checks(record)
+    return all((rows.get(str(tool)) or {}).get("control") == _ms._env_honesty.CONTROL_DISCRIMINATING
+               for tool, command in (evidence or {}).items() if command)
+
+
+def _evidence_not_run(record: dict, evidence: Optional[dict]) -> dict:
+    """The checks a call brought that a served record did not run: per tool, the command
+    given and the one the record ran when it was frozen."""
+    rows = _recorded_checks(record)
+    return {str(tool): {"given": str(command), "record_ran": str((rows.get(str(tool)) or {}).get("check") or "")}
+            for tool, command in (evidence or {}).items()
+            if command and str(command) != str((rows.get(str(tool)) or {}).get("check") or "")}
+
+
 @mcp.tool()
-@backgroundable("pipeline_name", "env_name", preflight=_image_build_preflight)
+@backgroundable("pipeline_name", "env_name", preflight=_named_build_preflight)
 def freeze(
     env_name: str,
     tools: StrList,
@@ -304,7 +356,13 @@ def freeze(
     delivery contract. Steps:
 
       1. request_key (what was ASKED) → EnvCache lookup; a hit returns the
-         proven artifact by hash with NO re-solve (the scale unlock).
+         record AS IT WAS FROZEN, with no re-solve: under the name it was frozen
+         with (`other_name`, and `degraded`, when that is not the name passed),
+         with the checks it ran then (`evidence_not_run` lists a check passed now
+         that it did not run), and `degraded` when its own contract has an
+         unobserved clause. A call that brings `evidence` for a tool the record
+         validated only by the default probe is not a hit: the request is frozen
+         again with that evidence, and the new record replaces the old one.
       2. content_digest (what was GOT): lock + source/binary/artifact hashes +
          platform + accel (from the draft when pipeline_id is given).
       3. ADOPT-or-BUILD:
@@ -324,7 +382,9 @@ def freeze(
          default registry is configured or a push_target is passed; a push
          failure falls back to the tarball and is reported in push_status.
          Gated images are NEVER pushed (I13 — tarball-only).
-      5. EnvCache.register(request_key → record).
+      5. The record's files are written (ENV report, attestation, recipe), then
+         EnvCache.register(request_key → record): the entry is what makes the
+         request frozen.
 
     `tools` are the PRIMARY requested tools (e.g. ['samtools=1.21',
     'bwa=0.7.17']) — what biocontainer/mulled adoption matches on, NOT the full
@@ -347,6 +407,9 @@ def freeze(
     window, and the deliverables (ENV.html / attestation / recipe) are written by
     the detached run exactly as they would be in-process.
     """
+    _name_stop = _name_refusal(env_name, pipeline_name or env_name)
+    if _name_stop:
+        return _name_stop
     # Disk-space failsafe: pre-check before building. Parallel freezes
     # piled buildkit intermediates to 80 GB / 92% capacity → infinite retry loop.
     # Refuse here with a diagnostic that names the cleanup command, BEFORE any
@@ -470,6 +533,12 @@ def freeze(
                      + ". Pin the version to guarantee which artifact you get; the ENV "
                        "report states the version actually shipped."),
         }}
+    if cached and not _answers_evidence(cached, evidence):
+        # The caller wrote a check for a tool this record validated only by the default
+        # probe (or by a check never run against an image without the tool). Serving the
+        # record would leave that check unrun under a green tag, so the request is frozen
+        # again with it: the same path a first freeze takes, and the record's own key.
+        cached = None
     if cached:
         # Orientation pointer on the REUSE-BY-HASH branch too —
         # a cache hit is still a freeze, so current_state must read ENV_FROZEN for
@@ -479,12 +548,30 @@ def freeze(
                 _ms._pipeline_state.set_frozen_pointer(pipeline_id, rkey)
             except Exception:
                 pass
+        # A hit hands back the record AS IT WAS FROZEN: its name, the checks it ran, and
+        # the tag its own contract earns today. merge (not kwargs) so a business key
+        # already in `cached` (e.g. request_key) can't collide with an explicit kwarg.
+        contract = _ms._env_cache.contract_report(cached)
+        fields = {**cached, **_ms._env_honesty.coverage_disclosure(contract),
+                  "success": True, "cache_hit": True, "request_key": rkey}
+        unrun = _evidence_not_run(cached, evidence)
+        if unrun:
+            fields["evidence_not_run"] = unrun
+        frozen_as = str(cached.get("name") or "")
+        asked = pipeline_name or env_name
+        if frozen_as and frozen_as != asked:
+            fields["other_name"] = {
+                "asked": asked, "frozen_as": frozen_as,
+                "note": f"this request is already frozen under the name {frozen_as!r}, and that is the "
+                        f"environment returned; nothing is named {asked!r}. Name it {frozen_as!r} (or by "
+                        f"its request_key) wherever a pipeline stage says `env:`."}
+            return _ms._summarize_sbom_in_response(
+                _compact_freeze_response(degraded("freeze.cache_hit_other_name", **fields)))
+        if contract.unobserved:
+            return _ms._summarize_sbom_in_response(
+                _compact_freeze_response(degraded("freeze.cache_hit_unobserved", **fields)))
         return _ms._summarize_sbom_in_response(
-            # merge (not kwargs) so a business key already in `cached` (e.g.
-            # request_key) can't collide with an explicit kwarg → TypeError.
-            _compact_freeze_response(proven("freeze.cache_hit",
-                   **{**cached, "success": True, "cache_hit": True, "request_key": rkey}))
-        )
+            _compact_freeze_response(proven("freeze.cache_hit", **fields)))
 
     # A request-based FALLBACK anchor only. The authoritative content_digest is the
     # 'what was GOT' digest set per-branch below (the EnvBuild lock+longtail digest
@@ -873,7 +960,28 @@ def freeze(
                        honesty_violations=contract.violations,
                        violation_count=len(contract.violations),
                        verifications=record.get("verifications"))
-    _ms._env_cache.register(rkey, record)
+    # The record's files, rendered PURELY from the verified record (they cannot be faked),
+    # then the registration: the ENV report, the in-toto/SLSA attestation and, for EVERY
+    # install path (build / adopt), the build recipe in both forms:
+    #   {name}.recipe.yaml  — machine-readable, self-contained; verify_env_recipe rebuilds it
+    #   {name}.recipe.md    — human-readable, the runnable command sequence for a hand rebuild
+    # A frozen env is only a "solved component" if anyone can reproduce it; the recipe is
+    # that guarantee, so it is never optional.
+    files = [
+        ("env_report", f"{name}.ENV.html", lambda: _ms._env_report_html.render_env_report_html(record)),
+        ("attestation", f"{name}.attestation.json",
+         lambda: json.dumps(_ms._attestation.build_attestation(
+             record, base_image=_ms._BASE_IMAGE if mode == "build" else ""), indent=2)),
+    ]
+    if env_recipe_dict:
+        from agent.skills import env_recipe_render as _err
+        files += [
+            ("recipe", f"{name}.recipe.yaml", lambda: yaml.safe_dump(env_recipe_dict, sort_keys=False)),
+            ("recipe_md", f"{name}.recipe.md", lambda: _err.render_recipe_markdown(env_recipe_dict, record)),
+        ]
+    written = _ms._freeze.commit(_ms._env_cache, rkey, record, _workspace.env_dir(name), files)
+    report_html_path, attestation_path = written["env_report"], written["attestation"]
+    recipe_path, recipe_md_path = written.get("recipe"), written.get("recipe_md")
     # Orientation pointer: tie this frozen env back to its draft
     # so current_state re-earns ENV_FROZEN. Best-effort; never fails a freeze.
     if pipeline_id:
@@ -881,50 +989,6 @@ def freeze(
             _ms._pipeline_state.set_frozen_pointer(pipeline_id, rkey)
         except Exception:
             pass
-
-    # Layer-1 deliverables, rendered PURELY from the verified record (can't be faked):
-    # the human env report (HTML headline + Markdown for diff/parse) + a standard
-    # in-toto/SLSA provenance attestation. Views — never block a good freeze on a
-    # render error.
-    # Two view artifacts: ENV.html (the canonical Layer-1 deliverable) +
-    # attestation.json.
-    report_html_path = attestation_path = None
-    reports_dir = _workspace.env_dir(name)
-    try:
-        (reports_dir / f"{name}.ENV.html").write_text(_ms._env_report_html.render_env_report_html(record))
-        report_html_path = str(reports_dir / f"{name}.ENV.html")
-    except Exception as e:
-        report_html_path = f"(html report render failed: {e!r})"
-    try:
-        import json as _json
-        att = _ms._attestation.build_attestation(record, base_image=_ms._BASE_IMAGE if mode == "build" else "")
-        (reports_dir / f"{name}.attestation.json").write_text(_json.dumps(att, indent=2))
-        attestation_path = str(reports_dir / f"{name}.attestation.json")
-    except Exception as e:
-        attestation_path = f"(attestation render failed: {e!r})"
-    # The build recipe — ALWAYS written, for EVERY install path (build / adopt), in
-    # BOTH forms rendered PURELY from the verified record:
-    #   {name}.recipe.yaml  — machine-readable, self-contained; verify_env_recipe rebuilds it
-    #   {name}.recipe.md    — human-readable, the runnable command sequence for a hand rebuild
-    # A frozen env is only a "solved component" if anyone can reproduce it; the recipe
-    # is that guarantee, so it is never optional. Views — a render error never blocks a
-    # good freeze.
-    recipe_path = recipe_md_path = None
-    if env_recipe_dict:
-        try:
-            import yaml as _yaml
-            (reports_dir / f"{name}.recipe.yaml").write_text(
-                _yaml.safe_dump(env_recipe_dict, sort_keys=False))
-            recipe_path = str(reports_dir / f"{name}.recipe.yaml")
-        except Exception as e:
-            recipe_path = f"(recipe render failed: {e!r})"
-        try:
-            from agent.skills import env_recipe_render as _err
-            (reports_dir / f"{name}.recipe.md").write_text(
-                _err.render_recipe_markdown(env_recipe_dict, record))
-            recipe_md_path = str(reports_dir / f"{name}.recipe.md")
-        except Exception as e:
-            recipe_md_path = f"(recipe.md render failed: {e!r})"
 
     # THE OUTCOME IS EARNED FROM THE REGISTERED RECORD, NOT FROM "WE GOT THIS FAR".
     # The contract already passed (we would have refused above), so this asks the second
@@ -1099,7 +1163,7 @@ def verify_env_recipe(recipe_path: str) -> dict:
 
 
 @mcp.tool()
-@backgroundable("name", preflight=_image_build_preflight)
+@backgroundable("name", preflight=_named_build_preflight)
 def freeze_from_image(
     image: str,
     tools: list,
@@ -1140,8 +1204,15 @@ def freeze_from_image(
     next (it counts as the tool's own command for the evidence, however it is spelled), or
     `inspect_image` to look further. Writes the four Layer-1 deliverables
     (ENV.html, attestation.json, recipe.yaml, recipe.md) rendered PURELY from the verified
-    record. Docker required."""
-    _stop = _image_build_preflight()
+    record. Docker required.
+
+    `version` is the version you were ASKED for of the first tool in `tools` (the tool the
+    image is for). The ENV report sets it beside the version that tool states itself and
+    flags a difference. It is a label, never the record's identity: the record's
+    `request_key` is the image as given (`image:<image>|<platform>|none`), so an install
+    that asks for a package by version is never answered with this image, and freezing the
+    same image again replaces this record and no other."""
+    _stop = _name_refusal(name) or _image_build_preflight()
     if _stop:
         return _stop
     from agent.skills import freeze_from_image as _ffi
@@ -1180,7 +1251,7 @@ def inspect_image(
 
 
 @mcp.tool()
-@backgroundable("name", preflight=_image_build_preflight)
+@backgroundable("name", preflight=_named_build_preflight)
 def build_env_from_authors_recipe(
     repo: str,
     tools: list,
@@ -1231,7 +1302,7 @@ def build_env_from_authors_recipe(
     for a remote repo) required."""
     # Guard BEFORE the git clone (which happens inside build_from_authors_recipe),
     # so a docker-down machine is told "docker unavailable", never "clone failed".
-    _stop = _image_build_preflight()
+    _stop = _name_refusal(name) or _image_build_preflight()
     if _stop:
         return _stop
     from agent.skills import freeze_from_image as _ffi

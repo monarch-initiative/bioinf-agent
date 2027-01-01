@@ -5,6 +5,7 @@ node ([[feedback-no-head-node-image-builds]]).
 The command-construction tests monkeypatch the subprocess runner so they need no
 docker; the functional test is docker-gated and skipped when docker is absent.
 """
+import re
 import shutil
 
 import pytest
@@ -20,7 +21,7 @@ def test_rejects_both_or_neither_source():
     assert r2["outcome"] == "refused" and r2["code"] == "local_sif.bad_args"
 
 
-def test_image_tag_mode_saves_then_builds_in_privileged_container(tmp_path, monkeypatch):
+def test_image_tag_mode_saves_then_builds_in_a_container_pinned_by_digest(tmp_path, monkeypatch):
     calls = []
     def fake_run(argv, timeout):
         calls.append(argv)
@@ -43,10 +44,12 @@ def test_image_tag_mode_saves_then_builds_in_privileged_container(tmp_path, monk
     save = next(c for c in calls if c[:2] == ["docker", "save"])
     assert "talos-authors:11.0.0" in save
     build = next(c for c in calls if "build" in c)
-    # heavy conversion runs in a PRIVILEGED linux container, never on a cluster
-    assert build[0] == "docker" and "--privileged" in build
+    # the conversion runs in a linux container here, never on a cluster, with no extra
+    # privileges, and the image that does it is named by its digest
+    assert build[:3] == ["docker", "run", "--rm"] and "--privileged" not in build
     assert "--platform" in build and "linux/amd64" in build
     assert local_sif.APPTAINER_BUILDER_IMAGE in build
+    assert re.fullmatch(r"kaczmarj/apptainer:[0-9.]+@sha256:[0-9a-f]{64}", local_sif.APPTAINER_BUILDER_IMAGE)
     # docker-archive source lives under the single bind dir mounted at /work
     assert any(a.startswith("docker-archive:/work/") for a in build)
     # no ssh / cluster hop anywhere
@@ -63,6 +66,14 @@ def test_build_failure_surfaces_broke(tmp_path, monkeypatch):
     out = local_sif.build_sif_locally(out_sif=str(tmp_path / "x.sif"),
                                       image_tag="img:1")
     assert out["outcome"] == "broke" and out["code"] == "local_sif.build_failed"
+
+
+def test_the_recipe_page_gives_the_same_conversion():
+    """The rebuild recipe a person follows by hand names the same image, the same way."""
+    from agent.skills.env_recipe_render import _local_sif_block
+    by_hand = "\n".join(_local_sif_block("img:1"))
+    assert f"    {local_sif.APPTAINER_BUILDER_IMAGE} build --force env.sif docker-archive:/work/env.tar" in by_hand
+    assert "--privileged" not in by_hand
 
 
 @pytest.mark.integration_docker

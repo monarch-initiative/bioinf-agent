@@ -283,6 +283,15 @@ class EnvManager:
             self.envs_dir / env_name,
             timeout=float(self.config["agent"]["install_timeout_seconds"]))
 
+    @staticmethod
+    def _name_refusal(env_name: str) -> dict[str, Any] | None:
+        """The refusal for a name that cannot be one folder under `envs/`, or None. Asked
+        before the prefix's lock is taken: the lock's file is named for the env too."""
+        why = workspace.not_a_file_name(env_name, "env_name")
+        if not why:
+            return None
+        return refused("env_manager.env_name_not_a_file_name", success=False, env_name=env_name, error=why)
+
     def _lock_timeout(self, env_name: str, exc: Exception) -> dict[str, Any]:
         return refused(
             "env_manager.env_busy", success=False, env_name=env_name,
@@ -301,6 +310,9 @@ class EnvManager:
         subdir: str | None = None,
     ) -> dict[str, Any]:
         """Create a conda env. Serialized against any other writer of this prefix."""
+        stop = self._name_refusal(env_name)
+        if stop:
+            return stop
         try:
             with self._env_lock(env_name):
                 return self._create(env_name, python_version, subdir)
@@ -377,6 +389,9 @@ class EnvManager:
 
     def install(self, env_name: str, packages: list[dict]) -> dict[str, Any]:
         """Install conda packages. Serialized against any other writer of this prefix."""
+        stop = self._name_refusal(env_name)
+        if stop:
+            return stop
         try:
             with self._env_lock(env_name):
                 return self._install(env_name, packages)
@@ -1722,7 +1737,7 @@ class EnvManager:
         deps (lossless, but bulky and OS/arch-coupled).
 
         Post-processes the channels list so the agent's standard base channels
-        (bioconda, conda-forge, defaults) are always present — `conda env export`
+        (bioconda, conda-forge) are always present — `conda env export`
         only lists channels that appeared explicitly in `conda install -c`
         invocations, which excludes bioconda when packages came in transitively
         or were specified without -c. Result is portable: anyone can

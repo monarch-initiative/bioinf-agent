@@ -255,7 +255,25 @@ def check_core_data() -> None:
         row("FAIL", "core data", f"missing: {', '.join(missing)}",
             "run ./scripts/setup.sh (bootstraps the core_tools env + the test-data corpus)")
         return
-    row("PASS", "core data", "chr22 reference + read-dataset corpus + core_tools env present")
+    # A manifest is there once ONE dataset is: compare it with the corpus setup declares.
+    declared = ROOT / "config" / "core_datasets.yaml"
+    code = ("import json, sys, yaml; from pathlib import Path; "
+            "from agent.skills.core_test_data import corpus_gaps; "
+            "print(json.dumps(corpus_gaps(Path(sys.argv[1]), yaml.safe_load(Path(sys.argv[2]).read_text()) or {})))")
+    rc, out = run([str(RUNTIME_PY), "-c", code, str(core), str(declared)], timeout=60)
+    gaps = _first_json_line(out) if rc == 0 else None
+    if not isinstance(gaps, dict):
+        row("SKIP", "core data", "chr22 reference, a manifest and the core_tools env are there; the corpus could "
+            f"not be compared with {declared.name}: {out.splitlines()[-1] if out else rc}")
+        return
+    if gaps.get("required"):
+        row("FAIL", "core data", f"{len(gaps['required'])} dataset(s) setup declares are not in the corpus: "
+            f"{', '.join(gaps['required'])}",
+            "run ./scripts/setup.sh again: it keeps what is there and fetches only what is missing")
+        return
+    optional = gaps.get("best_effort") or []
+    row("PASS", "core data", "chr22 reference + core_tools env + every required dataset present"
+        + (f" (not fetched, best-effort: {', '.join(optional)})" if optional else ""))
 
 
 # --- HPC bridge (optional) ---------------------------------------------------

@@ -19,6 +19,8 @@ from __future__ import annotations
 import re
 from typing import Optional
 
+from agent.skills.freeze import IMAGE_KEY
+
 # a conservative version token (2.13.0, 1.4-r122, v1.21, 0.8.1.1) for pulling a
 # long-tail tool's version out of its own in-image evidence output (honest — it's
 # what the tool printed, captured in the shipped image).
@@ -226,10 +228,19 @@ def requested_versions(record: dict) -> dict[str, str]:
     The .html renderer needs this for the requested-version cell in adopt mode
     (the biocontainer's digest binds the artifact to exactly that version, so
     'installed == requested' is honest with no in-locus probe).
+
+    An image frozen as it is has the image for its key, which names no tool: the
+    version asked for is the record's own `version`, and it is the first requested
+    tool's, the one the image is for. No version asked, no entry.
     """
     out: dict[str, str] = {}
     rk = (record or {}).get("request_key", "") or ""
-    if "|" in rk:
+    if rk.startswith(IMAGE_KEY):
+        tools = [str(t).strip() for t in (record.get("requested_tools") or [])]
+        asked = str(record.get("version") or "").strip()
+        if tools and tools[0] and asked:
+            out[tools[0]] = asked
+    elif "|" in rk:
         for tok in rk.split("|", 1)[0].split(","):
             n, v = split_spec(tok)
             if n:

@@ -994,32 +994,8 @@ def test_env_recipe_reproduced_is_proven_on_digest_match():
     assert bad.get("outcome") != "proven", bad
 
 
-# `test_env_build_cache_hit_returns_proven` was here. It covered EnvBuild.build_or_cached
-# (deleted — dead code, see env_build.py) and is worth a note as the audit's own thesis in
-# miniature: its docstring said "Cache-hit honesty is load-bearing — a wrong hit ships a
-# wrong env — so the green must reflect a real anchored lookup", and then handed the code a
-# `_FakeCache` whose `lookup_anchored` returns a hard-coded dict. It named the exact risk
-# and mocked away the only thing that could detect it. The real cache-hit contract is
-# covered by test_envcache_hit_must_still_satisfy_the_honesty_contract, against a real
-# EnvCache on a real file.
-
-
-def test_freeze_cache_hit_returns_proven_artifact_by_hash(monkeypatch):
-    """freeze.cache_hit: an anchored EnvCache hit (image confirmed present) returns
-    the proven artifact by request_key with NO re-solve — the scale unlock. The
-    green must reflect a real anchored lookup (a wrong hit ships a wrong env)."""
-    from agent.mcp_tools import freeze_tools
-    from agent import mcp_server as _ms
-    digest = "sha256:" + "a" * 64
-    monkeypatch.setattr(_ms, "_check_disk_failsafe", lambda: None)
-    monkeypatch.setattr(_ms, "_check_docker_available", lambda: None)
-    monkeypatch.setattr(_ms._env_cache, "lookup_anchored",
-                        lambda rkey, present, **kw: {"image": "img", "image_digest": digest,
-                                               "content_digest": digest, "mode": "build"})
-    out = freeze_tools.freeze(env_name="bioinf_cached_zzz", tools=["samtools=1.21"])
-    assert out.get("outcome") == "proven", out
-    assert out.get("code") == "freeze.cache_hit", out
-    assert out.get("cache_hit") is True
+# What a freeze answers when its request is already frozen is pinned in
+# tests/test_freeze_cache_hit.py, against a real EnvCache on a real file.
 
 
 def test_freeze_adopt_honesty_refuses_policy_violating_biocontainer(monkeypatch):

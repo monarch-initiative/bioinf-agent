@@ -753,7 +753,8 @@ def build_pipeline(description: dict[str, Any],
         run={"laptop": f"cd <a copy of {written['dir']}> && source {runtime['activate'] if runtime else '<nextflow>'} "
                        f"&& {RUN_LOCAL}",
              "cluster": f"cd <a copy of it on the cluster> && {RUN_HPC}",
-             "with_the_agent": "run_production_pipeline(project, env, pipeline, run_dir, samplesheet=<your csv>)"},
+             "with_the_agent": "run_production_pipeline(project_name, compute_env_name, pipeline, run_dir, "
+                               "samplesheet=<your csv>)"},
         proof={"verdict": proof.verdict, "reason": proof.reason,
                "on": compute_env if proof.locus == "cluster" else "this machine", **there,
                "run_record": f"{written['dir']}/{proof.run_record}", "samples": proof.samples,

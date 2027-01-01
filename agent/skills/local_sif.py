@@ -7,8 +7,8 @@ finished artifact.
 
 macOS / dev machines have no `apptainer` binary, so we run apptainer INSIDE a
 pinned linux container (apptainer-in-docker) to convert a local docker image ->
-.sif. `--privileged` gives it the loop/mksquashfs access the build needs; on
-Docker Desktop that stays inside the local Linux VM.
+.sif. The conversion unpacks the archive and writes a squashfs file, which is
+plain file work: the container runs with no extra privileges.
 
 Pure helper: docker in, local .sif path out. Uploading the .sif to the cluster is
 the caller's job (via transfer.upload -> container_upload_target).
@@ -21,10 +21,12 @@ from pathlib import Path
 from agent.skills import _proc
 from agent.skills.outcomes import proven, refused, broke
 
-# The apptainer-in-docker builder image. Pinned to a tag (not :latest) so the
-# .sif packing is reproducible; kaczmarj/apptainer ships the apptainer CLI as its
-# entrypoint. Overridable for a different builder/registry.
-APPTAINER_BUILDER_IMAGE = "kaczmarj/apptainer:1.4.4"
+# The apptainer-in-docker builder image, pinned by digest like the base image of a
+# build: it packs every .sif that ships, and a tag can be moved to other bytes. The
+# digest names the image's index, so it serves linux/amd64 and linux/arm64 alike.
+# kaczmarj/apptainer ships the apptainer CLI as its entrypoint.
+APPTAINER_BUILDER_IMAGE = ("kaczmarj/apptainer:1.4.4@sha256:"
+                           "3ad4e790c611a2c424e3b063f8e0c13d3eebad801a39c441d42d2019f539b11b")
 
 
 # The {rc, out, err} runner this module reads — an alias of the shared
@@ -38,7 +40,7 @@ def build_sif_locally(*, out_sif: str, tarball: str = "", image_tag: str = "",
                       timeout: int = 1800) -> dict:
     """Build `out_sif` locally from EITHER a docker-save `tarball` OR a local
     `image_tag` (which we `docker save` to a temp tar first). Runs apptainer in a
-    privileged linux container so no apptainer binary is needed on the host and no
+    linux container so no apptainer binary is needed on the host and no
     conversion touches the cluster.
 
     Returns {outcome: proven, sif_path, size_bytes, builder_image} on success, or a
@@ -77,7 +79,7 @@ def build_sif_locally(*, out_sif: str, tarball: str = "", image_tag: str = "",
         sif_name = out.name
         # apptainer-in-docker: entrypoint IS apptainer, so args start at `build`.
         argv = [
-            "docker", "run", "--rm", "--privileged", "--platform", platform,
+            "docker", "run", "--rm", "--platform", platform,
             "-v", f"{work}:/work", "-w", "/work", builder_image,
             "build", "--force", sif_name, f"docker-archive:/work/{tar_name}",
         ]

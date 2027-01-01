@@ -110,6 +110,13 @@ class EnvBuild:
                                    "engine_coupled": spec.get("engine_coupled", False)})
         return self
 
+    def add_check(self, tool: str, command: str) -> "EnvBuild":
+        """Add the caller's own check for a tool no install step is named for: a second
+        command another step's install ships. Held to the shape rule and the control
+        image like every verification."""
+        self.verifications.append({"label": tool, "tool": tool, "check": command, "engine_coupled": False})
+        return self
+
     # -- BUILD in the container -------------------------------------------
     def build(self) -> dict[str, Any]:
         # The shape rule reads a string and costs nothing; the build costs minutes. A
@@ -122,9 +129,10 @@ class EnvBuild:
             if shape and _honesty.evidence_shape_violation(
                     v.get("check", ""), v.get("tool", ""), v.get("tool_aliases") or (),
                     require_tool_token=False) is None:
-                # Only the token clause failed: the evidence invokes a command that is not
-                # the package's name. The built image says which commands the package
-                # ships; verify_in_image reads them and applies the clause then.
+                # Only the token clause failed: the evidence invokes a command, or imports
+                # a module, that is not the package's name. The built image says which
+                # commands and modules the package ships; verify_in_image reads them and
+                # applies the clause then.
                 v["tool_aliases_pending"] = True
                 continue
             if shape:
@@ -177,7 +185,12 @@ class EnvBuild:
         """Re-run EVERY tool's evidence in the shipped image and return one rich
         record per verification (label, tool, RAW check, engine_coupled, rc,
         passed, out). The contract (env_honesty.check_build) reads these to assert
-        VALIDATED_IN_IMAGE — both the shape (on the RAW check) and the pass."""
+        VALIDATED_IN_IMAGE — both the shape (on the RAW check) and the pass.
+
+        `check` is the command that decided the row. For a check that ends by falling
+        back to a PATH lookup that is the part before the lookup, or the lookup alone
+        when only it passed; the row then carries `not_run`, the part that was tried
+        and how it ended, and reads as found, not run."""
         # Run each tool's evidence the way the shipped image is RUN on HPC: PLAIN
         # exec in the self-activating image (env baked onto PATH), NOT via `pixi run`
         # / `micromamba run`. This makes validated==shipped literal — a tool that
@@ -195,10 +208,15 @@ class EnvBuild:
                 return broke("env_build.evidence_shape", success=False, stage="evidence",
                              tool=v.get("tool", ""), label=v.get("label", ""),
                              evidence=v.get("check", ""),
-                             error=shape + (f"; the commands the package ships in the image are "
-                                            f"{', '.join(names)}" if names else
-                                            "; the package ships no bin/ command in the image"))
-        finals = [(v, v["check"]) for v in self.verifications]
+                             error=shape + (f"; the commands and Python modules the package "
+                                            f"ships in the image are {', '.join(names)}" if names else
+                                            "; the package ships no command and no Python module "
+                                            "in the image"))
+        # A check that ends by falling back to a PATH lookup is run without that ending;
+        # the lookup is asked only when the tool started and knew none of the flags tried
+        # (`env_honesty.lookup_ending`), and the row records the check that passed.
+        endings = [_honesty.lookup_ending(v["check"]) for v in self.verifications]
+        finals = [(v, before or v["check"]) for v, (before, _) in zip(self.verifications, endings)]
         # Banner probes — per-tool self-reported version capture from the shipped
         # binary. Tokens come from the structural `tool` field set by the install
         # primitive (not freeform purpose), and container_build sanitises each one
@@ -207,8 +225,7 @@ class EnvBuild:
                                    if v.get("tool")))
         res = self.cb.validate_in_image(
             image, [c for _, c in finals], probe_tools=tools,
-            workdirs={v["check"]: v["workdir"] for v in self.verifications
-                      if v.get("workdir")})
+            workdirs={check: v["workdir"] for v, check in finals if v.get("workdir")})
         banners = res.get("banners", {}) or {}
         # Per-tier VERSION PROBES — the tiers whose artifact is not a PATH command
         # (an R package, a perl module) have a version but no banner, so the generic
@@ -225,9 +242,15 @@ class EnvBuild:
         from agent.skills.freeze_from_image import _evidence_discriminates
 
         records, vacuous = [], []
-        for v, run_cmd in finals:
+        for (v, run_cmd), (_, lookup) in zip(finals, endings):
             r = res["checks"].get(run_cmd, {})
             tool = v.get("tool", "")
+            not_run = None
+            if lookup and _honesty.lookup_may_answer(r.get("rc"), r.get("out", "")):
+                found = self.cb.validate_in_image(image, [lookup])["checks"].get(lookup, {})
+                if found.get("rc") == 0:
+                    not_run = {"check": run_cmd, "rc": r.get("rc"), "out": r.get("out", "")}
+                    run_cmd, r = lookup, found
             passed = r.get("rc") == 0
             # Only interrogate evidence that PASSED — a failing check is already
             # refusing, and the control run costs a container.
@@ -238,13 +261,16 @@ class EnvBuild:
             if control == "vacuous":
                 vacuous.append(f"{tool or v['label']}: {v['check']!r} — {note}")
             records.append({"label": v["label"], "tool": tool,
-                            "check": v["check"], "engine_coupled": v["engine_coupled"],
+                            "check": run_cmd, "engine_coupled": v["engine_coupled"],
                             "tool_aliases": list(v.get("tool_aliases") or []),
-                            "evidence": _honesty.evidence_kind(v["check"], tool, v.get("tool_aliases") or ()),
+                            "evidence": _honesty.evidence_kind(run_cmd, tool, v.get("tool_aliases") or ()),
                             "rc": r.get("rc"), "passed": passed,
                             "out": r.get("out", ""),
                             "banner": banners.get(tool, ""),
                             "control": control, "control_note": note})
+            if not_run:
+                # the tool was found, not run: what was tried on it, and how that ended
+                records[-1]["not_run"] = not_run
         if vacuous:
             # REFUSE, never degrade: we RAN the experiment and it came back negative.
             # `unchecked` (no docker, no network) is the state that degrades; this is
@@ -254,7 +280,7 @@ class EnvBuild:
                          error="evidence that passes with or without the tool installed, "
                                "so it cannot prove the image carries what you asked for: "
                                + "; ".join(vacuous))
-        if res["success"]:
+        if all(row["passed"] for row in records):
             return proven("env_build.verified_in_image", success=True, verifications=records)
         return broke("env_build.verification_in_image_failed", success=False, verifications=records)
 
@@ -332,6 +358,10 @@ class EnvBuild:
                 return broke("env_build.freeze_failed", **{**fr, "success": False, "stage": "freeze"})
             digest = self.cb.image_digest(fr["image"])
             v = self.verify_in_image(fr["image"])
+            if "verifications" not in v:
+                # A check refused for its shape once the image could be read: nothing was
+                # run, so there is no verification to record. The refusal is the answer.
+                return {**v, "image": fr["image"]}
             # WHERE this build + its in-image validation ran. The VALIDATED_IN_IMAGE
             # pass/fail above is sound regardless (emulators are faithful), but I7
             # timings are authoritative only when native — so we stamp it, never

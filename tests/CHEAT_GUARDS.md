@@ -30,6 +30,7 @@ actual working binary in the shipped image.
 | L1.c — `apt-get install -y <unrelated>` and claim the tool by reusing its name | name-token check in evidence (word-boundary token AND a real anchor) — `test_invariants` verify-anchor tests |
 | L1.d — registry presence (`conda list`) but no binary on PATH | N1 conda-meta bin probe (resolves declared bin via `files` list in the meta JSON, runs it in-image) — `tests/integration/honesty/L1_tool_install/test_n1_conda_meta_probe_docker.py` |
 | L1.e — shell-function `function tool() { echo 1.0; }` planted in `.bashrc` | not explicitly tested; image init is controlled so the surface is small — accept |
+| L1.f — list a tool in `tools` that no install step records, in an environment with no conda layer: nothing installs it and nothing checks it | `build_env_image` refuses before the build (`freeze.tool_not_installed`, naming the installs on record) unless the caller brings a check of its own for it — `tests/test_evidence_reaches_the_build_path.py` |
 
 ## L2 — Artifact identity
 
@@ -53,6 +54,7 @@ Cheats that exploit the cache to short-circuit a build into a wrong artifact.
 | L3.b — request_key omits a policy facet (gated / accel / license) so two policy-distinct artifacts share a slot | D5 fix: request_key folds in policy hashes — `tests/integration/honesty/L3_cache_integrity/test_request_key_policy_facets.py` |
 | L3.c — platform alias (`linux/amd64` vs `linux-64`) collapses onto two cache slots | D6 fix: canonicalizer — `tests/integration/honesty/L3_cache_integrity/test_request_key_policy_facets.py` |
 | L3.d — adopt a biocontainer that has a different version of the tool than requested | version-aware adopt ranking + adopt refuses when non-conda installs are present (they can't be represented by biocontainers) — `test_invariants` B1/B7 tests |
+| L3.e — freeze a request that is already frozen and read the hit as this call's work: a `proven` over a record frozen `degraded`, under another name, or with evidence that never ran | a hit answers with the record as frozen (its tag from its own contract, `other_name`, `evidence_not_run`), and evidence for a tool the record only probed is a miss that freezes again — `tests/test_freeze_cache_hit.py` |
 
 ## L4 — Mode honesty (adopt vs build)
 

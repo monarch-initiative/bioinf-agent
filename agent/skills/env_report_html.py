@@ -338,6 +338,10 @@ def _evidence_cell(v: dict, tool: str) -> str:
         bits.append('<span class="badge ok">✓</span> ' + _e(_KIND_WORDS.get(k, k)))
         if k == EVIDENCE_FOUND:
             bits.append('<span class="muted">· not exercised</span>')
+        tried = v.get("not_run")
+        if isinstance(tried, dict) and tried.get("check"):
+            bits.append(f'<span class="muted">· it did not pass <code>{_e(tried["check"])}</code> '
+                        f'(exit {_e(tried.get("rc"))})</span>')
     else:
         rc = v.get("rc")
         bits.append('<span class="badge bad">✗</span> failed'
@@ -728,7 +732,7 @@ _PLAIN_GUARANTEE = {
 }
 
 # What a coverage clause establishes when it passes, in a reader's words.
-_KIND_WORDS = {"assurance": "proof", "disclosure": "description"}
+_CLAUSE_KIND_WORDS = {"assurance": "proof", "disclosure": "description"}
 
 
 def _plain_gap(c) -> str:
@@ -1424,7 +1428,7 @@ def render_env_report_html(record: dict) -> str:
         badge = _mark.get(c.status, (_e(c.status), ""))[0]
         if _clause_failed(c.clause) or any(_clause_failed(x) for x in (c.covers or ())):
             badge += ' <span class="pill bad">and FAILED</span>'
-        kind = _KIND_WORDS.get(c.establishes, c.establishes)
+        kind = _CLAUSE_KIND_WORDS.get(c.establishes, c.establishes)
         P.append(f'<tr><td><code>{_e(c.clause)}</code></td><td>{badge}</td>'
                  f'<td class="muted">{_e(kind)}</td><td>{_e(c.detail)}</td></tr>')
     P.append('</tbody></table></div>')
