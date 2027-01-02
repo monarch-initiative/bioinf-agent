@@ -194,6 +194,26 @@ def test_background_true_detaches_without_running_the_tool(name, spawned):
     assert f"agent.skills.job_runner {name} " in spawned["command"]
 
 
+@pytest.mark.parametrize("name, slug", [
+    ("freeze", "samtools-1.21"),                     # the tools it freezes
+    ("freeze_from_image", "quay.io-example-1"),      # the image it adopts
+    ("build_env_from_authors_recipe", "owner-repo"),  # the repository it builds
+])
+def test_a_freeze_that_leaves_its_name_to_the_server_is_known_by_what_it_is_for(name, slug, spawned):
+    """The environment's name is made inside the job, so the job's id cannot carry it:
+    two such jobs are told apart in `list_jobs` by what each one freezes."""
+    import agent.mcp_server as ms
+    args = {key: value for key, value in MINIMAL_ARGS[name].items() if key not in ("env_name", "name")}
+    out = getattr(ms, name)(**args, background=True)
+    assert out["job_id"].startswith(f"{name}.{slug}."), out["job_id"]
+
+
+def test_the_tools_of_a_freeze_are_joined_in_its_job_id(spawned):
+    import agent.mcp_server as ms
+    out = ms.freeze(tools=["samtools=1.21", "bwa=0.7.18"], background=True)
+    assert out["job_id"].startswith("freeze.samtools-1.21_bwa-0.7.18."), out["job_id"]
+
+
 def test_the_detached_job_starts_where_the_server_runs(spawned, tmp_path, monkeypatch):
     """Same interpreter, same directory: `-m` then resolves `agent` for the child as
     it did for the server (an interpreter whose installed `agent` is another checkout's

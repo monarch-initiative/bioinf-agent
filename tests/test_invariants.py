@@ -3893,7 +3893,7 @@ def test_mcp_freeze_repoint_drives_container_native_builder(monkeypatch, tmp_pat
                                     "command": "set -eux; curl ..."}]}
     monkeypatch.setattr(m._env_freeze, "build_env_image", fake_build)
 
-    res = m.freeze("bioinf_x", ["samtools=1.21", "seqkit"], platform="linux-64", pipeline_id="p1",
+    res = m.freeze(env_name="bioinf_x", tools=["samtools=1.21", "seqkit"], platform="linux-64", pipeline_id="p1",
                    evidence={"seqkit": "seqkit stats /x.fq"})
 
     assert res["success"] and res["mode"] == "build" and res["build_method"] == "container-native"
@@ -3992,7 +3992,7 @@ def test_mcp_freeze_pure_conda_builds_container_native_no_condapack(monkeypatch,
                                 {"label": "samtools", "tool": "samtools",
                                  "check": "command -v samtools", "rc": 0, "passed": True,
                                  "out": "/opt/conda/bin/samtools"}]})
-    res = m.freeze("bioinf_x", ["samtools=1.21", "bcftools=1.21"], platform="linux/amd64", pipeline_id="")
+    res = m.freeze(env_name="bioinf_x", tools=["samtools=1.21", "bcftools=1.21"], platform="linux/amd64", pipeline_id="")
     assert res["success"] and res["mode"] == "build" and res["build_method"] == "container-native"
     assert captured["conda_deps"] == ["samtools=1.21", "bcftools=1.21"]   # from tools (no draft)
     assert captured["platform"] == "linux/amd64" and captured["license_gated"] is False

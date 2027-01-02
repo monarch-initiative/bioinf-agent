@@ -265,9 +265,9 @@ def start_pipeline(pipeline_name: str, description: str) -> dict:
 
     A draft is needed only when a tool is installed by something other than a clean
     conda package (pip, R, a jar, a git repo, a release binary, source): the install
-    tools record each step in the draft, and `freeze(env_name, tools, pipeline_id=…)`
+    tools record each step in the draft, and `freeze(tools, pipeline_id=…)`
     replays those steps inside the image it builds. A tool that bioconda or
-    conda-forge ships needs no draft: `freeze(env_name, tools=[…])` alone.
+    conda-forge ships needs no draft: `freeze(tools=[…])` alone.
 
     Returns pipeline_id (= pipeline_name). Pass it to the install tools and to
     freeze. It names the install, not a pipeline you build later: `build_pipeline`

@@ -153,13 +153,12 @@ def no_machine_check(monkeypatch):
 
 @pytest.mark.parametrize("call", [
     lambda: freeze_tools.freeze(env_name="../x", tools=["samtools=1.21"]),
-    lambda: freeze_tools.freeze(env_name="", tools=["samtools=1.21"]),
     lambda: freeze_tools.freeze(env_name="samtools", tools=["samtools=1.21"], pipeline_name="a/b"),
     lambda: freeze_tools.freeze_from_image(image="quay.io/x/y:1", tools=[{"name": "y", "evidence": "y -h"}], name="../x"),
     lambda: freeze_tools.build_env_from_authors_recipe(repo="https://github.com/x/y", tools=[{"name": "y", "evidence": "y -h"}], name="../x"),
     lambda: freeze_tools._named_build_preflight({"env_name": "samtools", "pipeline_name": "a/b"}),
     lambda: freeze_tools._named_build_preflight({"name": "../x"}),
-], ids=["freeze", "freeze-empty", "freeze-pipeline_name", "freeze_from_image", "authors_recipe",
+], ids=["freeze", "freeze-pipeline_name", "freeze_from_image", "authors_recipe",
         "background-freeze", "background-name"])
 def test_a_freeze_refuses_a_name_that_is_not_a_file_name(call, no_machine_check):
     answer = call()

@@ -601,6 +601,23 @@ def write_whole(path: Path, text: str) -> None:
         raise
 
 
+def name_holders(records: dict, name: str, key: str) -> list[str]:
+    """The request keys of the OTHER installs frozen under `name`: every record of that
+    name but the one under `key`. Case is not told apart, because a folder on a laptop
+    cannot tell `Samtools` from `samtools`."""
+    want = str(name or "").lower()
+    return sorted(k for k, r in records.items()
+                  if want and k != key and isinstance(r, dict) and str(r.get("name") or "").lower() == want)
+
+
+class NameTaken(Exception):
+    """A record was about to be written under a name that another install holds."""
+
+    def __init__(self, name: str, held_by: list[str]):
+        super().__init__(f"the name {name!r} is the environment of another install: {', '.join(held_by)}")
+        self.name, self.held_by = name, list(held_by)
+
+
 def commit(cache: "EnvCache", key: str, record: dict, env_dir: Path,
            files: Iterable[tuple[str, str, Callable[[], str]]]) -> dict[str, str]:
     """Write a frozen env's files, then register its record: how every freeze ends.
@@ -612,15 +629,32 @@ def commit(cache: "EnvCache", key: str, record: dict, env_dir: Path,
     The cache entry is the commit, so it is written LAST. A process that dies part-way
     (the server exits on a code change while auto-reload is on) leaves a request that is
     not frozen yet, each file whole or absent, and the next freeze of it writes them all
-    again. An entry in the cache therefore has every file its freeze could render."""
-    paths: dict[str, str] = {}
+    again. An entry in the cache therefore has every file its freeze could render.
+
+    The files are named after the environment, so they are written where the cache takes
+    the name (`EnvCache.register`, `write=`): a name another install holds raises
+    `NameTaken` there with that install's files untouched."""
+    rendered: list[tuple[str, str, Optional[str], str]] = []
     for label, file_name, render in files:
         try:
-            write_whole(env_dir / file_name, render())
-            paths[label] = str(env_dir / file_name)
+            rendered.append((label, file_name, render(), ""))
         except Exception as e:
-            paths[label] = f"({label} render failed: {e!r})"
-    cache.register(key, record)
+            rendered.append((label, file_name, None, f"({label} render failed: {e!r})"))
+
+    paths: dict[str, str] = {}
+
+    def write() -> None:
+        for label, file_name, text, failed in rendered:
+            if text is None:
+                paths[label] = failed
+                continue
+            try:
+                write_whole(env_dir / file_name, text)
+                paths[label] = str(env_dir / file_name)
+            except Exception as e:
+                paths[label] = f"({label} render failed: {e!r})"
+
+    cache.register(key, record, write=write)
     return paths
 
 
@@ -762,9 +796,16 @@ class EnvCache:
         violations = self.contract_violations(rec)
         return (None, violations) if violations else (rec, [])
 
-    def register(self, key: str, record: dict) -> dict:
+    def register(self, key: str, record: dict, write: Optional[Callable[[], None]] = None) -> dict:
         """Write a freeze record to the cache — and the ONE place Layer 1 asserts the
-        record's SHAPE.
+        record's SHAPE, and that its NAME is its own.
+
+        A name holds one install. A record whose name another request key holds raises
+        `NameTaken` and nothing is written: two installs under one name would share one
+        folder and one set of files, the later over the earlier. `write`, when given, is
+        called under the lock once the name is known to be free and before the entry is
+        written: a freeze's files (`commit`), so two freezes that chose one name at the
+        same moment cannot write over each other either.
 
         Never a pure passthrough (`data[key] = record; self._save(data)`): an
         unasserted seam is how N producers come to write N key-dialects of
@@ -794,6 +835,12 @@ class EnvCache:
         """
         self._validate_shape(record)
         with _store_lock.locked(self.path):
+            name = str(record.get("name") or "")
+            held_by = name_holders(self._load(), name, key)
+            if held_by:
+                raise NameTaken(name, held_by)
+            if write is not None:
+                write()
             return self._register_locked(key, record)
 
     def _register_locked(self, key: str, record: dict) -> dict:

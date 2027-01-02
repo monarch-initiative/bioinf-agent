@@ -55,7 +55,7 @@ enumeration, and never by a tool-name table.
 Standing exclusion for v1 ("ship, don't scaffold"). The intent grid is maintained as-is, not
 extended. The outcomes dashboard and its coverage overlay were removed in 2026-10; the
 outcome-tag ratchet in the test suite is the only meter the vocabulary keeps. A bioconda
-"fast lane" tool was declined 2026-10-11: a draft-less `freeze(env_name, tools=[...])`
+"fast lane" tool was declined 2026-10-11: a draft-less `freeze(tools=[...])`
 already adopts the BioContainer by digest and validates in it, and
 `agent/operator_instructions.md` says so.
 

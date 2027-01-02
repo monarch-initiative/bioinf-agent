@@ -83,7 +83,9 @@ def backgroundable(*name_from: str,
 
     `name_from` names the parameters tried, in order, to build a human-readable
     job_id (`freeze.talos.a1b2c3d4`) — the first one holding a non-empty string
-    wins. A dotted name reads a key of a dict parameter (`description.name`).
+    wins, or a list of strings, which are joined (`tools`, for a call that leaves
+    its name to the server). A dotted name reads a key of a dict parameter
+    (`description.name`).
     They are checked against the real signature AT IMPORT, so a typo is a
     startup error rather than a silently ugly job_id at 3 a.m.
 
@@ -235,6 +237,8 @@ def _job_id(tool: str, kwargs: dict, name_from: tuple[str, ...]) -> str:
         v: Any = kwargs
         for part in p.split("."):
             v = v.get(part) if isinstance(v, dict) else None
+        if isinstance(v, list) and all(isinstance(item, str) for item in v):
+            v = "_".join(v)
         if isinstance(v, str) and v.strip():
             slug = v.strip()
             break

@@ -1852,7 +1852,7 @@ def _install_call(tier: str, tool: str, version: str, detail: dict, github_repo:
     if tier == "author_image":
         img = detail.get("ref") or "<author-image-ref>"
         tags = [t for t in (detail.get("tags") or []) if t != "latest"]
-        return (f'freeze_from_image(image="{img}:<release tag>", name="{tool}", '
+        return (f'freeze_from_image(image="{img}:<release tag>", '
                 f'tools=[{{"name": "{tool}", "evidence": "<cmd that RUNS {tool} in-image>"}}])'
                 '  # adopt the authors\' own image by digest'
                 + (f"; tags seen: {', '.join(tags[-6:])}" if tags else ""))
@@ -1860,7 +1860,7 @@ def _install_call(tier: str, tool: str, version: str, detail: dict, github_repo:
         repo = detail.get("repo") or github_repo or "<owner/repo>"
         rec = (detail.get("recipe") or {})
         path = rec.get("path") or "Dockerfile"
-        return (f'build_env_from_authors_recipe(repo="https://github.com/{repo}", name="{tool}", '
+        return (f'build_env_from_authors_recipe(repo="https://github.com/{repo}", '
                 f'recipe="{path}", ref="<tag/commit>", '
                 f'tools=[{{"name": "{tool}", "evidence": "<cmd that RUNS {tool} in-image>"}}])'
                 f'  # build the authors\' {path}, don\'t reconstruct')
@@ -1939,7 +1939,7 @@ def pullable_image(availability: dict[str, dict], tool: str,
     trap). And a pulled image is still VALIDATED_IN_IMAGE at freeze — pull, then prove it runs.
     """
     def _adopt_call(img: str) -> str:
-        return (f'freeze_from_image(image="{img}", name="{tool}", '
+        return (f'freeze_from_image(image="{img}", '
                 f'tools=[{{"name": "{tool}", "evidence": "<cmd that RUNS {tool} in-image>"}}])')
 
     ai = availability.get("author_image") or {}
