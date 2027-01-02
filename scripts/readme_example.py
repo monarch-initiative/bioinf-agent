@@ -79,8 +79,8 @@ def calls(resources: str) -> list[tuple[str, dict]]:
     first = desc["samples"]["rows"][0]
     align = desc["stages"]["align"]
     return [
-        ("freeze", {"env_name": "bwa", "tools": ["bwa=0.7.18"], "evidence": {"bwa": BWA_EVIDENCE}}),
-        ("freeze", {"env_name": "samtools", "tools": ["samtools=1.21"], "evidence": {"samtools": "samtools --version"}}),
+        ("freeze", {"tools": ["bwa=0.7.18"], "evidence": {"bwa": BWA_EVIDENCE}}),
+        ("freeze", {"tools": ["samtools=1.21"], "evidence": {"samtools": "samtools --version"}}),
         ("run_command", {"env": "bwa", "command": align["run"],
                          "values": {"cpus": align["cpus"], "index": desc["params"]["index"]["prefix"],
                                     "r1": first["r1"], "r2": first["r2"], "sample": first["sample"]}}),
