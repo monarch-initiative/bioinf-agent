@@ -185,11 +185,11 @@ def test_resolve_prefers_authors_recipe_when_reconstruction_incomplete(monkeypat
     assert "authors_gate_error" not in d["probed"], d["probed"].get("authors_gate_error")
     assert d["chosen"] == "authors_recipe", d["chosen"]
     # the rendered guidance must match the REAL executor signature (an agent copies it):
-    # required name=, tools as [{name, evidence}] dicts — NOT a phantom `env` positional
-    # or bare-string tools that the executor would reject.
+    # tools as [{name, evidence}] dicts — NOT a phantom `env` positional or bare-string
+    # tools that the executor would reject — and no name: the server makes one from the tools.
     call = d["install_call"]
     assert call.startswith("build_env_from_authors_recipe(")
-    assert "name=" in call and 'tools=[{"name":' in call and '"evidence":' in call
+    assert "name=" not in call and 'tools=[{"name":' in call and '"evidence":' in call
     assert "(env," not in call
 
 
@@ -229,7 +229,7 @@ def test_resolve_adopts_author_image_over_everything(monkeypatch):
     assert d["chosen"] == "author_image", d["chosen"]
     call = d["install_call"]
     assert call.startswith("freeze_from_image(")
-    assert "name=" in call and 'tools=[{"name":' in call and '"evidence":' in call
+    assert "name=" not in call and 'tools=[{"name":' in call and '"evidence":' in call
     assert "(env," not in call
 
 

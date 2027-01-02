@@ -77,7 +77,9 @@ def _produce_from_authors_image(tmp_path, monkeypatch) -> list[dict]:
 
     captured: dict = {}
     class _Cache:
-        def register(self, key, record):
+        def register(self, key, record, write=None):
+            if write is not None:
+                write()
             captured["rec"] = record
 
     F.freeze_from_image(

@@ -50,7 +50,7 @@ from typing import Any, Optional
 _shq = shlex.quote
 
 from agent.models.core_data import ShippedBinary as _ShippedBinary, sha256_text
-from agent.skills import env_recipe, env_recipe_render, freeze as _freeze
+from agent.skills import env_names, env_recipe, env_recipe_render, freeze as _freeze
 from agent.skills.container_build import BASE_IMAGE as _CB_BASE_IMAGE
 from agent.skills import _proc
 from agent.skills.outcomes import proven, refused, broke, degraded
@@ -715,18 +715,21 @@ def freeze_from_image(
     recipe["system_packages"] = record.get("system_packages") or []
 
     # The record is registered once the pin is on it and its files are written.
-    out_paths = _freeze.commit(env_cache, rkey, record, env_dir, (
-        ("env_report", f"{name}.ENV.html",
-         lambda: __import__("agent.skills.env_report_html", fromlist=["render_env_report_html"])
-                 .render_env_report_html(record)),
-        ("attestation", f"{name}.attestation.json",
-         lambda: json.dumps(__import__("agent.skills.attestation", fromlist=["build_attestation"])
-                            .build_attestation(record, base_image=""), indent=2)),
-        ("recipe", f"{name}.recipe.yaml",
-         lambda: __import__("yaml").safe_dump(recipe, sort_keys=False)),
-        ("recipe_md", f"{name}.recipe.md",
-         lambda: env_recipe_render.render_recipe_markdown(recipe, record)),
-    ))
+    try:
+        out_paths = _freeze.commit(env_cache, rkey, record, env_dir, (
+            ("env_report", f"{name}.ENV.html",
+             lambda: __import__("agent.skills.env_report_html", fromlist=["render_env_report_html"])
+                     .render_env_report_html(record)),
+            ("attestation", f"{name}.attestation.json",
+             lambda: json.dumps(__import__("agent.skills.attestation", fromlist=["build_attestation"])
+                                .build_attestation(record, base_image=""), indent=2)),
+            ("recipe", f"{name}.recipe.yaml",
+             lambda: __import__("yaml").safe_dump(recipe, sort_keys=False)),
+            ("recipe_md", f"{name}.recipe.md",
+             lambda: env_recipe_render.render_recipe_markdown(recipe, record)),
+        ))
+    except _freeze.NameTaken as lost:
+        return env_names.taken(name, lost.held_by)
 
     # SOFT advisory (never a refusal): requested tools whose evidence only FOUND the tool
     # present. Said so the agent can strengthen the evidence; the ENV report's headline
@@ -741,7 +744,7 @@ def freeze_from_image(
     # UNOBSERVED clause makes this `degraded` rather than `proven` — same artifact, same
     # registration, honest tag. Branch written out with literal helpers + literal codes so
     # scripts/extract_outcomes.py still harvests both terminals (see coverage_disclosure).
-    fields = dict(success=True, cache_hit=False,
+    fields = dict(success=True, cache_hit=False, name=name,
                   request_key=rkey, image=image, image_digest=digest,
                   content_digest=content_digest, build_method=build_method,
                   image_origin=image_origin, platform=platform,
@@ -757,6 +760,20 @@ def _clone_url(repo: str) -> str:
     """Normalize a repo argument to a git-cloneable URL. An explicit scheme
     (http/https/git@/file://) is used verbatim; a bare 'owner/repo' is GitHub."""
     return repo if repo.startswith(("http://", "https://", "git@", "file://")) else f"https://github.com/{repo}"
+
+
+def built_image_tag(name: str, version: str) -> str:
+    """The tag an image built from the authors' recipe is given: the environment's name,
+    and the version asked for. The record's key is made from it (`image_request_key`)."""
+    return f"{name}:{version}" if version else f"{name}:latest"
+
+
+def is_build_of(record: dict, repo: str, ref: str) -> bool:
+    """Whether `record` is the environment built from `repo` at `ref`: the install that
+    building them again replaces. A build of another repository, or of this one at
+    another ref, is another install, whatever name and tag it was given."""
+    source = record.get("dockerfile_source") or {}
+    return source.get("repo") == _clone_url(repo) and (source.get("tag") or "") == (ref or "")
 
 
 #: How much of a patch's `find` text a refusal quotes — enough to recognise the edit,
@@ -946,7 +963,7 @@ def build_from_authors_recipe(
         patched = _apply_patches(Path(td), list(patches or []))
         if "applied" not in patched:
             return patched
-        tag = f"{name}:{version}" if version else f"{name}:latest"
+        tag = built_image_tag(name, version)
         buildx = ["docker", "buildx", "build", "--platform", platform, "--load", "-f", f"{td}/{recipe}", "-t", tag]
         for k, v in (build_args or {}).items():
             buildx += ["--build-arg", f"{k}={v}"]

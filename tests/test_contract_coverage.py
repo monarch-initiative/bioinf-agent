@@ -448,7 +448,9 @@ def _control_harness(monkeypatch, *, control_rc: int):
         def __init__(self):
             self.registered = {}
 
-        def register(self, key, record):
+        def register(self, key, record, write=None):
+            if write is not None:
+                write()
             self.registered[key] = record
 
     return F, _Cache()

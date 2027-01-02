@@ -426,7 +426,7 @@ def install_pipeline_brief(name: str, version: str = "", hints: dict = {}) -> di
     ]
     protocol = [
         "1. resolve_tool(tool, github_repo=…) — which route installs it; pin a release, tag or commit.",
-        "2. A clean conda package: freeze(env_name, tools=[…], evidence={tool: command}) alone. Anything else: start_pipeline(pipeline_name) for a pipeline_id, the install_* primitives with that pipeline_id, then freeze(env_name, tools, pipeline_id=…). The authors' image or Dockerfile: freeze_from_image / build_env_from_authors_recipe. Evidence must RUN the tool.",
+        "2. A clean conda package: freeze(tools=[…], evidence={tool: command}) alone. Anything else: start_pipeline(pipeline_name) for a pipeline_id, the install_* primitives with that pipeline_id, then freeze(tools, pipeline_id=…). The authors' image or Dockerfile: freeze_from_image / build_env_from_authors_recipe. Evidence must RUN the tool.",
         "3. run_command(env, command, values={…}) — run the tool's real command on real files inside the frozen image until it does what is wanted; build any reference it needs the same way, with out_dir under the common-data zone.",
         "4. build_pipeline(description) — the stages' command lines, the example rows and what is published, written down once; the server generates the Nextflow directory and runs it over the example rows before keeping it.",
     ]

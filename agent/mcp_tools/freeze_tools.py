@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+from pathlib import Path
 from typing import Optional
 
 import yaml
@@ -26,6 +27,7 @@ from agent.mcp_server import mcp, StrList, OptStrList  # never monkeypatched
 from agent.models import core_data as _core_data
 from agent.models.core_data import ShippedBinary as _ShippedBinary
 from agent.skills.backgroundable import backgroundable
+from agent.skills import env_names as _env_names
 from agent.skills.env_recipe import AUTHORS_METHODS as _AUTHORS_METHODS
 from agent.skills.outcomes import proven, refused, broke, degraded
 from agent.skills import workspace as _workspace
@@ -46,8 +48,12 @@ def _image_build_preflight():
 
 def _name_refusal(*names: str) -> Optional[dict]:
     """The refusal for an environment name that cannot be a folder name, or None. The name
-    is the environment's directory and the stem of every file of its record."""
+    is the environment's directory and the stem of every file of its record. A name that
+    was left out is not judged: the environment's name is then made from its tools
+    (`env_names`)."""
     for name in names:
+        if name == "":
+            continue
         why = _workspace.not_a_file_name(name, "environment name")
         if why:
             return refused("freeze.name_not_a_file_name", success=False, stage="name", name=name, error=why)
@@ -59,6 +65,13 @@ def _named_build_preflight(args: dict):
     name that cannot be used is refused before anything is detached."""
     names = [args[key] for key in ("env_name", "pipeline_name", "name") if args.get(key)]
     return _name_refusal(*names) or _image_build_preflight()
+
+
+def _image_tools(tools: list, version: str) -> list[tuple[str, Optional[str]]]:
+    """What an image door's `tools` say the environment is for, as the naming rule reads
+    it: each tool's name beside the version asked for. The rule puts a version in a name
+    only for an environment of one tool, the tool the image is for."""
+    return [(str(tool.get("name") or ""), version or None) for tool in tools if isinstance(tool, dict)]
 
 
 def _validate_tools_in_image(image: str, platform: str, tools: list,
@@ -332,10 +345,10 @@ def _evidence_not_run(record: dict, evidence: Optional[dict]) -> dict:
 
 
 @mcp.tool()
-@backgroundable("pipeline_name", "env_name", preflight=_named_build_preflight)
+@backgroundable("pipeline_name", "env_name", "tools", preflight=_named_build_preflight)
 def freeze(
-    env_name: str,
     tools: StrList,
+    env_name: str = "",
     pipeline_name: str = "",
     pipeline_description: str = "",
     version: str = "",
@@ -357,12 +370,13 @@ def freeze(
 
       1. request_key (what was ASKED) → EnvCache lookup; a hit returns the
          record AS IT WAS FROZEN, with no re-solve: under the name it was frozen
-         with (`other_name`, and `degraded`, when that is not the name passed),
-         with the checks it ran then (`evidence_not_run` lists a check passed now
-         that it did not run), and `degraded` when its own contract has an
-         unobserved clause. A call that brings `evidence` for a tool the record
+         with (`other_name`, and `degraded`, when a name is passed and it is not
+         that one), with the checks it ran then (`evidence_not_run` lists a check
+         passed now that it did not run), and `degraded` when its own contract has
+         an unobserved clause. A call that brings `evidence` for a tool the record
          validated only by the default probe is not a hit: the request is frozen
-         again with that evidence, and the new record replaces the old one.
+         again with that evidence under the record's own name, and the new record
+         replaces the old one.
       2. content_digest (what was GOT): lock + source/binary/artifact hashes +
          platform + accel (from the draft when pipeline_id is given).
       3. ADOPT-or-BUILD:
@@ -388,8 +402,19 @@ def freeze(
 
     `tools` are the PRIMARY requested tools (e.g. ['samtools=1.21',
     'bwa=0.7.17']) — what biocontainer/mulled adoption matches on, NOT the full
-    dependency closure. Returns {mode, image, image_digest, content_digest,
+    dependency closure. Returns {name, mode, image, image_digest, content_digest,
     request_key, hpc_delivery, cache_hit, …}.
+
+    `env_name` is the environment's name: the folder its record is kept in, and
+    what a pipeline stage writes as `env:`. Leave it out unless the user named the
+    environment. It is then made from the tools, lower case and joined by `_`
+    (`samtools`, `bwa_samtools`); when that name is another install's, one tool
+    asked for at a version takes `samtools_1.21`, and anything else the next of
+    `_v2`, `_v3`. The answer's `name` is the name to use. A name holds ONE install
+    and nothing is written over it: a name you give that another install holds is
+    refused (`freeze.name_taken`, with the name this install would be given), and
+    so is a made name over 25 characters (`freeze.name_needed`: give a short one
+    that says what the environment is for).
 
     `evidence` — OPTIONAL `{tool_name: command}`, honoured on BOTH the adopt and
     the build path. The default verification of a conda or pip tool is a
@@ -407,9 +432,11 @@ def freeze(
     window, and the deliverables (ENV.html / attestation / recipe) are written by
     the detached run exactly as they would be in-process.
     """
-    _name_stop = _name_refusal(env_name, pipeline_name or env_name)
+    _name_stop = _name_refusal(env_name, pipeline_name)
     if _name_stop:
         return _name_stop
+    # The name the caller gave this environment, "" for none (`env_names`).
+    given = pipeline_name or env_name
     # Disk-space failsafe: pre-check before building. Parallel freezes
     # piled buildkit intermediates to 80 GB / 92% capacity → infinite retry loop.
     # Refuse here with a diagnostic that names the cleanup command, BEFORE any
@@ -533,7 +560,12 @@ def freeze(
                      + ". Pin the version to guarantee which artifact you get; the ENV "
                        "report states the version actually shipped."),
         }}
-    if cached and not _answers_evidence(cached, evidence):
+    # A record keeps the name it was frozen under. A call that names the request
+    # otherwise is answered with the record and that name; it is never frozen again
+    # under the new one, which would leave the old name's files describing nothing.
+    frozen_as = str((cached or {}).get("name") or "")
+    other_name = bool(cached and given and frozen_as and frozen_as != given)
+    if cached and not other_name and not _answers_evidence(cached, evidence):
         # The caller wrote a check for a tool this record validated only by the default
         # probe (or by a check never run against an image without the tool). Serving the
         # record would leave that check unrun under a green tag, so the request is frozen
@@ -557,13 +589,11 @@ def freeze(
         unrun = _evidence_not_run(cached, evidence)
         if unrun:
             fields["evidence_not_run"] = unrun
-        frozen_as = str(cached.get("name") or "")
-        asked = pipeline_name or env_name
-        if frozen_as and frozen_as != asked:
+        if other_name:
             fields["other_name"] = {
-                "asked": asked, "frozen_as": frozen_as,
+                "asked": given, "frozen_as": frozen_as,
                 "note": f"this request is already frozen under the name {frozen_as!r}, and that is the "
-                        f"environment returned; nothing is named {asked!r}. Name it {frozen_as!r} (or by "
+                        f"environment returned; nothing is named {given!r}. Name it {frozen_as!r} (or by "
                         f"its request_key) wherever a pipeline stage says `env:`."}
             return _ms._summarize_sbom_in_response(
                 _compact_freeze_response(degraded("freeze.cache_hit_other_name", **fields)))
@@ -584,7 +614,10 @@ def freeze(
         "platform": platform, "accel": accel,
     })
 
-    name = pipeline_name or env_name
+    name, _name_stop = _env_names.resolve(given, parsed_filled, rkey, _ms._env_cache,
+                                          arg="pipeline_name" if pipeline_name else "env_name")
+    if _name_stop:
+        return _name_stop
     sif = f"{name}.sif"
     # The adopt lookup consumes `parsed_filled` (versions resolved from
     # install_steps[*].installed_packages above) — the same value that fed the
@@ -756,9 +789,15 @@ def freeze(
             # same list emit_dockerfile bakes as `RUN <command>`: the transcript the
             # human recipe prints verbatim instead of re-authoring it per tier.
             built_commands=br.get("longtail_steps") or None)
-        if conda_deps:  # portable lock for the conda layer (image digest is the real anchor)
+        # A portable lock for the conda layer (the image digest is the real anchor), read
+        # from the host environment the installs went into: the draft's own, else the one
+        # `env_name` names. It is kept with the record, under the environment's name.
+        host_env = str((draft or {}).get("conda_env") or "") or env_name
+        if conda_deps and host_env:
             plats = [platform] if platform.startswith("linux") else ["linux-64", platform]
-            cl = _ms._env_mgr.generate_lock(env_name, platforms=plats)
+            cl = _ms._env_mgr.generate_lock(
+                host_env, platforms=plats,
+                out_path=str(_workspace.env_dir(name) / f"{name}.conda-lock.yml"))
             conda_lock_path = cl.get("lockfile") if cl.get("success") else None
 
     # Authoritative 'what was GOT' anchor: EnvBuild digest for a build, biocontainer
@@ -979,7 +1018,16 @@ def freeze(
             ("recipe", f"{name}.recipe.yaml", lambda: yaml.safe_dump(env_recipe_dict, sort_keys=False)),
             ("recipe_md", f"{name}.recipe.md", lambda: _err.render_recipe_markdown(env_recipe_dict, record)),
         ]
-    written = _ms._freeze.commit(_ms._env_cache, rkey, record, _workspace.env_dir(name), files)
+    try:
+        written = _ms._freeze.commit(_ms._env_cache, rkey, record, _workspace.env_dir(name), files)
+    except _ms._freeze.NameTaken as lost:
+        # Another freeze took the name while this one ran. The archive and the lock this
+        # one wrote under the name are not that install's, so they go: its record then
+        # falls back to the image it pins.
+        for written_here in (tarball, conda_lock_path):
+            if written_here:
+                Path(str(written_here)).unlink(missing_ok=True)
+        return _env_names.taken(name, lost.held_by, arg="pipeline_name" if pipeline_name else "env_name")
     report_html_path, attestation_path = written["env_report"], written["attestation"]
     recipe_path, recipe_md_path = written.get("recipe"), written.get("recipe_md")
     # Orientation pointer: tie this frozen env back to its draft
@@ -1163,11 +1211,11 @@ def verify_env_recipe(recipe_path: str) -> dict:
 
 
 @mcp.tool()
-@backgroundable("name", preflight=_named_build_preflight)
+@backgroundable("name", "image", preflight=_named_build_preflight)
 def freeze_from_image(
     image: str,
     tools: list,
-    name: str,
+    name: str = "",
     version: str = "",
     platform: str = "linux/amd64",
     gated: bool = False,
@@ -1211,11 +1259,22 @@ def freeze_from_image(
     flags a difference. It is a label, never the record's identity: the record's
     `request_key` is the image as given (`image:<image>|<platform>|none`), so an install
     that asks for a package by version is never answered with this image, and freezing the
-    same image again replaces this record and no other."""
+    same image again replaces this record and no other.
+
+    `name` is the environment's name; leave it out unless the user named the environment.
+    It is then made from the tools' names as `freeze` makes one (`exomiser`; `_<version>`
+    or `_v2` when that name is another install's), and the answer's `name` is the name to
+    use. A name holds ONE install: a name another install holds is refused
+    (`freeze.name_taken`), and so is a second name for an image that is already frozen
+    (`freeze.frozen_under_another_name`)."""
     _stop = _name_refusal(name) or _image_build_preflight()
     if _stop:
         return _stop
     from agent.skills import freeze_from_image as _ffi
+    name, _stop = _env_names.resolve(name, _image_tools(tools, version),
+                                     _ms._freeze.image_request_key(image, platform), _ms._env_cache)
+    if _stop:
+        return _stop
     return _compact_freeze_response(_ffi.freeze_from_image(
         image=image, tools=[dict(t) for t in tools], name=name, version=version,
         platform=platform,
@@ -1251,11 +1310,11 @@ def inspect_image(
 
 
 @mcp.tool()
-@backgroundable("name", preflight=_named_build_preflight)
+@backgroundable("name", "repo", preflight=_named_build_preflight)
 def build_env_from_authors_recipe(
     repo: str,
     tools: list,
-    name: str,
+    name: str = "",
     recipe: str = "",
     ref: str = "",
     version: str = "",
@@ -1299,13 +1358,25 @@ def build_env_from_authors_recipe(
     an image whose build nothing observed. `evidence_timeout_s` (default 300, at most 1800)
     is how long each evidence command may take; evidence that finds no such command comes
     back with `where` the tool's name occurs in the built image. Docker + git (+ network
-    for a remote repo) required."""
+    for a remote repo) required.
+
+    `name` is the environment's name; leave it out unless the user named the environment.
+    It is then made from the tools' names as `freeze` makes one, and the answer's `name`
+    is the name to use. A name holds ONE install: building the same `repo` at the same
+    `ref` again replaces its own record, and a name that another install holds (another
+    repository, or this one at another `ref`) is refused (`freeze.name_taken`)."""
     # Guard BEFORE the git clone (which happens inside build_from_authors_recipe),
     # so a docker-down machine is told "docker unavailable", never "clone failed".
     _stop = _name_refusal(name) or _image_build_preflight()
     if _stop:
         return _stop
     from agent.skills import freeze_from_image as _ffi
+    name, _stop = _env_names.resolve(
+        name, _image_tools(tools, version),
+        lambda made: _ms._freeze.image_request_key(_ffi.built_image_tag(made, version), platform),
+        _ms._env_cache, same=lambda record: _ffi.is_build_of(record, repo, ref))
+    if _stop:
+        return _stop
     return _compact_freeze_response(_ffi.build_from_authors_recipe(
         repo=repo, tools=[dict(t) for t in tools], name=name, recipe=recipe, ref=ref,
         version=version, platform=platform, build_args=dict(build_args or {}),

@@ -103,7 +103,9 @@ class Watching(FakeCache):
         super().__init__()
         self.folder, self.on_disk_at_register = folder, None
 
-    def register(self, key, record):
+    def register(self, key, record, write=None):
+        if write is not None:
+            write()
         self.on_disk_at_register = sorted(p.name for p in self.folder.iterdir())
         super().register(key, record)
 

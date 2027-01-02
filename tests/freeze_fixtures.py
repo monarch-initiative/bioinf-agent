@@ -14,7 +14,9 @@ class FakeCache:
     def __init__(self):
         self.registered = {}
 
-    def register(self, key, record):
+    def register(self, key, record, write=None):
+        if write is not None:
+            write()
         self.registered[key] = record
 
 
